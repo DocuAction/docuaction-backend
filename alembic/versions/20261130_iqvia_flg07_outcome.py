@@ -93,6 +93,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Lock first so no row can be inserted between the emptiness check and the drop.
+    op.execute(f"LOCK TABLE {TABLE} IN ACCESS EXCLUSIVE MODE")
     populated = op.get_bind().execute(sa.text(f"SELECT EXISTS (SELECT 1 FROM {TABLE} LIMIT 1)")).scalar()
     if populated:
         raise RuntimeError(f"{TABLE} holds retained advisory outcomes; this downgrade refuses to drop it.")

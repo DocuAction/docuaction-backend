@@ -628,3 +628,6 @@ import app.tefca_registry.rce.preflight_shadow_models  # noqa: E402,F401
 # Base wherever the RCE models are imported (app, Alembic env, create_all).
 import app.tefca_registry.rce.record_comment_models  # noqa: E402,F401
 import app.tefca_registry.rce.supplemental_research_models  # noqa: E402,F401
+# FLG-07 advisory outcomes (2026-11-30): migration-owned; registered here so MIGRATION_OWNED_TABLES is always a
+# subset of Base.metadata regardless of import order, and startup create_all deterministically excludes it.
+import app.tefca_registry.rce.iqvia_flg07  # noqa: E402,F401

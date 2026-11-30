@@ -53,6 +53,11 @@ AMBIGUOUS = "AMBIGUOUS"
 PROCESSING_ERROR = "PROCESSING_ERROR"
 OUTCOMES = (MATCHED, MISSING_IDENTIFIER, NOT_FOUND, AMBIGUOUS, PROCESSING_ERROR)
 MAX_LIMIT = 5000
+#: asyncpg refuses more than 32,767 bound parameters in one statement, and `values(rows)` binds every cell of every
+#: row (14 per row here: 5,000 rows would be 70,000). A page is therefore inserted in sub-statements inside the
+#: page's one transaction - same trap and remedy as `iqvia_import._stage_rows`. `limit` stays a page-size knob.
+ASYNCPG_MAX_PARAMS = 32767
+MAX_ROWS_PER_STATEMENT = 1000
 CCN_FALLBACK = "NOT_APPLICABLE: the delivery layout carries no submitted CCN"
 
 
@@ -98,15 +103,26 @@ def mask(value: str) -> str:
     return ("*" * max(len(v) - 4, 0)) + v[-4:] if v else ""
 
 
-def classify_submitted(raw: Optional[str]) -> Dict[str, Any]:
+def rows_per_statement(cols_per_row: int) -> int:
+    return max(1, min(ASYNCPG_MAX_PARAMS // max(1, cols_per_row), MAX_ROWS_PER_STATEMENT))
+
+
+def classify_submitted(raw: Optional[str], parse_status: Optional[str] = "ok") -> Dict[str, Any]:
     """The identifier half of FLG-07, decided on the submitted value exactly as delivered. Returns
-    {"lookup": npi-to-look-up or None, "outcome": terminal outcome or None, "reason", "basis"}."""
+    {"lookup": npi-to-look-up or None, "outcome": terminal outcome or None, "reason", "basis"}.
+
+    A line the intake could not parse cleanly (`parse_status` other than "ok") is PROCESSING_ERROR: its NPI
+    column is unknown, not absent, so it is never reported as MISSING_IDENTIFIER and never looked up."""
     from app.tefca_registry.rce.source_matching import validate_npi
 
     raw = "" if raw is None else str(raw)
     value = raw.strip()
     basis = {"basis": "SUBMITTED_NPI", "submitted_masked": mask(value),
              "submitted_had_outer_whitespace": bool(value) and value != raw, "ccn_fallback": CCN_FALLBACK}
+    if parse_status not in (None, "ok"):
+        basis["parse_status"] = str(parse_status)
+        return {"lookup": None, "outcome": PROCESSING_ERROR, "basis": basis,
+                "reason": f"source line parse status is {parse_status}; the submitted NPI cannot be relied on"}
     if not value:
         return {"lookup": None, "outcome": MISSING_IDENTIFIER, "basis": basis,
                 "reason": "no NPI submitted (and no submitted CCN in this layout)"}
@@ -157,9 +173,11 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
     if snap.status not in sm.SNAPSHOT_EFFECTIVE:
         raise ValueError(f"snapshot {snapshot_id} is {snap.status}; only an APPROVED snapshot may be compared")
     root = await im._observation_root_snapshot_id(db, snap)
+    if await db.get(m.RceSourceIntake, intake_id) is None:
+        raise ValueError(f"no source intake {intake_id}")
 
     R = m.RceSourceRecord
-    q = (select(R.id, R.line_number, R.npi, R.canonical_entity_id)
+    q = (select(R.id, R.line_number, R.npi, R.parse_status, R.canonical_entity_id)
          .where(R.source_intake_id == intake_id)
          .order_by(R.line_number).limit(int(limit)))
     if after_line is not None:
@@ -174,7 +192,7 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
         await db.commit()
         return summary
 
-    decided = [(r, classify_submitted(r.npi)) for r in records]
+    decided = [(r, classify_submitted(r.npi, r.parse_status)) for r in records]
     lookups = sorted({d["lookup"] for _, d in decided if d["lookup"]})
     counts: Dict[str, int] = {}
     if lookups:
@@ -194,9 +212,13 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
                      "source_record_id": r.id, "line_number": r.line_number, "entity_id": r.canonical_entity_id,
                      "run_id": run_id, "outcome": d["outcome"], "identifier_basis": d["basis"],
                      "hco_record_count": n, "reason": d["reason"], "created_by": (actor or "UNKNOWN")[:320]})
-    res = await db.execute(pg_insert(IqviaFlg07RecordOutcome.__table__).values(rows)
-                           .on_conflict_do_nothing(constraint="uq_iqvia_flg07_snapshot_record_run"))
-    persisted = max(res.rowcount or 0, 0)
+    step = rows_per_statement(len(rows[0]))
+    persisted = 0
+    for start in range(0, len(rows), step):
+        res = await db.execute(pg_insert(IqviaFlg07RecordOutcome.__table__).values(rows[start:start + step])
+                               .on_conflict_do_nothing(constraint="uq_iqvia_flg07_snapshot_record_run")
+                               .returning(IqviaFlg07RecordOutcome.__table__.c.id))
+        persisted += len(res.fetchall())
     await db.commit()
     summary.update(evaluated=len(records), persisted=persisted, already_persisted=len(records) - persisted,
                    first_line=records[0].line_number, next_after_line=records[-1].line_number,
@@ -218,8 +240,13 @@ async def run_totals(db, *, snapshot_id, intake_id, run_id: str) -> Dict[str, An
         total += int(n)
         distinct += int(d)
         last = mx if last is None or (mx is not None and mx > last) else last
+    # `done` from run_batch only means a short page; completeness is distinct persisted records == the intake's
+    # source records (a caller-supplied cursor that skipped lines shows up here as missing_records > 0).
+    expected = int((await db.execute(text(
+        "SELECT count(*) FROM rce_source_records WHERE source_intake_id = :i"), {"i": intake_id})).scalar() or 0)
     return {"run_id": run_id, "rows": total, "distinct_records": distinct, "by_outcome": by,
-            "max_line_persisted": last}
+            "max_line_persisted": last, "expected_records": expected,
+            "missing_records": max(expected - distinct, 0), "complete": expected > 0 and distinct == expected}
 
 
 def summary_counts_only(summary: Dict[str, Any]) -> Dict[str, Any]:

@@ -96,6 +96,30 @@ class TestFlg07Lane:
         assert other["persisted"] == 5
         totals = await flg.run_totals(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1")
         assert totals["rows"] == totals["distinct_records"] == 5
+        assert totals["expected_records"] == len(SUBMITTED) and totals["missing_records"] == 2
+        assert totals["complete"] is False
+
+    async def test_page_split_into_sub_statements_persists_each_record_once(self, rolled_back_db, tmp_path,
+                                                                           monkeypatch):
+        # The asyncpg 32,767-parameter cap forces sub-statements on big pages; force them on a small page here.
+        db = rolled_back_db
+        intake_id, _, approved = await _setup(db, tmp_path)
+        monkeypatch.setattr(flg, "MAX_ROWS_PER_STATEMENT", 2)
+        s = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN, limit=50)
+        assert s["evaluated"] == s["persisted"] == len(SUBMITTED) and s["done"] is True
+        again = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN,
+                                    limit=50)
+        assert again["persisted"] == 0 and again["already_persisted"] == len(SUBMITTED)
+        totals = await flg.run_totals(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1")
+        assert totals["complete"] is True and totals["missing_records"] == 0
+        assert [r.outcome for r in await _outcomes(db, approved, intake_id, "R1")] == EXPECTED
+
+    async def test_unknown_intake_is_refused_not_reported_done(self, rolled_back_db, tmp_path):
+        import uuid
+        db = rolled_back_db
+        _, _, approved = await _setup(db, tmp_path)
+        with pytest.raises(ValueError):
+            await flg.run_batch(db, snapshot_id=approved.id, intake_id=uuid.uuid4(), run_id="R1", actor=SYN, limit=5)
 
     async def test_source_records_are_untouched_and_pending_snapshot_refused(self, rolled_back_db, tmp_path):
         db = rolled_back_db

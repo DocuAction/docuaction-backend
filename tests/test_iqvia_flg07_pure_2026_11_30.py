@@ -65,6 +65,31 @@ def test_request_bounds():
             Flg07Request(**{"intake_id": uuid.uuid4(), "run_id": "R1", **bad})
 
 
+@pytest.mark.parametrize("status", ["field_count_mismatch", "unparseable"])
+@pytest.mark.parametrize("raw", ["", NPI_OK])
+def test_an_unparsed_line_is_a_processing_error_never_missing_or_looked_up(raw, status):
+    d = flg.classify_submitted(raw, status)
+    assert d["outcome"] == flg.PROCESSING_ERROR and d["lookup"] is None
+    assert d["basis"]["parse_status"] == status
+
+
+def test_max_page_never_exceeds_the_asyncpg_parameter_cap():
+    # 14 bound columns per persisted row; the largest accepted page must still split under 32,767 parameters.
+    cols = 14
+    step = flg.rows_per_statement(cols)
+    assert step * cols <= flg.ASYNCPG_MAX_PARAMS
+    assert flg.rows_per_statement(10**6) == 1
+    assert flg.MAX_LIMIT * cols > flg.ASYNCPG_MAX_PARAMS     # i.e. the sub-batching is load-bearing, not cosmetic
+
+
+def test_outcome_table_is_migration_owned_and_registered_on_base():
+    from app.core.database import Base
+    from app.tefca_registry.rce import models  # noqa: F401  (registration point)
+    from app.tefca_registry.rce.traceability_models import MIGRATION_OWNED_TABLES
+    assert flg.TABLE in MIGRATION_OWNED_TABLES
+    assert flg.TABLE in Base.metadata.tables
+
+
 def test_model_constraints_pin_the_advisory_boundary():
     names = {c.name for c in flg.IqviaFlg07RecordOutcome.__table__.constraints}
     assert {"ck_iqvia_flg07_not_verification", "ck_iqvia_flg07_needs_review", "ck_iqvia_flg07_determination",
