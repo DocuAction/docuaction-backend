@@ -58,6 +58,9 @@ MAX_LIMIT = 5000
 #: page's one transaction - same trap and remedy as `iqvia_import._stage_rows`. `limit` stays a page-size knob.
 ASYNCPG_MAX_PARAMS = 32767
 MAX_ROWS_PER_STATEMENT = 1000
+LOOKUP_NORMALIZATION_TRIM = "TRIM_SURROUNDING_WHITESPACE_FOR_LOOKUP_ONLY"
+LOOKUP_NORMALIZATION_NONE = "NONE"
+NORMALIZATION_BASIS = "Methodology v1.4, Matching order: documented trimming permitted; no identifier repair"
 CCN_FALLBACK = "NOT_APPLICABLE: the delivery layout carries no submitted CCN"
 
 
@@ -117,8 +120,17 @@ def classify_submitted(raw: Optional[str], parse_status: Optional[str] = "ok") -
 
     raw = "" if raw is None else str(raw)
     value = raw.strip()
+    trimmed = bool(value) and value != raw
     basis = {"basis": "SUBMITTED_NPI", "submitted_masked": mask(value),
-             "submitted_had_outer_whitespace": bool(value) and value != raw, "ccn_fallback": CCN_FALLBACK}
+             "submitted_had_outer_whitespace": trimmed,
+             # The submitted value itself is never altered (rce_source_records is read-only here). The only
+             # normalization is removing surrounding whitespace for the advisory LOOKUP KEY, which methodology v1.4
+             # "Matching order" permits: "apply documented trimming without silently repairing an invalid
+             # identifier". Inner characters are never changed; a malformed value stays PROCESSING_ERROR.
+             "lookup_normalization": LOOKUP_NORMALIZATION_TRIM if trimmed else LOOKUP_NORMALIZATION_NONE,
+             "normalization_basis": NORMALIZATION_BASIS,
+             "source_value_modified": False,
+             "ccn_fallback": CCN_FALLBACK}
     if parse_status not in (None, "ok"):
         basis["parse_status"] = str(parse_status)
         return {"lookup": None, "outcome": PROCESSING_ERROR, "basis": basis,
@@ -206,6 +218,9 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
         if d["outcome"] is None:
             n = counts.get(d["lookup"], 0)
             d = {**d, **outcome_for_count(n)}
+            if d["basis"]["lookup_normalization"] == LOOKUP_NORMALIZATION_TRIM:
+                d["reason"] += ("; lookup used the submitted NPI with surrounding whitespace removed (documented "
+                                "normalization; the submitted value is unchanged)")
         summary["by_outcome"][d["outcome"]] += 1
         rows.append({"id": uuid.uuid4(), "source_snapshot_id": snap.id, "root_snapshot_id": root,
                      "snapshot_sha256_prefix": (snap.sha256 or "")[:12], "source_intake_id": intake_id,

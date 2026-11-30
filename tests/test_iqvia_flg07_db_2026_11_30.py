@@ -124,12 +124,25 @@ class TestFlg07Lane:
     async def test_source_records_are_untouched_and_pending_snapshot_refused(self, rolled_back_db, tmp_path):
         db = rolled_back_db
         intake_id, root, approved = await _setup(db, tmp_path)
+        from app.tefca_registry.rce import traceability_models as tm
         before = (await db.execute(select(m.RceSourceRecord.npi).where(
             m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
+        issues_before = (await db.execute(select(func.count()).select_from(m.RceIssue))).scalar()
+        dispo_before = (await db.execute(select(func.count()).select_from(tm.RceDispositionEvent))).scalar()
         await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN, limit=50)
         after = (await db.execute(select(m.RceSourceRecord.npi).where(
             m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
         assert before == after                                             # submitted values preserved verbatim
+        assert after[-1] == f" {NPI_REGISTERED}"                           # padded value NOT trimmed at source
+        # no issue (B1-B4 input) and no disposition is written by the advisory lane
+        assert (await db.execute(select(func.count()).select_from(m.RceIssue))).scalar() == issues_before
+        assert (await db.execute(select(func.count()).select_from(tm.RceDispositionEvent))).scalar() == dispo_before
+        T = flg.IqviaFlg07RecordOutcome
+        padded = (await db.execute(select(T.identifier_basis, T.reason).where(
+            T.source_intake_id == intake_id, T.run_id == "R1", T.line_number == 8))).one()
+        assert padded.identifier_basis["lookup_normalization"] == flg.LOOKUP_NORMALIZATION_TRIM
+        assert padded.identifier_basis["source_value_modified"] is False
+        assert "surrounding whitespace removed" in padded.reason and "not identity confirmation" in padded.reason
         with pytest.raises(ValueError):
             await flg.run_batch(db, snapshot_id=root, intake_id=intake_id, run_id="R9", actor=SYN, limit=5)
         n = (await db.execute(select(func.count()).select_from(flg.IqviaFlg07RecordOutcome).where(

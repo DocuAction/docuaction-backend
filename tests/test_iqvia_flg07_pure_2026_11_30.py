@@ -42,6 +42,22 @@ def test_valid_npi_is_looked_up_as_submitted_and_whitespace_is_recorded_not_hidd
     assert d["basis"]["submitted_had_outer_whitespace"] is True
     assert d["basis"]["submitted_masked"] == "******6078"
     assert NPI_OK not in str(d["basis"])                     # never the raw value
+    assert d["basis"]["lookup_normalization"] == flg.LOOKUP_NORMALIZATION_TRIM
+    assert d["basis"]["source_value_modified"] is False
+    assert "Matching order" in d["basis"]["normalization_basis"]
+
+
+def test_unpadded_value_records_no_normalization():
+    d = flg.classify_submitted(NPI_OK)
+    assert d["basis"]["lookup_normalization"] == flg.LOOKUP_NORMALIZATION_NONE
+    assert d["basis"]["submitted_had_outer_whitespace"] is False
+
+
+@pytest.mark.parametrize("raw", [f"{NPI_OK[:5]} {NPI_OK[5:]}", f"0{NPI_OK}", NPI_OK[1:]])
+def test_trimming_never_extends_to_inner_characters_or_padding(raw):
+    # Only SURROUNDING whitespace is removed; an inner space, extra digit or missing digit is never repaired.
+    d = flg.classify_submitted(f" {raw} ")
+    assert d["outcome"] == flg.PROCESSING_ERROR and d["lookup"] is None
 
 
 @pytest.mark.parametrize("n,outcome", [(0, "NOT_FOUND"), (1, "MATCHED"), (2, "AMBIGUOUS"), (7, "AMBIGUOUS")])
