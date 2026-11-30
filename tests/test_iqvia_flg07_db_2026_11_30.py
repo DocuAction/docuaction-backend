@@ -1,0 +1,113 @@
+"""FLG-07 per-record IQVIA advisory result against a real (rolled-back) database. All data synthetic.
+
+Pins the defect this lane exists to avoid (2026-11-10: five HCO /match installments each re-read the same first
+10,000 rows): bounded pages advance strictly, every record is evaluated exactly once per run, a re-sent page
+duplicates nothing, outcomes come from the SUBMITTED value, attribution names the approved snapshot and its
+observation root, and no source record or identifier is touched.
+"""
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import func, select
+
+from app.tefca_registry.rce import iqvia_flg07 as flg
+from app.tefca_registry.rce import iqvia_import as ii
+from app.tefca_registry.rce import models as m
+from app.tefca_registry.rce import source_matching as sx
+from rce_traceability_support import (NPI_BAD_CHECKSUM, NPI_REGISTERED, NPI_VALID_OTHER, SYN,  # noqa: F401
+                                      make_rows, rolled_back_db, seed_intake)
+from test_iqvia_import import HCO_HEADER, _User, write_csv
+
+pytestmark = pytest.mark.regression
+
+
+def _valid_npi(nine: str) -> str:
+    digits = [int(d) for d in "80840" + nine]
+    total = 0
+    for i, d in enumerate(reversed(digits)):
+        d = d * 2 if i % 2 == 0 else d
+        total += d - 9 if d > 9 else d
+    return nine + str((10 - total % 10) % 10)
+
+
+NPI_NOT_IN_HCO = _valid_npi("123456780")
+SUBMITTED = [NPI_REGISTERED, NPI_VALID_OTHER, NPI_NOT_IN_HCO, "", NPI_BAD_CHECKSUM,
+             f"{NPI_REGISTERED},{NPI_VALID_OTHER}", f" {NPI_REGISTERED}"]
+EXPECTED = ["MATCHED", "AMBIGUOUS", "NOT_FOUND", "MISSING_IDENTIFIER", "PROCESSING_ERROR", "PROCESSING_ERROR",
+            "MATCHED"]
+
+
+async def _setup(db, tmp_path):
+    rows = make_rows(len(SUBMITTED), arc="9.99.777.307")
+    for r, npi in zip(rows, SUBMITTED):
+        r["NPI"] = npi
+    intake_id, _ = await seed_intake(db, rows, with_job=False)
+    hco = [[f"{SYN}-F7-A", NPI_REGISTERED, "", f"{SYN} One", "02101"],
+           [f"{SYN}-F7-B", NPI_VALID_OTHER, "", f"{SYN} Two a", "02101"],
+           [f"{SYN}-F7-C", NPI_VALID_OTHER, "", f"{SYN} Two b", "02101"],
+           [f"{SYN}-F7-D", "", "", f"{SYN} No id", "02101"]]
+    f = write_csv(tmp_path / "flg07.csv", HCO_HEADER, hco)
+    imported = await ii.import_hco_csv(db, file_path=f, label=f"{SYN}-flg07", created_by=SYN)
+    approved = await sx.approve_snapshot(db, imported.snapshot_id, user=_User("qalead", "qa@example.test"),
+                                         approval_ref=f"{SYN}-ref-flg07")
+    return intake_id, imported.snapshot_id, approved
+
+
+async def _outcomes(db, approved, intake_id, run_id):
+    T = flg.IqviaFlg07RecordOutcome
+    return (await db.execute(select(T.line_number, T.outcome, T.root_snapshot_id, T.hco_record_count)
+                             .where(T.source_snapshot_id == approved.id, T.source_intake_id == intake_id,
+                                    T.run_id == run_id).order_by(T.line_number))).all()
+
+
+class TestFlg07Lane:
+    async def test_bounded_pages_advance_strictly_and_cover_every_record_once(self, rolled_back_db, tmp_path):
+        db = rolled_back_db
+        intake_id, root, approved = await _setup(db, tmp_path)
+        seen, cursor, pages = [], None, 0
+        while True:
+            s = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN,
+                                    limit=3, after_line=cursor)
+            if s["evaluated"]:
+                assert cursor is None or s["first_line"] > cursor          # strictly after the cursor
+                seen.append((s["first_line"], s["next_after_line"]))
+                pages += 1
+            cursor = s["next_after_line"]
+            if s["done"]:
+                break
+        assert pages == 3                                                  # 7 records / 3 per page
+        assert seen == [(2, 4), (5, 7), (8, 8)]                            # no page repeats an earlier range
+        rows = await _outcomes(db, approved, intake_id, "R1")
+        assert [r.line_number for r in rows] == list(range(2, 9))          # every record exactly once
+        assert [r.outcome for r in rows] == EXPECTED
+        assert all(r.root_snapshot_id == root for r in rows)               # observation root attributed
+        assert [r.hco_record_count for r in rows] == [1, 2, 0, None, None, None, 1]
+
+    async def test_resent_page_duplicates_nothing_and_a_new_run_is_separate(self, rolled_back_db, tmp_path):
+        db = rolled_back_db
+        intake_id, _, approved = await _setup(db, tmp_path)
+        first = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN,
+                                    limit=5)
+        again = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN,
+                                    limit=5)
+        assert first["persisted"] == 5 and again["persisted"] == 0 and again["already_persisted"] == 5
+        other = await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R2", actor=SYN,
+                                    limit=5)
+        assert other["persisted"] == 5
+        totals = await flg.run_totals(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1")
+        assert totals["rows"] == totals["distinct_records"] == 5
+
+    async def test_source_records_are_untouched_and_pending_snapshot_refused(self, rolled_back_db, tmp_path):
+        db = rolled_back_db
+        intake_id, root, approved = await _setup(db, tmp_path)
+        before = (await db.execute(select(m.RceSourceRecord.npi).where(
+            m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
+        await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN, limit=50)
+        after = (await db.execute(select(m.RceSourceRecord.npi).where(
+            m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
+        assert before == after                                             # submitted values preserved verbatim
+        with pytest.raises(ValueError):
+            await flg.run_batch(db, snapshot_id=root, intake_id=intake_id, run_id="R9", actor=SYN, limit=5)
+        n = (await db.execute(select(func.count()).select_from(flg.IqviaFlg07RecordOutcome).where(
+            flg.IqviaFlg07RecordOutcome.run_id == "R9"))).scalar()
+        assert n == 0

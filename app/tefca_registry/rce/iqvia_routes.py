@@ -81,7 +81,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1102,6 +1102,64 @@ async def match_snapshot(
                  resource_type="iqvia_snapshot", resource_id=snapshot_id,
                  details={k: v for k, v in result.items() if k != "details"})
     return result
+
+
+class Flg07Request(BaseModel):
+    """One bounded FLG-07 page over a delivery's records (methodology v1.4 FLG-07)."""
+    intake_id: uuid.UUID
+    run_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$",
+                        description="One id per population run; (snapshot, record, run_id) is the idempotence key")
+    limit: int = Field(1000, ge=1, le=5000, description="Records evaluated in this call")
+    after_line: Optional[int] = Field(None, ge=0,
+                                      description="Resume cursor: the previous call's next_after_line")
+
+
+@router.post("/snapshots/{snapshot_id}/flg07-comparison",
+             summary="FLG-07 advisory result per delivery record on its SUBMITTED NPI (HCO snapshot; never a "
+                     "verification or classification input)")
+async def flg07_comparison(
+    snapshot_id: uuid.UUID, body: Flg07Request,
+    db: AsyncSession = Depends(get_db), user=Depends(require_role("reviewer")),
+):
+    """Writes only append-only advisory rows in iqvia_flg07_record_outcome plus one audit row with counts. One
+    chain per (snapshot, run): a concurrent call for the same run is refused, never interleaved."""
+    from app.tefca_registry.rce import iqvia_flg07 as flg
+
+    _require_licensed_access(user)
+    if not getattr(settings, "ENABLE_IQVIA_SOURCES", False):
+        raise HTTPException(409, detail={"error": "ENABLE_IQVIA_SOURCES is off", "code": "CONSUMPTION_DISABLED"})
+    store = await flg.store_state(db)
+    if store != "WRITABLE":
+        raise HTTPException(409, detail={"error": f"FLG-07 outcome table not available (state: {store})",
+                                         "code": "FLG07_STORE_NOT_APPLIED"})
+    got = (await db.execute(text("select pg_try_advisory_xact_lock(hashtextextended(:k, 0))"),
+                            {"k": f"iqvia-flg07:{snapshot_id}:{body.run_id}"})).scalar()
+    if not got:
+        raise HTTPException(409, detail={"error": "a page of this run is already in flight", "code": "RUN_IN_FLIGHT"})
+    try:
+        out = await flg.run_batch(db, snapshot_id=snapshot_id, intake_id=body.intake_id, run_id=body.run_id,
+                                  actor=getattr(user, "email", None) or "UNKNOWN", limit=body.limit,
+                                  after_line=body.after_line)
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(409, detail={"error": str(exc), "code": "FLG07_REFUSED"})
+    await _audit(db, user, action="IQVIA_FLG07_COMPARISON", outcome="success", resource_type="iqvia_snapshot",
+                 resource_id=snapshot_id, details={k: out[k] for k in (
+                     "run_id", "after_line", "next_after_line", "evaluated", "persisted", "already_persisted",
+                     "by_outcome", "done")})
+    return out
+
+
+@router.get("/snapshots/{snapshot_id}/flg07-comparison/{run_id}",
+            summary="Committed FLG-07 totals for one run (counts only; the resume checkpoint)")
+async def flg07_totals(snapshot_id: uuid.UUID, run_id: str, intake_id: uuid.UUID,
+                       db: AsyncSession = Depends(get_db), user=Depends(require_role("reviewer"))):
+    from app.tefca_registry.rce import iqvia_flg07 as flg
+
+    _require_licensed_access(user)
+    if await flg.store_state(db) == "NOT_APPLIED":
+        raise HTTPException(409, detail={"error": "FLG-07 outcome table not applied", "code": "FLG07_STORE_NOT_APPLIED"})
+    return await flg.run_totals(db, snapshot_id=snapshot_id, intake_id=intake_id, run_id=run_id)
 
 
 class AdvisoryComparisonRequest(BaseModel):
