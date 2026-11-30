@@ -16,7 +16,7 @@ Synthetic data only; sources are recorders; the file runs with outbound network 
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -89,8 +89,11 @@ async def _break(case, w, c, monkeypatch):
     results = dict(t.verification_results)
     assessment = dict(results["assessment_as_of"])
     if case == "assessment_date_changed":
-        t.verification_results = {**results, "assessment_as_of": {**assessment, "assessment_date": "2026-11-30"}}
-        return rc.WHY_ASSESSMENT_DATE.format(theirs="2026-11-30", ours=assessment["assessment_date"])
+        # A date guaranteed to DIFFER from the stored one. A calendar constant ("2026-11-30") silently stopped
+        # breaking the condition on the day it equalled the world's own assessment date (today).
+        changed = (date.fromisoformat(assessment["assessment_date"]) - timedelta(days=1)).isoformat()
+        t.verification_results = {**results, "assessment_as_of": {**assessment, "assessment_date": changed}}
+        return rc.WHY_ASSESSMENT_DATE.format(theirs=changed, ours=assessment["assessment_date"])
     if case == "assessment_run_changed":
         t.verification_results = {**results, "assessment_as_of": {**assessment, "run_id": str(uuid.uuid4())}}
         return rc.WHY_ASSESSMENT_RUN

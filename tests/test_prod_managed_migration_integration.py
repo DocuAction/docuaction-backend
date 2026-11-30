@@ -124,7 +124,10 @@ AREA1_FINAL = AREA1_PRESENT + ["rce_delivery_jobs"] + TRACEABILITY + [
     "rce_supplemental_npi_research",
     # 20261127_rce_record_sam_screen: append-only record-scoped SAM name-only screens - trigger + app SELECT/INSERT
     # only, owner-owned.
-    "rce_record_sam_screenings"]
+    "rce_record_sam_screenings",
+    # 20261130_iqvia_flg07_outcome: append-only per-record FLG-07 advisory outcomes - trigger + app SELECT/INSERT
+    # only, owner-owned.
+    "iqvia_flg07_record_outcome"]
 ENTRA_ADMIN = "entra_admin"
 CK = "ck_review_record_has_subject"
 
