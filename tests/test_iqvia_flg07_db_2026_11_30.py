@@ -37,11 +37,35 @@ EXPECTED = ["MATCHED", "AMBIGUOUS", "NOT_FOUND", "MISSING_IDENTIFIER", "PROCESSI
             "MATCHED"]
 
 
+async def _seed_like_production_intake(db, rows):
+    """Area 1 rows shaped exactly as `intake.py` writes them: `parsed` keeps each delivered cell verbatim while
+    the lifted `npi` column is `ParsedLine.get("NPI") or None` - i.e. STRIPPED. (The shared `seed_intake` helper
+    stores the column unstripped, which would hide the whitespace-provenance path this lane must record.)"""
+    import hashlib
+    import uuid
+    from app.tefca_registry.rce.reader import ParsedLine
+    from rce_traceability_support import RCE_FIELDS
+
+    intake_id, _ = await seed_intake(db, [], with_job=False)
+    for index, r in enumerate(rows, start=1):
+        raw = "|".join(r[f] for f in RCE_FIELDS)
+        line = ParsedLine(line_number=index + 1, raw_line=raw, values=[r[f] for f in RCE_FIELDS],
+                          parsed=dict(r), field_count=len(RCE_FIELDS))
+        db.add(m.RceSourceRecord(
+            id=uuid.uuid4(), source_intake_id=intake_id, line_number=line.line_number, raw_line=raw,
+            parsed=line.parsed, record_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            source_rce_id=line.get("id") or None, tefcaid=line.get("TEFCAID") or None,
+            hcid=line.get("HCID") or None, npi=(line.get("NPI") or None),
+            field_count=line.field_count, parse_status="ok", promotion_status="pending"))
+    await db.flush()
+    return intake_id
+
+
 async def _setup(db, tmp_path):
     rows = make_rows(len(SUBMITTED), arc="9.99.777.307")
     for r, npi in zip(rows, SUBMITTED):
         r["NPI"] = npi
-    intake_id, _ = await seed_intake(db, rows, with_job=False)
+    intake_id = await _seed_like_production_intake(db, rows)
     hco = [[f"{SYN}-F7-A", NPI_REGISTERED, "", f"{SYN} One", "02101"],
            [f"{SYN}-F7-B", NPI_VALID_OTHER, "", f"{SYN} Two a", "02101"],
            [f"{SYN}-F7-C", NPI_VALID_OTHER, "", f"{SYN} Two b", "02101"],
@@ -125,15 +149,16 @@ class TestFlg07Lane:
         db = rolled_back_db
         intake_id, root, approved = await _setup(db, tmp_path)
         from app.tefca_registry.rce import traceability_models as tm
-        before = (await db.execute(select(m.RceSourceRecord.npi).where(
-            m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
+        R = m.RceSourceRecord
+        cols = select(R.npi, R.parsed, R.raw_line).where(R.source_intake_id == intake_id).order_by(R.line_number)
+        before = [tuple(x) for x in (await db.execute(cols)).all()]
         issues_before = (await db.execute(select(func.count()).select_from(m.RceIssue))).scalar()
         dispo_before = (await db.execute(select(func.count()).select_from(tm.RceDispositionEvent))).scalar()
         await flg.run_batch(db, snapshot_id=approved.id, intake_id=intake_id, run_id="R1", actor=SYN, limit=50)
-        after = (await db.execute(select(m.RceSourceRecord.npi).where(
-            m.RceSourceRecord.source_intake_id == intake_id).order_by(m.RceSourceRecord.line_number))).scalars().all()
-        assert before == after                                             # submitted values preserved verbatim
-        assert after[-1] == f" {NPI_REGISTERED}"                           # padded value NOT trimmed at source
+        after = [tuple(x) for x in (await db.execute(cols)).all()]
+        assert before == after                                  # npi column, parsed cell and raw line untouched
+        assert after[-1][1]["NPI"] == f" {NPI_REGISTERED}"     # delivered cell still padded (never corrected)
+        assert after[-1][0] == NPI_REGISTERED                   # intake's stripped column, as production stores it
         # no issue (B1-B4 input) and no disposition is written by the advisory lane
         assert (await db.execute(select(func.count()).select_from(m.RceIssue))).scalar() == issues_before
         assert (await db.execute(select(func.count()).select_from(tm.RceDispositionEvent))).scalar() == dispo_before

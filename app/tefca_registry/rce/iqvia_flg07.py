@@ -102,8 +102,21 @@ class IqviaFlg07RecordOutcome(Base):
 
 
 def mask(value: str) -> str:
+    """Last four characters only for an NPI-length (or longer) value; anything shorter is fully masked, so a short
+    junk value is never stored verbatim."""
     v = value.strip()
-    return ("*" * max(len(v) - 4, 0)) + v[-4:] if v else ""
+    if len(v) < 10:
+        return "*" * len(v)
+    return ("*" * (len(v) - 4)) + v[-4:]
+
+
+def submitted_npi(parsed: Optional[Dict[str, Any]], npi_column: Optional[str]) -> Optional[str]:
+    """The NPI exactly as the delivery carried it. Intake stores `rce_source_records.npi` STRIPPED
+    (`reader.ParsedLine.get`), while `parsed` keeps the delivered cell verbatim; FLG-07 classifies the delivered
+    value so a whitespace normalization is visible and recorded. Falls back to the column when `parsed` lacks it."""
+    if isinstance(parsed, dict) and "NPI" in parsed:
+        return parsed.get("NPI")
+    return npi_column
 
 
 def rows_per_statement(cols_per_row: int) -> int:
@@ -189,7 +202,7 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
         raise ValueError(f"no source intake {intake_id}")
 
     R = m.RceSourceRecord
-    q = (select(R.id, R.line_number, R.npi, R.parse_status, R.canonical_entity_id)
+    q = (select(R.id, R.line_number, R.npi, R.parsed, R.parse_status, R.canonical_entity_id)
          .where(R.source_intake_id == intake_id)
          .order_by(R.line_number).limit(int(limit)))
     if after_line is not None:
@@ -204,7 +217,7 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
         await db.commit()
         return summary
 
-    decided = [(r, classify_submitted(r.npi, r.parse_status)) for r in records]
+    decided = [(r, classify_submitted(submitted_npi(r.parsed, r.npi), r.parse_status)) for r in records]
     lookups = sorted({d["lookup"] for _, d in decided if d["lookup"]})
     counts: Dict[str, int] = {}
     if lookups:

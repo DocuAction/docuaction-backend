@@ -47,6 +47,19 @@ def test_valid_npi_is_looked_up_as_submitted_and_whitespace_is_recorded_not_hidd
     assert "Matching order" in d["basis"]["normalization_basis"]
 
 
+@pytest.mark.parametrize("raw,masked", [("1234", "****"), ("N/A", "***"), ("12345", "*****"), ("", "")])
+def test_short_values_are_fully_masked_never_stored_verbatim(raw, masked):
+    assert flg.mask(raw) == masked
+    assert flg.classify_submitted(raw)["basis"]["submitted_masked"] == masked
+
+
+def test_submitted_npi_prefers_the_delivered_cell_over_the_stripped_column():
+    assert flg.submitted_npi({"NPI": f" {NPI_OK} "}, NPI_OK) == f" {NPI_OK} "
+    assert flg.submitted_npi({"NPI": ""}, None) == ""
+    assert flg.submitted_npi({}, NPI_OK) == NPI_OK                 # partial/absent parse: fall back to column
+    assert flg.submitted_npi(None, None) is None
+
+
 def test_unpadded_value_records_no_normalization():
     d = flg.classify_submitted(NPI_OK)
     assert d["basis"]["lookup_normalization"] == flg.LOOKUP_NORMALIZATION_NONE
