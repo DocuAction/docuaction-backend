@@ -552,6 +552,10 @@ def test_no_tefca_read_endpoint_sits_above_the_viewer_floor():
         # row or any delivered value. Not a new access decision.
         "/api/tefca/rce/iqvia/snapshots",
         "/api/tefca/rce/iqvia/snapshots/{snapshot_id}",
+        # 2026-11-30 FLG-07 run totals: the resume checkpoint of the per-record advisory lane, behind the identical
+        # gate (`require_role("reviewer")` + `_require_licensed_access`). Returns outcome COUNTS for one run only --
+        # no delivered value, no IQVIA row. Not a new access decision.
+        "/api/tefca/rce/iqvia/snapshots/{snapshot_id}/flg07-comparison/{run_id}",
         # 2026-10-13 delivery-clarity drafts: the IQVIA inventory status reads the same
         # licensed snapshot rows as snapshot discovery above and shares its gate (reviewer +
         # licensed access); it returns counters and one label only. The per-record exception

@@ -70,6 +70,8 @@ ABSENT = {"rce_source_intakes", "rce_source_records", "rce_ingestion_runs", "rce
           "rce_record_comments",
           # 20261115_rce_npi_research: FKs to rce_source_intakes/rce_source_records (already ABSENT above)
           "rce_supplemental_npi_research",
+          # 20261127_rce_record_sam_screen: FKs to rce_source_intakes/rce_source_records (already ABSENT above)
+          "rce_record_sam_screenings",
           # 20261003_preflight_shadow_workspace: the whole preflight/shadow-reassessment
           # chain FKs (directly or transitively) to rce_source_intakes/rce_source_records
           # or review_records (already ABSENT above) -- none of it could exist pre-chain
@@ -83,7 +85,11 @@ ABSENT = {"rce_source_intakes", "rce_source_records", "rce_ingestion_runs", "rce
           # it before the tables it references.
           "rce_disposition_followups",
           # 20261124_iqvia_reconciliation: FK to source_snapshot (ABSENT above).
-          "iqvia_snapshot_reconciliation"}
+          "iqvia_snapshot_reconciliation",
+          # 20261130_iqvia_flg07_outcome: FKs to source_snapshot, rce_source_intakes and rce_source_records (all
+          # ABSENT above). Its model is registered from rce/models.py (migration-owned), so it IS in the candidate
+          # metadata and must be named here or the fixture tries to create it before the tables it references.
+          "iqvia_flg07_record_outcome"}
 ADDITIVE = {"audit_logs": ["event_type", "outcome", "correlation_id"], "tefca_import_history": ["file_hash"]}
 AREA1 = {"rce_source_records", "rce_source_intakes", "rce_ingestion_runs",
          "rce_rule_execution_history", "rce_delivery_jobs",

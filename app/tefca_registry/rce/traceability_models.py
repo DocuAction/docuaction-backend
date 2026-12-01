@@ -85,6 +85,10 @@ MIGRATION_OWNED_TABLES = (
     "rce_delivery_report_links", "rce_record_comments",
     "rce_supplemental_npi_research",
     "rce_disposition_followups",
+    "rce_record_sam_screenings",
+    # Append-only FLG-07 advisory outcomes (Alembic 20261130_iqvia_flg07_outcome): a runtime-created copy would
+    # be owned by the app role with no append-only trigger, and the migration would then fail on it.
+    "iqvia_flg07_record_outcome",
 )
 
 

@@ -36,7 +36,11 @@ DECLARE
     -- -- owner must own it or the runtime role could drop its own trigger.
     'rce_record_comments',
     -- 20261115_rce_npi_research: append-only trigger + app SELECT/INSERT only -- owner-owned.
-    'rce_supplemental_npi_research'];
+    'rce_supplemental_npi_research',
+    -- 20261127_rce_record_sam_screen: append-only trigger + app SELECT/INSERT only -- owner-owned.
+    'rce_record_sam_screenings',
+    -- 20261130_iqvia_flg07_outcome: append-only trigger + app SELECT/INSERT only -- owner-owned.
+    'iqvia_flg07_record_outcome'];
   r record;
   owning_tbl text;
 BEGIN
