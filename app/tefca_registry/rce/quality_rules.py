@@ -359,6 +359,12 @@ def assessment_date(ctx: RecordContext) -> date:
         return raw
     if isinstance(raw, str) and raw.strip():
         return date.fromisoformat(raw.strip()[:10])
+    # Near-unreachable in production (the engine always sets the date), but a
+    # silent wall-clock fallback is exactly what D-12 exists to make visible.
+    import logging
+    logging.getLogger(__name__).warning(
+        "RecordContext.dataset carries no assessment_date; falling back to "
+        "date.today() — this run's date-gated rule bases depend on wall clock.")
     return date.today()
 
 
@@ -1312,6 +1318,18 @@ NON_QUALITY_ISSUE_TYPES: Dict[str, Tuple[str, str, str]] = {
 #: Rules whose findings may ever be applied without a human. Enforced in
 #: `curation.py`; listed here so the set is reviewable in one place.
 AUTO_SAFE_RULES = frozenset({"FMT-001", "FMT-002", "FMT-004"})
+
+#: Rules whose findings never take a corrected value, whatever correction
+#: authority the finding carries. The finding is still raised for a person to
+#: review (its authority is unchanged, so it still opens a review case); what
+#: is removed is "Correct with value". Enforced in `curation`, which also tells
+#: the exception ledger so the UI does not offer it.
+#:
+#: FMT-003 (owner decision 2026-11-19): a ZIP/state mismatch cannot say which
+#: of the two fields is wrong, and the value it stores is the PAIR
+#: "<zip> / <state>", which is the value of neither column.
+NON_CORRECTABLE_RULES = frozenset({"FMT-003"})
+
 
 
 class DuplicateRuleId(RuntimeError):

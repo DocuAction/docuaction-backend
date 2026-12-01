@@ -418,6 +418,29 @@ def test_no_tefca_read_endpoint_sits_above_the_viewer_floor():
         # /api/tefca/arc/reviews/{review_id}/history is viewer, and returns the
         # full chain including superseded events.
         "/api/tefca/arc/qa-queue",
+        # Release-transition processing barrier — admin (8). An OPERATIONAL
+        # release-control surface, not entity data: it returns only the
+        # barrier state, the reason, WHO set it (a staff email address — the
+        # same LOGIN-013 category the /api/tefca/audit-trail exception turns
+        # on) and the verified drain check. That drain check briefly acquires
+        # the EXCLUSIVE advisory lock every classification transaction holds
+        # in shared mode — a (bounded) interference vector on live
+        # processing, which is the /api/tefca/qa/sweep precedent: modelled as
+        # a GET, but operationally more than a dashboard read. The barrier's
+        # effect is fully visible to every role anyway: a blocked request
+        # receives 409 PROCESSING_BARRIER_ACTIVE with a plain-language body.
+        "/api/tefca/arc/processing-barrier",
+        # Classification-configuration readback — admin (8). The release
+        # sequence's step-5 readback: effective rules (which a viewer can
+        # already read via /api/tefca/arc/review-rules), the EX-3 producer
+        # flag's raw environment value, the flag/component consistency
+        # verdict and the barrier status above (same staff-email and
+        # drain-probe considerations). Raw runtime environment configuration
+        # is infrastructure state, not entity data — the
+        # /api/tefca/rce/iqvia/staging-capacity precedent: the gate is about
+        # who may inspect release configuration, not about hiding data a
+        # reviewer needs.
+        "/api/tefca/arc/classification-config",
         # Development-only diagnostic — reviewer (4). This route does not exist
         # in production: app/Tefca/routes.py registers demo_router inside
         # `if settings.is_development:`, and production runs
@@ -443,6 +466,16 @@ def test_no_tefca_read_endpoint_sits_above_the_viewer_floor():
         # and verification coverage. Same principle as the audit-trail and
         # export exceptions above: the viewer role exists so that a person can
         # follow the work without seeing the identifiers.
+        # Delivery processing that follows an analyst decision (2026-11-18) -
+        # reviewer (4), the SAME floor as /exceptions and /dispositions listed
+        # below, of which these are the companion reads: each row names the
+        # finding, the record, the decision taken and the STAFF MEMBER who took
+        # it (the LOGIN-013 category the audit-trail exception turns on). A
+        # viewer still sees what they need to follow the work: the job detail
+        # and the dashboard carry the counts-only summary and the
+        # "reconciliation not current" notice at viewer.
+        "/api/tefca/rce/disposition-processing/{processing_id}",
+        "/api/tefca/rce/deliveries/{intake_id}/disposition-processing",
         "/api/tefca/rce/deliveries/{intake_id}/records",
         "/api/tefca/rce/deliveries/{intake_id}/curated",
         "/api/tefca/rce/curated/{curated_id}/lineage",
@@ -474,6 +507,32 @@ def test_no_tefca_read_endpoint_sits_above_the_viewer_floor():
         # /exceptions and the per-(source,outcome) lists. Not a new access
         # decision.
         "/api/tefca/rce/deliveries/{intake_id}/sam-extract/candidates",
+        # ── Review-cycle identity pre-check (2026-11-25) ── A read-only PREVIEW
+        # of the program_manager-only POST beside it (which members that cycle
+        # could not review for identity reasons). It carries the role of the
+        # act it previews: deciding whether and how to run the cycle is the
+        # Program Manager's, and the list names delivered references.
+        "/api/tefca/workflow/deliveries/{intake_id}/review-cycle/identity-precheck",
+        # ── Record comments (2026-11-12) ── Same floor, same principle, as the
+        # per-record reads above: the list returns reviewer-authored QA
+        # commentary about named records, with the second reviewer's attribution
+        # and the importing staff member's email (`imported_by`) - the same
+        # staff-identity category the /api/tefca/audit-trail and
+        # /api/tefca/arc/qa-queue exceptions turn on (LOGIN-013: a viewer sees no
+        # PII anywhere). A viewer keeps every read that carries no such content;
+        # the comment WRITE path is qalead (audited 403). A new access decision
+        # for reviewers is not made here: reviewer is already the floor for
+        # delivered values on this router. Flagged on the PR for confirmation.
+        "/api/tefca/rce/deliveries/{intake_id}/comments",
+        # ── Supplemental NPI research (2026-11-15) ── Same floor and the same
+        # reasoning as the comments read above: the list returns researched NPIs
+        # for NAMED delivered records with the researcher's staff email
+        # (`researcher`) and the analyst's free-text rationale - the staff-identity
+        # category LOGIN-013 keeps from a viewer. The WRITE path is `reviewer`
+        # (the analyst floor). No new access decision is made here: reviewer is
+        # already the floor for delivered values on this router. Flagged on the
+        # PR for confirmation.
+        "/api/tefca/rce/deliveries/{intake_id}/supplemental-npi-research",
         # ── IQVIA Release 1 application journey (2026-10-02) ──
         # Snapshot status/progress/reconciliation for a staged licensed
         # extract -- reviewer (4), the SAME floor `source_matching.
@@ -493,6 +552,10 @@ def test_no_tefca_read_endpoint_sits_above_the_viewer_floor():
         # row or any delivered value. Not a new access decision.
         "/api/tefca/rce/iqvia/snapshots",
         "/api/tefca/rce/iqvia/snapshots/{snapshot_id}",
+        # 2026-11-30 FLG-07 run totals: the resume checkpoint of the per-record advisory lane, behind the identical
+        # gate (`require_role("reviewer")` + `_require_licensed_access`). Returns outcome COUNTS for one run only --
+        # no delivered value, no IQVIA row. Not a new access decision.
+        "/api/tefca/rce/iqvia/snapshots/{snapshot_id}/flg07-comparison/{run_id}",
         # 2026-10-13 delivery-clarity drafts: the IQVIA inventory status reads the same
         # licensed snapshot rows as snapshot discovery above and shares its gate (reviewer +
         # licensed access); it returns counters and one label only. The per-record exception

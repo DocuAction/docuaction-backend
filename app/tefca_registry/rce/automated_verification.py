@@ -43,6 +43,23 @@ repeated batch call for the same delivery therefore only ever processes the
 entities that do not have one yet, converges to zero remaining work, and never
 re-spends quota on an entity already looked up.
 
+IDENTITY FIRST (2026-11-25)
+───────────────────────────
+Evidence is stored per ENTITY, and `resolve_entity` resolves a delivered
+reference globally. Before either scope asks a source or adds anything to the
+session, the record must pass `verification_findings.validated_delivery_context`
+(the reference resolves to the queued entity; exactly one delivered record of
+this delivery carries it and links that entity; the probes would use the NPI
+that record delivered). A refused record gets NOTHING: no evidence row, no
+ledger finding, no identifier or entity status change. It is reported
+(`IDENTITY_REFUSED` in the batch `outcomes`, counted in `identity_refused`)
+and stays not-covered. Because a refusal leaves no row behind, the batch walks
+past refused entities instead of being stopped by them, and the scheduler
+puts a delivery whose only remaining entities are refusals on a process-local
+hold instead of ticking it forever — see `run_coverage_batch` and
+`_identity_holds`. No attempt marker is stored; a durable one would need
+schema and is not introduced here.
+
 BATCHING AND RESUMABILITY
 ──────────────────────────
 `run_coverage_batch` processes at most `batch_size` not-yet-covered entities
@@ -61,6 +78,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -108,6 +126,32 @@ TERMINAL_OUTCOMES = frozenset({
 #: not "done". Kept out of TERMINAL_OUTCOMES so a caller can tell the two
 #: apart without inspecting the string.
 
+#: The attempt was REFUSED at identity validation, before any source was asked
+#: (2026-11-25). Nothing is gathered and nothing is persisted for it: no
+#: evidence row, no ledger finding, no identifier or entity status change. It
+#: is not a statement about the entity and not a terminal classification, so
+#: it is kept out of TERMINAL_OUTCOMES; the entity stays not-covered and the
+#: refusal is counted in the batch result (`identity_refused`).
+OUTCOME_IDENTITY_REFUSED = "IDENTITY_REFUSED"
+
+#: A NAME-ONLY screen of one delivered record's submitted name was recorded RECORD-SCOPED
+#: (`rce_record_sam_screenings`; owner, 2026-11-27). Deliberately NOT a terminal ENTITY outcome: nothing was
+#: written to the entity evidence store, so the ENTITY stays not-covered for the edition and no other record's
+#: NPI-based screening is satisfied. The record's own result is in `name_only_outcome`.
+OUTCOME_NAME_ONLY_RECORDED = "NAME_ONLY_RECORDED"
+
+#: How many identity refusals one `run_coverage_batch` call may step over
+#: while looking for entities it is allowed to look up. A refusal persists
+#: nothing, so a refused entity stays in the not-covered set and is seen again
+#: by every call; without stepping over them, `batch_size` refused entities at
+#: the front of the list would stop the delivery's coverage for good. The cap
+#: bounds the per-call cost (each refusal is a few local reads, no source
+#: call); a call that reaches it says so and returns the cursor to continue.
+MAX_IDENTITY_REFUSALS_PER_CALL = 1000
+
+#: Minimum rows fetched per candidate query inside one batch call.
+CANDIDATE_PAGE_SIZE = 100
+
 #: Dimension-level disposition -> this module's per-source outcome. Mirrors
 #: `verification_coverage.py`'s own `_DIMENSION_DISPOSITION`, which this
 #: module's evidence rows are read back through — the mapping here decides
@@ -134,6 +178,7 @@ _ELIGIBLE_NOT_COVERED_SQL = """
     WHERE r.source_intake_id = CAST(:intake_id AS uuid)
       AND r.canonical_entity_id IS NOT NULL
       AND r.rce_org_oid IS NOT NULL
+      AND (CAST(:after AS uuid) IS NULL OR r.canonical_entity_id > CAST(:after AS uuid))
       AND NOT EXISTS (
           SELECT 1 FROM tefca_dimension_evidence d
           WHERE d.entity_id = CAST(r.canonical_entity_id AS TEXT)
@@ -169,7 +214,16 @@ _NOT_COVERED_COUNT_SQL = """
 #: other sources, so no quota is re-spent on an already-covered entity.
 SCOPE_FULL = "full"
 SCOPE_SAM_EXTRACT = "sam_extract"
-SCOPES = (SCOPE_FULL, SCOPE_SAM_EXTRACT)
+#: EDITION-BOUND extract screen (2026-11-26). Methodology v1.4 §55 / IN-04 / step 4: screen against a DATED
+#: extract, "run authorized checks against fixed source versions" and "append attributable outcomes". The plain
+#: `sam_extract` scope skips any entity that has ANY extract row, so an entity screened against an October edition
+#: is never screened again and its October answer is what the policy reads. This scope selects every eligible
+#: entity of the delivery that has no extract row FOR ONE PINNED EDITION (the extract's SHA-256), screens it, and
+#: APPENDS a row carrying that edition's filename, publication date, hash and matching basis. Older rows are never
+#: touched. The run is pinned: a batch refuses to start, and a single screen is not persisted, when the edition in
+#: memory is not the pinned one - an edition cannot change part-way through a population.
+SCOPE_SAM_EXTRACT_EDITION = "sam_extract_edition"
+SCOPES = (SCOPE_FULL, SCOPE_SAM_EXTRACT, SCOPE_SAM_EXTRACT_EDITION)
 
 EXTRACT_SOURCE = "SAM_EXTRACT_SUPPLEMENTARY"
 
@@ -186,6 +240,7 @@ _SAM_EXTRACT_NOT_COVERED_SQL = """
     WHERE r.source_intake_id = CAST(:intake_id AS uuid)
       AND r.canonical_entity_id IS NOT NULL
       AND r.rce_org_oid IS NOT NULL
+      AND (CAST(:after AS uuid) IS NULL OR r.canonical_entity_id > CAST(:after AS uuid))
       AND NOT EXISTS (
           SELECT 1 FROM tefca_dimension_evidence d
           WHERE d.entity_id = CAST(r.canonical_entity_id AS TEXT)
@@ -207,6 +262,110 @@ _SAM_EXTRACT_NOT_COVERED_COUNT_SQL = """
       )
 """
 
+#: SCOPE_SAM_EXTRACT_EDITION: not covered = no extract row attributed to THE PINNED edition. The edition is
+#: identified by the SHA-256 of the extract CSV the row itself records (`original_values.extract_sha256`), never by
+#: a date the cycle or the batch assumes.
+_SAM_EXTRACT_EDITION_NOT_COVERED_SQL = """
+    SELECT DISTINCT ON (r.canonical_entity_id)
+           r.rce_org_oid, r.canonical_entity_id
+    FROM rce_curated_records r
+    WHERE r.source_intake_id = CAST(:intake_id AS uuid)
+      AND r.canonical_entity_id IS NOT NULL
+      AND r.rce_org_oid IS NOT NULL
+      AND (CAST(:after AS uuid) IS NULL OR r.canonical_entity_id > CAST(:after AS uuid))
+      AND NOT EXISTS (
+          SELECT 1 FROM tefca_dimension_evidence d
+          WHERE d.entity_id = CAST(r.canonical_entity_id AS TEXT)
+            AND d.source = 'SAM_EXTRACT_SUPPLEMENTARY'
+            AND d.original_values ->> 'extract_sha256' = :edition_sha256
+      )
+    ORDER BY r.canonical_entity_id, r.rce_org_oid
+    LIMIT :limit
+"""
+
+_SAM_EXTRACT_EDITION_NOT_COVERED_COUNT_SQL = """
+    SELECT count(DISTINCT r.canonical_entity_id)
+    FROM rce_curated_records r
+    WHERE r.source_intake_id = CAST(:intake_id AS uuid)
+      AND r.canonical_entity_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM tefca_dimension_evidence d
+          WHERE d.entity_id = CAST(r.canonical_entity_id AS TEXT)
+            AND d.source = 'SAM_EXTRACT_SUPPLEMENTARY'
+            AND d.original_values ->> 'extract_sha256' = :edition_sha256
+      )
+"""
+
+#: With `name_only_submitted`: the edition candidate set, minus a (reference, entity) whose delivered record already
+#: has a record-scoped name-only screen for THIS edition - otherwise such a record would be selected again on every
+#: call, because a name-only screen deliberately never marks the ENTITY covered. Only the record that reference
+#: anchors is excluded: another reference of the same entity (a sibling record) is still selected and screened on
+#: its own basis.
+_SAM_EXTRACT_EDITION_NAME_ONLY_NOT_COVERED_SQL = _SAM_EXTRACT_EDITION_NOT_COVERED_SQL.replace(
+    "    ORDER BY r.canonical_entity_id, r.rce_org_oid",
+    """      AND NOT EXISTS (
+          SELECT 1 FROM rce_record_sam_screenings s
+          JOIN rce_curated_records r2 ON r2.source_record_id = s.source_record_id
+          WHERE s.source_intake_id = r.source_intake_id
+            AND s.extract_sha256 = :edition_sha256
+            AND r2.source_intake_id = r.source_intake_id
+            AND r2.canonical_entity_id = r.canonical_entity_id
+            AND r2.rce_org_oid = r.rce_org_oid
+      )
+    ORDER BY r.canonical_entity_id, r.rce_org_oid""")
+assert _SAM_EXTRACT_EDITION_NAME_ONLY_NOT_COVERED_SQL != _SAM_EXTRACT_EDITION_NOT_COVERED_SQL
+
+#: Record-scoped name-only screens of one delivery for one edition, by outcome (counts only).
+_NAME_ONLY_RECORDED_COUNT_SQL = """
+    SELECT outcome, count(*) FROM rce_record_sam_screenings
+    WHERE source_intake_id = CAST(:intake_id AS uuid) AND extract_sha256 = :edition_sha256
+    GROUP BY outcome
+"""
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+#: The ONE unsuccessful screen that is a fact about the entity rather than the source:
+#: `SAMExtractConnector.screen` found neither a usable NPI nor an organisation name. Only this is recorded as
+#: "attempted, not screened" against the pinned edition; every other unsuccessful screen is retried.
+NOT_SCREENABLE_ENTITY_PREFIX = "no_usable_identifier"
+
+
+class SamExtractEditionRefused(RuntimeError):
+    """An edition-bound batch cannot run as asked: no valid pinned edition, the extract cannot screen now, or the
+    edition in memory is not the pinned one. Refused before anything is selected or written."""
+
+
+async def pinned_edition_problem(edition_sha256: Optional[str]) -> Optional[str]:
+    """Why an edition-bound screen against `edition_sha256` cannot run now, or None. Loads the extract the way
+    a screen would (same flag, load and freshness checks), then compares the loaded edition's hash."""
+    from app.Tefca import sam_extract as se
+
+    pinned = (edition_sha256 or "").strip().lower()
+    if not _SHA256_RE.match(pinned):
+        return "edition_sha256 must be the 64-hex SHA-256 of the extract edition to pin"
+    not_ready = await se.screening_not_ready_reason()
+    if not_ready:
+        return f"the SAM public extract cannot screen now: {not_ready}"
+    loaded = se.loaded_edition()
+    if (loaded.get("extract_sha256") or "").lower() != pinned:
+        return (f"the extract edition in memory ({loaded.get('publication_date')}, sha256 "
+                f"{(loaded.get('extract_sha256') or 'none')[:12]}...) is not the pinned edition "
+                f"({pinned[:12]}...); nothing was screened. Pin the loaded edition or wait for the pinned one.")
+    return None
+
+
+class NameOnlyStoreNotApplied(RuntimeError):
+    """A name-only batch was requested but the record-scoped store (`rce_record_sam_screenings`, migration
+    20261127_rce_record_sam_screen) does not exist. Refused before anything is selected or written."""
+
+
+async def _assert_name_only_store(db) -> None:
+    if (await db.execute(text("SELECT to_regclass('public.rce_record_sam_screenings')"))).scalar() is None:
+        raise NameOnlyStoreNotApplied(
+            "NAME_ONLY_STORE_NOT_APPLIED: rce_record_sam_screenings does not exist; the "
+            "20261127_rce_record_sam_screen migration has not been applied through the governed release path. "
+            "Nothing was screened or written.")
+
 
 class SamExtractScreeningDisabled(RuntimeError):
     """A sam_extract-scope batch was requested while ENABLE_SAM_EXTRACT_SCREENING
@@ -226,17 +385,26 @@ def automated_coverage_enabled() -> bool:
     return os.environ.get(ENV_FLAG, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-async def coverage_progress(db, intake_id, *, scope: str = SCOPE_FULL) -> Dict[str, int]:
+async def coverage_progress(db, intake_id, *, scope: str = SCOPE_FULL,
+                            edition_sha256: Optional[str] = None) -> Dict[str, Any]:
     """Read-only: how many of the delivery's eligible entities still need a
     first coverage attempt (for `scope="sam_extract"`: a first SAM-extract
-    row). Never writes."""
-    count_sql = (_SAM_EXTRACT_NOT_COVERED_COUNT_SQL if scope == SCOPE_SAM_EXTRACT
-                 else _NOT_COVERED_COUNT_SQL)
+    row; for `scope="sam_extract_edition"`: a row for the pinned edition). Never writes."""
+    params: Dict[str, Any] = {"intake_id": str(intake_id)}
+    if scope == SCOPE_SAM_EXTRACT_EDITION:
+        count_sql = _SAM_EXTRACT_EDITION_NOT_COVERED_COUNT_SQL
+        params["edition_sha256"] = (edition_sha256 or "").strip().lower()
+    elif scope == SCOPE_SAM_EXTRACT:
+        count_sql = _SAM_EXTRACT_NOT_COVERED_COUNT_SQL
+    else:
+        count_sql = _NOT_COVERED_COUNT_SQL
     eligible = int((await db.execute(
         text(_ELIGIBLE_COUNT_SQL), {"intake_id": str(intake_id)})).scalar() or 0)
-    remaining = int((await db.execute(
-        text(count_sql), {"intake_id": str(intake_id)})).scalar() or 0)
-    return {"eligible": eligible, "remaining": remaining, "covered": eligible - remaining}
+    remaining = int((await db.execute(text(count_sql), params)).scalar() or 0)
+    out: Dict[str, Any] = {"eligible": eligible, "remaining": remaining, "covered": eligible - remaining}
+    if scope == SCOPE_SAM_EXTRACT_EDITION:
+        out["edition_sha256"] = params["edition_sha256"]
+    return out
 
 
 def _classify_entity_outcome(evidence: Dict[str, Any]) -> str:
@@ -289,6 +457,52 @@ async def _entity_row_shape(db, entity_uuid) -> Optional[Any]:
     return await db.get(reg.TefcaRegEntity, entity_uuid)
 
 
+def _identity_refused(ref: str, canonical_entity_id, reason: Optional[str]) -> Dict[str, Any]:
+    """The result of an attempt refused at identity validation. `entity_id`
+    is the QUEUED entity (the one the delivery's curated record links), never
+    the entity the reference happens to resolve to now."""
+    return {"ref": ref,
+            "entity_id": str(canonical_entity_id) if canonical_entity_id else None,
+            "outcome": OUTCOME_IDENTITY_REFUSED,
+            "reason": reason or "identity validation refused this record",
+            "persisted": False, "dimensions_recorded": 0}
+
+
+def _not_resolved(ref: str, canonical_entity_id) -> Dict[str, Any]:
+    """The result for a reference that does not resolve to a registry entity. Outcome and reason are what they
+    always were (NOT_ELIGIBLE); `not_resolved` / `persisted` say that no source was asked and nothing was stored,
+    so the batch can step over it like a refusal instead of counting it as a lookup that never happened."""
+    return {"ref": ref, "entity_id": str(canonical_entity_id) if canonical_entity_id else None,
+            "outcome": OUTCOME_NOT_ELIGIBLE, "reason": "entity did not resolve for this reference",
+            "not_resolved": True, "persisted": False, "dimensions_recorded": 0}
+
+
+async def _validate_attempt_identity(db, *, ref: str, canonical_entity_id, intake_id, entity):
+    """IDENTITY FIRST, for both coverage scopes: (context, probe_npi, None)
+    when the attempt may proceed, (None, None, refusal result) when it may
+    not. Runs before any source is asked and before anything is added to the
+    session, so a refusal leaves nothing behind.
+
+    `resolve_entity` resolves a reference GLOBALLY and evidence is stored
+    under the resolved entity, so all of `validated_delivery_context` must
+    hold first: the reference resolves to the QUEUED entity, exactly one
+    delivered record of THIS delivery carries it and links that entity, and
+    the NPI the probes will be asked about is the NPI that record delivered.
+    `resolved_probe_npi` makes the last comparison cover every probe family
+    (the RCE NPI and the FHIR NPI identifiers must be the same NPI)."""
+    from app.tefca_registry.rce import verification_findings as vf
+
+    probe_npi, conflict = vf.resolved_probe_npi(entity)
+    if conflict:
+        return None, None, _identity_refused(ref, canonical_entity_id, conflict)
+    context, refusal = await vf.validated_delivery_context(
+        db, intake_id=intake_id, ref=ref, queued_entity_id=canonical_entity_id,
+        entity=entity, probe_npi=probe_npi)
+    if context is None:
+        return None, None, _identity_refused(ref, canonical_entity_id, refusal)
+    return context, probe_npi, None
+
+
 async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
                                   intake_id, actor: str = "SYSTEM",
                                   local_store=None) -> Dict[str, Any]:
@@ -298,7 +512,14 @@ async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
     exception that would stop the rest of the batch (see `run_coverage_batch`,
     which still wraps this in try/except as a second line of defence for a
     genuinely unexpected error, e.g. a programming bug in this function
-    itself)."""
+    itself).
+
+    IDENTITY FIRST (2026-11-25): when the shared identity validation refuses
+    the record, no source is asked and NOTHING is persisted — no evidence
+    row, no ledger finding, no identifier or entity status change. The result
+    is `IDENTITY_REFUSED` with the reason, and `run_coverage_batch` counts
+    it. The entity stays not-covered; the batch steps over it rather than
+    writing evidence to make it look attempted (see `run_coverage_batch`)."""
     from app.Tefca.entity_resolution import resolve_entity
     from app.Tefca.evidence_service import EvidenceService, evidence_rows_for_persistence
     from app.Tefca.models import TEFCADimensionEvidence
@@ -307,9 +528,14 @@ async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
 
     entity = await resolve_entity(db, ref)
     if entity is None:
-        return {"ref": ref, "outcome": OUTCOME_NOT_ELIGIBLE,
-                "reason": "entity did not resolve for this reference"}
+        return _not_resolved(ref, canonical_entity_id)
 
+    context, probe_npi, refused = await _validate_attempt_identity(
+        db, ref=ref, canonical_entity_id=canonical_entity_id, intake_id=intake_id, entity=entity)
+    if refused is not None:
+        return refused
+    # Validated: the reference resolves to the queued entity, so the two ids
+    # are the same registry entity.
     entity_uuid = entity.get("_registry_entity_id") or canonical_entity_id
     service = EvidenceService(local_store=local_store or make_local_store(db))
 
@@ -328,14 +554,16 @@ async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
         row["review_cycle_id"] = None
         db.add(TEFCADimensionEvidence(**row))
 
+    ledger_failure = None
     if entity_uuid is not None:
         try:
             from app.services.npi_validator import is_valid_npi  # noqa: F401 - availability check only
-            npi = None
-            from app.Tefca import rce_fields
-            npi = rce_fields.rce_npi(entity)
-            await vf.record_from_evidence(db, entity_id=entity_uuid, npi=npi, evidence=evidence)
+            # On the delivered record the shared validation established (the writer owns the savepoint around
+            # its identifier change and insert).
+            await vf.record_from_evidence(db, entity_id=entity_uuid, npi=probe_npi or None, evidence=evidence,
+                                          source_record_id=context["source_record_id"], intake_id=intake_id)
         except Exception as exc:  # noqa: BLE001 - the issue ledger must not fail coverage
+            ledger_failure = type(exc).__name__
             logger.error("automated coverage: NPI outcome not recorded for %s: %s",
                         entity_uuid, type(exc).__name__, exc_info=True)
         try:
@@ -351,7 +579,10 @@ async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
                         db, entity_id=entity_uuid, npi=rce_fields.rce_npi(entity),
                         org_name=(rce_fields.rce_value(entity, "name")
                                   or entity.get("name") or "").strip() or None,
-                        extract=extract_values, intake_id=intake_id)
+                        extract=extract_values, intake_id=intake_id,
+                        # The delivered record identity was validated for, not
+                        # "the entity's latest record in this delivery".
+                        source_record_id=context["source_record_id"])
         except Exception as exc:  # noqa: BLE001 - the issue ledger must not fail coverage
             logger.error("automated coverage: SAM-extract candidate not recorded for %s: %s",
                          entity_uuid, type(exc).__name__, exc_info=True)
@@ -363,13 +594,94 @@ async def record_coverage_attempt(db, *, ref: str, canonical_entity_id,
             row.updated_at = datetime.utcnow()
 
     await db.flush()
-    return {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
-            "outcome": outcome, "dimensions_recorded": len(rows)}
+    result = {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
+              "outcome": outcome, "dimensions_recorded": len(rows)}
+    if ledger_failure:
+        result["ledger_recorded"] = False                          # class name only, never message text
+        result["ledger_error_class"] = ledger_failure
+    return result
+
+
+#: `screen_basis` of a screen of ONLY the delivered record's submitted name (owner, 2026-11-27).
+SCREEN_BASIS_NAME_ONLY_SUBMITTED = "SUBMITTED_VALUES_NAME_ONLY"
+
+#: Outcomes of a record-scoped name-only screen (`RceRecordSamScreening.outcome`).
+NAME_ONLY_CANDIDATE = "CANDIDATE"
+NAME_ONLY_NO_CANDIDATE = "NO_CANDIDATE"
+NAME_ONLY_NOT_SCREENED = "NOT_SCREENED"
+
+
+async def _name_only_submitted_context(db, *, ref: str, canonical_entity_id, intake_id, entity):
+    """For an entity identity validation refused: the delivered-record context for a NAME-ONLY screen on
+    submitted values, or None (the refusal stands).
+
+    Eligibility is the CLASSIFIER's, exactly (owner, 2026-11-27):
+      * blank NPI = `arc_pipeline._submitted_npi(record) == ""` (the delivered value, stripped). A record that
+        submitted ANY non-blank value - a different NPI, "N/A", "PENDING" - keeps its refusal: the classifier
+        treats it as a submitted NPI, and an NPI question is a person's to resolve;
+      * the delivery's assessment date (`assessment_context.resolve_assessment_date`) is on or after
+        `arc_pipeline.BLANK_NPI_SUBMITTED_VALUES_EFFECTIVE`, so an earlier delivery stays exactly as it was.
+    `validated_delivery_context` is run with NO probe NPI, so every other identity check still holds: the
+    reference resolves to the QUEUED entity, exactly one delivered record of this delivery carries it and links that
+    entity, and that record is readable. A record with no submitted name keeps its refusal too."""
+    from app.tefca_registry.rce import arc_pipeline as ap
+    from app.tefca_registry.rce import assessment_context
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import verification_findings as vf
+
+    assessment = await assessment_context.resolve_assessment_date(db, intake_id)
+    if str(getattr(assessment, "source", "") or "").startswith("fallback_"):
+        # No completed run supplies the delivery's own assessment date; the resolver fell back to the wall clock,
+        # which would let an EARLIER delivery pass the guard. Refuse rather than guess (independent re-review).
+        return None
+    if assessment.value < ap.BLANK_NPI_SUBMITTED_VALUES_EFFECTIVE:
+        return None
+    context, _refusal = await vf.validated_delivery_context(
+        db, intake_id=intake_id, ref=ref, queued_entity_id=canonical_entity_id, entity=entity, probe_npi="")
+    if context is None:
+        return None
+    record = await db.get(m.RceSourceRecord, context["source_record_id"])
+    if record is None or ap._submitted_npi(record) != "":
+        return None
+    name = str(((getattr(record, "parsed", None) or {}).get("name")) or "").strip()
+    if not name:
+        return None
+    return {**context, "delivered_name": name}
+
+
+async def _record_name_only_screening(db, *, context, intake_id, entity_uuid, screen, edition: Dict[str, Any],
+                                      outcome: str, candidate_count, not_screened_reason, issue_id,
+                                      actor: str) -> None:
+    """Insert the record-scoped result of one name-only screen. Nothing is written to the entity evidence store."""
+    from app.core import request_context
+    from app.tefca_registry.rce import models as m
+
+    db.add(m.RceRecordSamScreening(
+        id=uuid.uuid4(),
+        source_intake_id=intake_id,
+        source_record_id=context["source_record_id"],
+        canonical_entity_id=entity_uuid,
+        screen_basis=SCREEN_BASIS_NAME_ONLY_SUBMITTED,
+        identity_confirmed=False,
+        extract_sha256=(edition.get("extract_sha256") or "").lower(),
+        extract_filename=edition.get("extract_filename"),
+        publication_date=(str(edition.get("publication_date"))[:10] if edition.get("publication_date") else None),
+        outcome=outcome,
+        candidate_count=candidate_count,
+        not_screened_reason=(not_screened_reason or None) and str(not_screened_reason)[:300],
+        issue_id=issue_id,
+        screened_by=(actor or "SYSTEM")[:320],                     # screened_at: the database clock
+        correlation_id=request_context.correlation_id()[:64],
+    ))
+    await db.flush()
 
 
 async def record_sam_extract_attempt(db, *, ref: str,
                                      canonical_entity_id,
-                                     intake_id=None) -> Dict[str, Any]:
+                                     intake_id,
+                                     required_edition_sha256: Optional[str] = None,
+                                     name_only_submitted: bool = False,
+                                     actor: str = "SYSTEM") -> Dict[str, Any]:
     """Run ONLY the SAM public-extract supplementary screen for one entity and
     append ONLY that source's evidence row. Never calls `build_evidence`, so
     no other source is re-asked and no quota is re-spent. The row is built by
@@ -377,7 +689,13 @@ async def record_sam_extract_attempt(db, *, ref: str,
     persisted item cannot drift from what a full generation would have written.
 
     Like `record_coverage_attempt`, a connector-level failure is recorded as
-    an outcome (RETRY_PENDING), never raised out of the batch."""
+    an outcome (RETRY_PENDING), never raised out of the batch.
+
+    IDENTITY FIRST (2026-11-25), exactly as in `record_coverage_attempt`: a
+    record the shared identity validation refuses is not screened, gets no
+    `SAM_EXTRACT_SUPPLEMENTARY` row, no candidate finding and no status
+    change; the result is `IDENTITY_REFUSED`. A candidate finding is written
+    on the delivered record the validation established."""
     from app.Tefca import rce_fields
     from app.Tefca.connectors import _extract_npi
     from app.Tefca.entity_resolution import resolve_entity
@@ -389,13 +707,31 @@ async def record_sam_extract_attempt(db, *, ref: str,
 
     entity = await resolve_entity(db, ref)
     if entity is None:
-        return {"ref": ref, "outcome": OUTCOME_NOT_ELIGIBLE,
-                "reason": "entity did not resolve for this reference"}
+        return _not_resolved(ref, canonical_entity_id)
+
+    context, _probe_npi, refused = await _validate_attempt_identity(
+        db, ref=ref, canonical_entity_id=canonical_entity_id, intake_id=intake_id, entity=entity)
+    name_only = False
+    if refused is not None:
+        # NAME-ONLY ON SUBMITTED VALUES (owner, 2026-11-27): an explicit opt-in, edition-pinned only. Methodology
+        # §SAM screens the normalized name when no NPI is usable; a delivered record with a blank NPI was refused
+        # outright because the registry entity's NPI differs from what was delivered.
+        if not (name_only_submitted and required_edition_sha256):
+            return refused
+        context = await _name_only_submitted_context(
+            db, ref=ref, canonical_entity_id=canonical_entity_id, intake_id=intake_id, entity=entity)
+        if context is None:
+            return refused
+        name_only = True
     entity_uuid = entity.get("_registry_entity_id") or canonical_entity_id
 
-    npi = rce_fields.rce_npi(entity) or _extract_npi(entity)
-    org_name = (rce_fields.rce_value(entity, "name")
-                or entity.get("name") or "").strip()
+    if name_only:
+        npi = None                                   # the registry NPI is never sent
+        org_name = context["delivered_name"]         # the delivered record's ORIGINAL submitted name
+    else:
+        npi = rce_fields.rce_npi(entity) or _extract_npi(entity)
+        org_name = (rce_fields.rce_value(entity, "name")
+                    or entity.get("name") or "").strip()
     try:
         screen = await SAMExtractConnector().screen(npi, org_name)
     except Exception as exc:  # noqa: BLE001 - an outage must not crash the batch
@@ -407,6 +743,44 @@ async def record_sam_extract_attempt(db, *, ref: str,
 
     dim = Dimension.D3_EXCLUSION_REVOCATION.value
     items, candidate = sam_extract_evidence_items(dim, screen)
+    if required_edition_sha256:
+        pinned = required_edition_sha256.strip().lower()
+        if getattr(screen, "success", False):
+            screened_against = ((screen.data or {}).get("extract_sha256") or "").lower()
+            if screened_against != pinned:
+                # The in-memory extract changed between the batch check and this screen. Persist nothing: an
+                # answer from another edition must not be recorded as this run's.
+                return {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
+                        "outcome": OUTCOME_RETRY_PENDING,
+                        "reason": "extract edition changed during the run; not persisted"}
+        else:
+            from app.Tefca import sam_extract as _se
+            loaded = _se.loaded_edition()
+            # `SourceResult.unavailable` prefixes the reason ("SAM_EXTRACT unavailable: ..."): one shared matcher.
+            entity_specific = _se.is_not_screenable_error(getattr(screen, "error", None))
+            if not entity_specific or (loaded.get("extract_sha256") or "").lower() != pinned:
+                # Flag off, extract unavailable/refused (e.g. a failed 24 h refetch mid-run), stale edition, or a
+                # different edition loaded: the attempt against the pinned edition did not happen. Persist
+                # nothing, so the entity stays selected and is screened when the source recovers.
+                return {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
+                        "outcome": OUTCOME_RETRY_PENDING,
+                        "reason": "extract not screenable against the pinned edition now; not persisted"}
+            # The pinned edition IS loaded and the screen still could not be performed for THIS entity (e.g. no
+            # usable NPI and no organisation name). Record that, attributed to the edition it was attempted
+            # against, so the entity is accounted for as "attempted, not screenable" - never as clear, and never
+            # left to be re-selected forever.
+            items = [_dc_replace(item, original_values={
+                **(item.original_values or {}),
+                "source_dataset": "SAM_Exclusions_Public_Extract_V2",
+                "extract_filename": loaded.get("extract_filename"),
+                "publication_date": loaded.get("publication_date"),
+                "extract_sha256": loaded.get("extract_sha256"),
+                "screen_status": "not_screened",
+                "not_screened_reason": (getattr(screen, "error", None) or "")[:300],
+            }) for item in items]
+    if name_only:
+        return await _finish_name_only(db, ref=ref, context=context, intake_id=intake_id, entity_uuid=entity_uuid,
+                                       screen=screen, candidate=candidate, org_name=org_name, actor=actor)
     # A one-source, one-dimension partial generation. The dimension-level
     # disposition recorded here reflects ONLY this supplementary item — the
     # full D3 determination already persisted for this entity is untouched
@@ -429,10 +803,18 @@ async def record_sam_extract_attempt(db, *, ref: str,
         db.add(TEFCADimensionEvidence(**row))
 
     if candidate and entity_uuid is not None:
-        row_shape = await _entity_row_shape(db, entity_uuid)
-        if row_shape is not None and row_shape.verification_status != "in_review":
-            row_shape.verification_status = "in_review"
-            row_shape.updated_at = datetime.utcnow()
+        # EDITION-BOUND SCREENING DOES NOT TOUCH THE ENTITY'S STATUS (owner, 2026-11-26: resolve the frame
+        # interaction before screening the real population). `verification_status = in_review` is what the review
+        # frame excludes on (`qhin_sampling.resolve_qhin_strata`, D-08 still undecided), so writing it here would
+        # take every candidate entity OUT of the delivery's classification - while methodology §326 routes an
+        # unadjudicated extract candidate INTO classification (B3, RULE-008). The candidate is still recorded: the
+        # REVIEW evidence row above and the open SAM_EXTRACT_CANDIDATE finding below; classification sets the
+        # status itself. The legacy `sam_extract` scope (no pinned edition) keeps its behaviour unchanged.
+        if not required_edition_sha256:
+            row_shape = await _entity_row_shape(db, entity_uuid)
+            if row_shape is not None and row_shape.verification_status != "in_review":
+                row_shape.verification_status = "in_review"
+                row_shape.updated_at = datetime.utcnow()
         try:
             from app.tefca_registry.rce import verification_findings as vf
             # Savepoint: same reason as in record_coverage_attempt — the
@@ -440,7 +822,8 @@ async def record_sam_extract_attempt(db, *, ref: str,
             async with db.begin_nested():
                 await vf.record_sam_extract_candidate(
                     db, entity_id=entity_uuid, npi=npi, org_name=org_name or None,
-                    extract=dict(screen.data or {}), intake_id=intake_id)
+                    extract=dict(screen.data or {}), intake_id=intake_id,
+                    source_record_id=context["source_record_id"])
         except Exception as exc:  # noqa: BLE001 - the issue ledger must not fail coverage
             logger.error("sam-extract coverage: candidate finding not recorded for %s: %s",
                          entity_uuid, type(exc).__name__, exc_info=True)
@@ -449,6 +832,47 @@ async def record_sam_extract_attempt(db, *, ref: str,
     return {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
             "outcome": outcome, "dimensions_recorded": len(rows),
             "candidate_match": candidate}
+
+
+async def _finish_name_only(db, *, ref, context, intake_id, entity_uuid, screen, candidate, org_name,
+                            actor) -> Dict[str, Any]:
+    """Persist a name-only screen RECORD-SCOPED (owner, 2026-11-27). The edition was already verified against the
+    pin by the caller. Writes NO `tefca_dimension_evidence` row (so the entity is NOT covered for the edition and no
+    other record's NPI-based screen is satisfied or replaced), never touches the entity's status, and puts a
+    candidate on THIS record's ledger as a pending SAM_EXTRACT_CANDIDATE finding - never a confirmed exclusion."""
+    from app.Tefca import sam_extract as _se
+    from app.tefca_registry.rce import verification_findings as vf
+
+    succeeded = bool(getattr(screen, "success", False))
+    data = dict(screen.data or {}) if succeeded else {}
+    edition = data if succeeded else _se.loaded_edition()
+    # One savepoint for the finding AND the screening row: for a record-scoped screen the finding IS part of the
+    # result, so either both are written or neither (the batch then reports RETRY_PENDING and the record stays
+    # selectable). Never a CANDIDATE row without its finding.
+    async with db.begin_nested():
+        issue_id = None
+        if succeeded and candidate:
+            issue = await vf.record_sam_extract_candidate(
+                db, entity_id=entity_uuid, npi=None, org_name=org_name, extract=data, intake_id=intake_id,
+                source_record_id=context["source_record_id"], name_only_submitted=True)
+            if issue is None:
+                raise RuntimeError("name-only candidate finding could not be anchored to its delivered record")
+            issue_id = issue.id
+            outcome = NAME_ONLY_CANDIDATE
+        elif succeeded:
+            outcome = NAME_ONLY_NO_CANDIDATE
+        else:
+            outcome = NAME_ONLY_NOT_SCREENED
+        await _record_name_only_screening(
+            db, context=context, intake_id=intake_id, entity_uuid=entity_uuid, screen=screen, edition=edition,
+            outcome=outcome, candidate_count=data.get("candidate_count") if succeeded else None,
+            not_screened_reason=None if succeeded else getattr(screen, "error", None), issue_id=issue_id,
+            actor=actor)
+    return {"ref": ref, "entity_id": str(entity_uuid) if entity_uuid else None,
+            "outcome": OUTCOME_NAME_ONLY_RECORDED, "name_only_outcome": outcome,
+            "source_record_id": str(context["source_record_id"]),
+            "candidate_match": bool(succeeded and candidate), "dimensions_recorded": 0,
+            "screen_basis": SCREEN_BASIS_NAME_ONLY_SUBMITTED, "identity_confirmed": False}
 
 
 #: Per-delivery batch single-flight. Two coverage batches running at once for
@@ -473,9 +897,66 @@ async def _try_advisory_batch_lock(db, intake_id) -> bool:
         {"k": BATCH_LOCK_CLASS_KEY, "i": str(intake_id)})).scalar())
 
 
+def _batch_identity_fields(*, refused: int, exhausted: bool, limit_reached: bool,
+                           started_after, last_scanned, remaining: int,
+                           looked_up: int = 0, not_resolved: int = 0) -> Dict[str, Any]:
+    """The identity-refusal part of a batch result (see `run_coverage_batch`)."""
+    return {
+        # Entities refused at identity validation in THIS call: nothing was
+        # gathered or persisted for them, and they are still in `remaining`.
+        "identity_refused": refused,
+        # Entities whose delivered reference does not resolve to a registry
+        # entity: no source was asked, nothing persisted, still in
+        # `remaining`. Stepped over like a refusal; not a lookup.
+        "not_resolved": not_resolved,
+        # True when this call walked the not-covered list to its end.
+        "candidates_exhausted": exhausted,
+        # True when the call stopped stepping over refusals at the per-call
+        # cap; `next_after_entity_id` then continues the walk.
+        "identity_refusal_scan_limit_reached": limit_reached,
+        "next_after_entity_id": (str(last_scanned)
+                                 if limit_reached and last_scanned is not None else None),
+        # The stop signal for a "call again until remaining is 0" caller:
+        # the whole not-covered list was walked from its start and every
+        # entity left in it was refused. `remaining` stays above 0 on
+        # purpose — those entities are NOT covered — but calling again cannot
+        # change that until the record's identity is corrected.
+        "remaining_are_all_identity_refused": bool(
+            refused and exhausted and started_after is None and remaining == refused),
+        # THE STOP SIGNAL for a "call again" loop: the walk reached the end of
+        # the not-covered list and this call asked no source about anything.
+        # True whatever is left that cannot be asked about (identity refusals,
+        # references that do not resolve, records with no delivered
+        # reference); `remaining` says how many, and `outcomes` /
+        # `identity_refused` / `not_resolved` say why. Calling again cannot
+        # make progress until the data changes. NOT set while a source was
+        # asked and failed (RETRY_PENDING): that entity is worth another call.
+        "no_further_lookups_possible": bool(exhausted and looked_up == 0),
+    }
+
+
+def _count_by(values) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for v in values:
+        out[str(v)] = out.get(str(v), 0) + 1
+    return out
+
+
+async def _name_only_recorded(db, intake_id, edition_sha256: Optional[str]) -> Dict[str, int]:
+    """Read-only: the delivery's record-scoped name-only screens for one edition, by outcome (counts only)."""
+    rows = (await db.execute(text(_NAME_ONLY_RECORDED_COUNT_SQL),
+                             {"intake_id": str(intake_id), "edition_sha256": (edition_sha256 or "").lower()})).all()
+    out = {str(k): int(n) for k, n in rows}
+    out["total"] = sum(out.values())
+    return out
+
+
 async def run_coverage_batch(db, intake_id, *, batch_size: int = DEFAULT_BATCH_SIZE,
                              actor: str = "SYSTEM",
-                             scope: str = SCOPE_FULL) -> Dict[str, Any]:
+                             scope: str = SCOPE_FULL,
+                             after_entity_id=None,
+                             edition_sha256: Optional[str] = None,
+                             name_only_submitted: bool = False) -> Dict[str, Any]:
     """Process up to `batch_size` not-yet-covered eligible entities of one
     delivery. Commits once at the end of the call (the batch is the unit of
     atomicity, matching `review_cycle.create_review_cycle`'s own batching) and
@@ -492,62 +973,135 @@ async def run_coverage_batch(db, intake_id, *, batch_size: int = DEFAULT_BATCH_S
     lock (held until this call's own commit): a second concurrent call is
     refused with `skipped_lock: true` and processes nothing, because two
     batches reading the committed not-covered set at once overlap and write
-    duplicate generations (observed 2026-10-30)."""
+    duplicate generations (observed 2026-10-30).
+
+    IDENTITY REFUSALS (2026-11-25). An entity whose record the identity
+    validation refuses gets nothing persisted, so it stays in the
+    not-covered set. `batch_size` bounds the entities LOOKED UP per call
+    (`processed_this_call`); refusals do not use that budget — the call walks
+    on past them (keyset on the entity id, at most
+    `MAX_IDENTITY_REFUSALS_PER_CALL` of them) so refused entities at the
+    front of the list cannot stop the entities behind them from being
+    covered. Refusals are reported, not hidden: each is in `outcomes` with
+    its reason, `by_outcome` counts `IDENTITY_REFUSED`, and
+    `identity_refused` / `no_further_lookups_possible` /
+    `next_after_entity_id` say what is left and why (`_batch_identity_fields`).
+    `after_entity_id` continues a walk a previous call stopped at the cap."""
     from app.Tefca.ppef_store import make_local_store
 
     if scope not in SCOPES:
         raise ValueError(f"unknown coverage scope {scope!r}; one of {SCOPES}")
-    if scope == SCOPE_SAM_EXTRACT and not sam_extract_screening_enabled():
+    if scope in (SCOPE_SAM_EXTRACT, SCOPE_SAM_EXTRACT_EDITION) and not sam_extract_screening_enabled():
         raise SamExtractScreeningDisabled(
             "ENABLE_SAM_EXTRACT_SCREENING is off; a sam_extract-scope batch "
             "would record UNAVAILABLE for every entity and cover nothing")
+    pinned_edition = None
+    if scope == SCOPE_SAM_EXTRACT_EDITION:
+        problem = await pinned_edition_problem(edition_sha256)
+        if problem:
+            raise SamExtractEditionRefused(problem)
+        pinned_edition = edition_sha256.strip().lower()
+    elif edition_sha256:
+        raise ValueError("edition_sha256 applies only to the sam_extract_edition scope")
+    if name_only_submitted and scope != SCOPE_SAM_EXTRACT_EDITION:
+        raise ValueError("name_only_submitted applies only to the sam_extract_edition scope")
+    if name_only_submitted:
+        await _assert_name_only_store(db)
 
     batch_size = max(1, min(int(batch_size or DEFAULT_BATCH_SIZE), MAX_BATCH_SIZE))
+    started_after = uuid.UUID(str(after_entity_id)) if after_entity_id else None
 
     if not await _try_advisory_batch_lock(db, intake_id):
         # No rollback: the failed try-lock was a plain read, and the caller's
         # session (a route dependency, the scheduler tick, or a test's
         # savepoint-wrapped session) owns its own transaction lifecycle.
-        progress = await coverage_progress(db, intake_id, scope=scope)
+        progress = await coverage_progress(db, intake_id, scope=scope, edition_sha256=pinned_edition)
         return {
             "intake_id": str(intake_id), "scope": scope,
             "skipped_lock": True,
             "note": ("another coverage batch for this delivery is already "
                      "running; retry when it finishes"),
             "processed_this_call": 0, "by_outcome": {}, "outcomes": [],
+            **_batch_identity_fields(refused=0, exhausted=False, limit_reached=False,
+                                     started_after=started_after, last_scanned=None,
+                                     remaining=progress["remaining"]),
             **progress,
             "complete": progress["remaining"] == 0,
             "batch_size": batch_size,
         }
 
-    candidate_sql = (_SAM_EXTRACT_NOT_COVERED_SQL if scope == SCOPE_SAM_EXTRACT
-                     else _ELIGIBLE_NOT_COVERED_SQL)
-    rows = (await db.execute(
-        text(candidate_sql),
-        {"intake_id": str(intake_id), "limit": batch_size})).all()
+    candidate_sql = {SCOPE_SAM_EXTRACT: _SAM_EXTRACT_NOT_COVERED_SQL,
+                     SCOPE_SAM_EXTRACT_EDITION: (_SAM_EXTRACT_EDITION_NAME_ONLY_NOT_COVERED_SQL if name_only_submitted
+                                                 else _SAM_EXTRACT_EDITION_NOT_COVERED_SQL)}.get(
+                         scope, _ELIGIBLE_NOT_COVERED_SQL)
+    extra_params = {"edition_sha256": pinned_edition} if pinned_edition else {}
 
     local_store = make_local_store(db)
     outcomes: List[Dict[str, Any]] = []
-    for ref, canonical_entity_id in rows:
-        try:
-            if scope == SCOPE_SAM_EXTRACT:
-                result = await record_sam_extract_attempt(
-                    db, ref=ref, canonical_entity_id=canonical_entity_id,
-                    intake_id=intake_id)
+    looked_up = refused = unresolved = 0
+    cursor = started_after
+    exhausted = limit_reached = False
+    # Pages have a fixed minimum size, so a run of refusals costs one
+    # candidate query per page and not one per refused entity. Rows are
+    # consumed one at a time and the walk stops BEFORE a row once the lookup
+    # budget or the refusal cap is used up, so neither is ever exceeded and
+    # the cursor is always the last row actually consumed.
+    stop = False
+    while not stop:
+        page_limit = max(batch_size - looked_up, CANDIDATE_PAGE_SIZE)
+        rows = (await db.execute(
+            text(candidate_sql),
+            {"intake_id": str(intake_id), "limit": page_limit,
+             "after": str(cursor) if cursor is not None else None, **extra_params})).all()
+        for ref, canonical_entity_id in rows:
+            if looked_up >= batch_size:
+                stop = True
+                break
+            if refused + unresolved >= MAX_IDENTITY_REFUSALS_PER_CALL:
+                stop = limit_reached = True
+                break
+            cursor = canonical_entity_id
+            try:
+                if scope in (SCOPE_SAM_EXTRACT, SCOPE_SAM_EXTRACT_EDITION):
+                    result = await record_sam_extract_attempt(
+                        db, ref=ref, canonical_entity_id=canonical_entity_id,
+                        intake_id=intake_id, required_edition_sha256=pinned_edition,
+                        name_only_submitted=name_only_submitted, actor=actor)
+                else:
+                    result = await record_coverage_attempt(
+                        db, ref=ref, canonical_entity_id=canonical_entity_id,
+                        intake_id=intake_id, actor=actor, local_store=local_store)
+            except Exception as exc:  # noqa: BLE001 - one entity's bug must not lose the batch
+                logger.error("automated coverage: unhandled error for %s: %s",
+                            ref, type(exc).__name__, exc_info=True)
+                result = {"ref": ref, "outcome": OUTCOME_RETRY_PENDING,
+                          "reason": f"unhandled {type(exc).__name__}"}
+            outcomes.append(result)
+            if result["outcome"] == OUTCOME_IDENTITY_REFUSED:
+                refused += 1
+            elif result.get("not_resolved"):
+                unresolved += 1            # no source was asked: stepped over, not a lookup
             else:
-                result = await record_coverage_attempt(
-                    db, ref=ref, canonical_entity_id=canonical_entity_id,
-                    intake_id=intake_id, actor=actor, local_store=local_store)
-        except Exception as exc:  # noqa: BLE001 - one entity's bug must not lose the batch
-            logger.error("automated coverage: unhandled error for %s: %s",
-                        ref, type(exc).__name__, exc_info=True)
-            result = {"ref": ref, "outcome": OUTCOME_RETRY_PENDING,
-                      "reason": f"unhandled {type(exc).__name__}"}
-        outcomes.append(result)
+                looked_up += 1
+        else:
+            # Every fetched row was consumed; a short page is the end of the list.
+            if len(rows) < page_limit:
+                exhausted = True
+                stop = True
 
     await db.commit()  # also releases the advisory xact lock
 
-    progress = await coverage_progress(db, intake_id, scope=scope)
+    if refused:
+        # Visible, never silent: counts only (the per-entity reasons are in
+        # the returned `outcomes`).
+        logger.warning("automated coverage: %d record(s) of delivery %s (scope %s) were refused at "
+                       "identity validation; nothing was gathered or persisted for them",
+                       refused, intake_id, scope)
+
+    progress = await coverage_progress(db, intake_id, scope=scope, edition_sha256=pinned_edition)
+    if pinned_edition:
+        from app.Tefca import sam_extract as _se
+        progress["pinned_edition"] = _se.loaded_edition()
     by_outcome: Dict[str, int] = {}
     for o in outcomes:
         by_outcome[o["outcome"]] = by_outcome.get(o["outcome"], 0) + 1
@@ -555,9 +1109,27 @@ async def run_coverage_batch(db, intake_id, *, batch_size: int = DEFAULT_BATCH_S
     return {
         "intake_id": str(intake_id),
         "scope": scope,
+        "name_only_submitted": bool(name_only_submitted),
+        # Record-scoped name-only screens recorded THIS call, by the record's outcome. They never count toward the
+        # entity coverage above (`covered` / `remaining` are entity-level and NPI-basis); the delivery's running
+        # totals for the edition are in `name_only_recorded_for_edition`.
+        "name_only_screened": sum(1 for o in outcomes if o.get("outcome") == OUTCOME_NAME_ONLY_RECORDED),
+        "name_only_by_outcome": _count_by(o.get("name_only_outcome") for o in outcomes
+                                          if o.get("outcome") == OUTCOME_NAME_ONLY_RECORDED),
+        **({"name_only_recorded_for_edition": await _name_only_recorded(db, intake_id, pinned_edition)}
+           if name_only_submitted else {}),
         "skipped_lock": False,
-        "processed_this_call": len(outcomes),
+        # Entities a source was asked about in this call (never more than
+        # `batch_size`). Identity refusals and references that do not resolve
+        # are counted separately below; `by_outcome` and `outcomes` include
+        # all of them.
+        "processed_this_call": looked_up,
         "by_outcome": by_outcome,
+        **_batch_identity_fields(refused=refused, exhausted=exhausted, limit_reached=limit_reached,
+                                 started_after=started_after, last_scanned=cursor,
+                                 remaining=progress["remaining"], looked_up=looked_up,
+                                 not_resolved=unresolved),
+        "ledger_not_recorded": sum(1 for o in outcomes if o.get("ledger_recorded") is False),
         "outcomes": outcomes,
         **progress,
         "complete": progress["remaining"] == 0,
@@ -664,12 +1236,61 @@ class _CoverageSchedulerState:
 _state = _CoverageSchedulerState()
 _state_lock = threading.Lock()
 
+#: IDENTITY HOLD (2026-11-25). A refused record gets no evidence row, so its
+#: delivery never leaves the "needs coverage" candidate set, and the tick
+#: takes ONE delivery per run — the newest. Without this, a delivery whose
+#: only not-covered entities are identity refusals would be picked on every
+#: tick forever (re-validating the same refusals every 15 s) and every older
+#: delivery would never be reached. A tick whose batch looked nothing up and
+#: only refused therefore puts that delivery on hold: it is left out of the
+#: candidate lookup until the hold expires (`backoff_max_seconds()`, default
+#: one hour), then tried again, so a corrected record is picked up without a
+#: restart. intake id (text) -> epoch seconds the hold ends. Process-local,
+#: like the backoff state above and with the same accepted limitation: each
+#: process learns its own holds, and a restart forgets them (one extra
+#: validation-only batch per held delivery). No schema, nothing persisted.
+_identity_holds: Dict[str, float] = {}
+
+#: Where the tick's walk of one delivery stopped at the per-call refusal cap
+#: (intake id -> entity id to continue after). Without it every tick would
+#: restart at the front, meet the same refusals, and never reach the records
+#: behind them. Dropped when a walk reaches the end of the list. Process-local,
+#: same limitation as the holds.
+_identity_cursors: Dict[str, str] = {}
+
+#: What the tick's current walk of one delivery has done so far, across the
+#: ticks it took: intake id -> [refused, looked_up]. The hold is decided on the
+#: WHOLE walk, not on its last tick, so a walk that met only refusals is held
+#: whichever tick it happened to end on (for instance when the entities behind
+#: the cursor were covered by another path between two ticks and the final
+#: tick finds nothing at all).
+_identity_walks: Dict[str, List[int]] = {}
+
 
 def reset_coverage_scheduler_state() -> None:
     """Forget all tick state (tests; a process restart does the same)."""
     global _state
     with _state_lock:
         _state = _CoverageSchedulerState()
+        _identity_holds.clear()
+        _identity_cursors.clear()
+        _identity_walks.clear()
+
+
+def _hold_delivery_for_identity_refusals(intake_id, now: float) -> float:
+    """Put a delivery on identity hold; returns when the hold ends."""
+    until = now + backoff_max_seconds()
+    with _state_lock:
+        _identity_holds[str(intake_id)] = until
+    return until
+
+
+def _held_intake_ids(now: float) -> List[str]:
+    """The deliveries on identity hold at `now` (expired holds are dropped)."""
+    with _state_lock:
+        for key in [k for k, until in _identity_holds.items() if until <= now]:
+            del _identity_holds[key]
+        return sorted(_identity_holds)
 
 
 def _env_seconds(name: str, default: int) -> int:
@@ -716,8 +1337,13 @@ def coverage_scheduler_status() -> Dict[str, Any]:
     counters and durations only — no identifiers, SQL or secrets."""
     with _state_lock:
         s = _dc_replace(_state)
+        held = len(_identity_holds)
     return {
         "enabled": automated_coverage_enabled(),
+        # Deliveries this process is not ticking because their only
+        # not-covered entities were refused at identity validation (a count;
+        # holds that have expired are dropped at the next tick).
+        "deliveries_on_identity_hold": held,
         "last_tick_at": _iso(s.last_tick_at),
         "last_outcome": s.last_outcome,
         "consecutive_timeouts": s.consecutive_timeouts,
@@ -864,9 +1490,13 @@ async def _coverage_tick(*, now: Optional[Callable[[], float]] = None):
             try:
                 async with AsyncSession(bind=conn, expire_on_commit=False) as db:
                     lookup_started = clock()
+                    held = _held_intake_ids(lookup_started)
                     try:
+                        # The exclusion is passed only when there is one, so
+                        # the lookup's ordinary call is exactly what it was.
                         intake_id = await _next_delivery_needing_coverage(
-                            db, raise_on_timeout=True)
+                            db, raise_on_timeout=True,
+                            **({"exclude_intake_ids": held} if held else {}))
                     except CandidateLookupTimeout:
                         lookup_result = outcome = TICK_TIMEOUT
                         return
@@ -880,12 +1510,50 @@ async def _coverage_tick(*, now: Optional[Callable[[], float]] = None):
                         outcome = TICK_NO_CANDIDATE
                         return
                     batch_started = clock()
-                    result = await run_coverage_batch(db, intake_id)
+                    with _state_lock:
+                        resume_after = _identity_cursors.get(str(intake_id))
+                    # The cursor is passed only when there is one, so the
+                    # ordinary call is exactly what it was.
+                    result = await run_coverage_batch(
+                        db, intake_id,
+                        **({"after_entity_id": resume_after} if resume_after else {}))
                     batch_ms = int((clock() - batch_started) * 1000)
                     outcome = TICK_BATCH
                     logger.info("automated coverage tick for %s: %s/%s covered, %s remaining",
                                 intake_id, result["covered"], result["eligible"],
                                 result["remaining"])
+                    facts = result if isinstance(result, dict) else {}
+                    key = str(intake_id)
+                    with _state_lock:
+                        walk = _identity_walks.setdefault(key, [0, 0])
+                        walk[0] += (int(facts.get("identity_refused") or 0)
+                                    + int(facts.get("not_resolved") or 0))
+                        walk[1] += int(facts.get("processed_this_call") or 0)
+                        refused, looked_up_in_walk = walk[0], walk[1]
+                    if (facts.get("identity_refusal_scan_limit_reached")
+                            and facts.get("next_after_entity_id")):
+                        # Stopped at the refusal cap: the next tick continues
+                        # behind the refusals instead of meeting them again.
+                        with _state_lock:
+                            _identity_cursors[key] = str(facts["next_after_entity_id"])
+                    elif facts.get("candidates_exhausted"):
+                        with _state_lock:
+                            _identity_cursors.pop(key, None)
+                            _identity_walks.pop(key, None)
+                        if not looked_up_in_walk and int(facts.get("remaining") or 0) > 0:
+                            # The whole walk reached the end of the list and
+                            # asked no source about anything, yet entities
+                            # remain: identity refusals, references that do
+                            # not resolve, or records with no delivered
+                            # reference (those are never candidates at all).
+                            # Do not spin on it.
+                            until = _hold_delivery_for_identity_refusals(intake_id, clock())
+                            logger.warning(
+                                "automated coverage: the walk of delivery %s ended with %d record(s) "
+                                "refused at identity validation or not resolvable and nothing to look up; "
+                                "%s entity(ies) remain NOT covered. The delivery is on hold for the "
+                                "scheduler until %s; nothing was persisted for those records.",
+                                intake_id, refused, facts.get("remaining"), _iso(until))
             finally:
                 await _release_tick_lock(conn)
     except Exception as exc:  # noqa: BLE001 - a tick that raises must not stop the scheduler
@@ -922,6 +1590,7 @@ _ONE_DELIVERY_NEEDING_COVERAGE_SQL = """
               WHERE d.entity_id = CAST(r.canonical_entity_id AS TEXT))
         LIMIT 1
     )
+      AND NOT (CAST(c.source_intake_id AS TEXT) = ANY(CAST(:held AS TEXT[])))
     ORDER BY c.finished_at DESC
     LIMIT 1
 """
@@ -943,11 +1612,15 @@ def _is_statement_timeout(exc: BaseException) -> bool:
 
 async def _next_delivery_needing_coverage(db, *, job_limit: int = CANDIDATE_JOB_LIMIT,
                                           timeout_ms: Optional[int] = None,
-                                          raise_on_timeout: bool = False):
+                                          raise_on_timeout: bool = False,
+                                          exclude_intake_ids: Optional[List[str]] = None):
     """The next intake to cover, or None — also None (logged, nothing marked)
     when the lookup exceeds its statement timeout, unless `raise_on_timeout`
     asks for `CandidateLookupTimeout` instead so the caller (the scheduler
     tick) can tell "nothing to do" from "could not find out" and back off.
+
+    `exclude_intake_ids` leaves out deliveries the tick has on identity hold
+    (see `_identity_holds`); None or empty excludes nothing.
 
     `SET LOCAL` is transaction-scoped, and the transaction is ended after the
     lookup, so the timeout never applies to the batch that follows.
@@ -957,7 +1630,8 @@ async def _next_delivery_needing_coverage(db, *, job_limit: int = CANDIDATE_JOB_
         # SET LOCAL takes no bind parameter; the value is an int by construction.
         await db.execute(text(f"SET LOCAL statement_timeout = {timeout}"))
         row = (await db.execute(text(_ONE_DELIVERY_NEEDING_COVERAGE_SQL),
-                                {"job_limit": int(job_limit)})).first()
+                                {"job_limit": int(job_limit),
+                                 "held": [str(i) for i in (exclude_intake_ids or [])]})).first()
     except Exception as exc:  # noqa: BLE001 - a cancelled lookup is a skipped tick, not a crash
         if not _is_statement_timeout(exc):
             raise

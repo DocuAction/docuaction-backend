@@ -74,25 +74,146 @@ SOURCE_SUBTITLES = {
 }
 
 
-async def probe_sources(db, entity_id) -> Dict[str, dict]:
+#: The ONE rule that decides a delivered record and a registry entity carry the
+#: same organisation name. Owner decision 2026-11-14 (COR decision register,
+#: "interim name identity control"): Unicode NFC, collapsed whitespace,
+#: casefold. Punctuation, word order and legal suffixes are PRESERVED. No fuzzy,
+#: phonetic, transliteration or substring matching. Stated in every review that
+#: used it.
+NAME_IDENTITY_RULE = ("NFC + collapsed whitespace + casefold; punctuation, word order "
+                      "and legal suffixes preserved")
+
+#: How a NAME query is written into `tefca_dimension_evidence.query_identifier`
+#: by the bulk path (`evidence_assembly`): one explicit prefix per source.
+NAME_EVIDENCE_PREFIXES = {"OIG_LEIE": "org=", "SAM_GOV": "legal_name=", "SAM_EXTRACT_SUPPLEMENTARY": "org="}
+
+
+def record_name_identity(value) -> str:
+    """The comparison form of an organisation name, or "" when there is none.
+
+    Used by BOTH the live name-screen eligibility and the persisted
+    name-evidence filter of a record-specific review, so the two can never
+    decide on different identities."""
+    import unicodedata
+    text_ = unicodedata.normalize("NFC", value) if isinstance(value, str) else ""
+    return " ".join(text_.split()).casefold()
+
+
+def names_establish_one_identity(a, b) -> bool:
+    """True only when both names are non-blank and equal under
+    `record_name_identity`. A blank name never establishes identity."""
+    left, right = record_name_identity(a), record_name_identity(b)
+    return bool(left) and left == right
+
+
+def evidence_query_name(source: str, query_identifier) -> Optional[str]:
+    """The organisation NAME a persisted evidence row was queried by, or None.
+
+    The source's own prefix is parsed explicitly ("org=" for OIG LEIE,
+    "legal_name=" for SAM.gov). A bare value (no `key=` prefix) is a name as
+    stored by older rows. Another source's prefix, or any other key
+    (`uei=...`), is not a name for this source."""
+    import re
+    value = str(query_identifier or "").strip()
+    if not value:
+        return None
+    prefix = NAME_EVIDENCE_PREFIXES.get(source)
+    if prefix and value.startswith(prefix):
+        return value[len(prefix):].strip() or None
+    if re.match(r"^[A-Za-z_]+=", value):
+        return None
+    return value
+
+
+def persisted_evidence_is_name_keyed(source: str, query_identifier) -> bool:
+    """True only when the persisted row's identifier EXPLICITLY carries the source's own name prefix (`org=` /
+    `legal_name=`): a name-only screen. A bare value (older rows) is ambiguous and is NOT treated as name-only here."""
+    prefix = NAME_EVIDENCE_PREFIXES.get(source)
+    value = str(query_identifier or "").strip()
+    return bool(prefix and value.startswith(prefix) and value[len(prefix):].strip())
+
+
+def evidence_query_npi(query_identifier) -> Optional[str]:
+    """The NPI a persisted evidence row was queried by, or None. The bulk path
+    stores it as "npi=<value>" (evidence_assembly); older rows store the bare
+    value. Any other key ("uei=", "org=", ...) is not an NPI."""
+    value = str(query_identifier or "").strip()
+    if value.casefold().startswith("npi="):
+        return value[4:].strip() or None
+    if not value or "=" in value:
+        return None
+    return value
+
+
+def persisted_evidence_is_for_record(source: str, query_identifier, *, submitted_npi: str,
+                                     record_identity: str, names_usable: bool) -> bool:
+    """Is this persisted evidence row keyed by an identifier THIS record carries?
+
+    NPI evidence: the record's own submitted NPI, exactly, bare or with the
+    bulk path's "npi=" prefix. NAME evidence: the source's own name prefix
+    parsed explicitly and compared under `record_name_identity`, and only when
+    names are usable for this record. Evidence keyed by anything the record
+    does not carry (a UEI, another name, another NPI) is not this record's."""
+    submitted = str(submitted_npi or "").strip()
+    queried_npi = evidence_query_npi(query_identifier)
+    if submitted and queried_npi and queried_npi.casefold() == submitted.casefold():
+        return True
+    queried_name = evidence_query_name(source, query_identifier)
+    return bool(names_usable and queried_name and record_identity
+                and record_name_identity(queried_name) == record_identity)
+
+
+def _name_screen_refused() -> dict:
+    return {"status": NOT_CHECKED, "matched_by": None,
+            "label": SOURCE_LABELS.get("oig_leie"),
+            "subtitle": SOURCE_SUBTITLES.get("oig_leie"),
+            "reason": ("record-specific name screen refused: the selected record has no "
+                       "NPI and its delivered name is not established to be the entity's "
+                       f"name ({NAME_IDENTITY_RULE}). No exclusion screening was performed "
+                       "for this record -- this is NOT a clearance; analyst determination "
+                       "required")}
+
+
+_NPI_UNSET = object()
+
+
+async def probe_sources(db, entity_id, *, name_screen: Optional[dict] = None,
+                        registered_npi: Any = _NPI_UNSET) -> Dict[str, dict]:
     """Query each connector for this entity's NPI, in five-state form.
 
     Never raises. A verification that returns partial results is far more useful
     than one that 500s because a third-party API had a bad minute.
+
+    `name_screen` is given only by a record-specific review of an NPI-less
+    record: {"established": bool, "name": delivered name or None}. Established
+    -> the organisation-name screen runs on the RECORD's delivered name. Not
+    established -> no name screen runs at all (fail closed, NOT_CHECKED): the
+    entity's result is never produced for, or stored under, that record.
     """
     from sqlalchemy import select
 
-    npi = (await db.execute(
-        select(reg.TefcaEntityIdentifier.identifier_value).where(
-            reg.TefcaEntityIdentifier.entity_id == entity_id,
-            reg.TefcaEntityIdentifier.identifier_type == "npi").limit(1))
-    ).scalar_one_or_none()
+    if registered_npi is _NPI_UNSET:
+        npi = (await db.execute(
+            select(reg.TefcaEntityIdentifier.identifier_value).where(
+                reg.TefcaEntityIdentifier.entity_id == entity_id,
+                reg.TefcaEntityIdentifier.identifier_type == "npi").limit(1))
+        ).scalar_one_or_none()
+    else:
+        # The caller read the registered NPI ONCE for the whole review; reusing that value means an
+        # identifier committed meanwhile cannot change which NPI the probes use.
+        npi = registered_npi
 
     out: Dict[str, dict] = {
         k: {"status": NOT_CHECKED, "reason": why, "label": SOURCE_LABELS.get(k),
             "subtitle": SOURCE_SUBTITLES.get(k)}
         for k, why in NO_CONNECTOR.items()
     }
+    # This path asks the live SAM API nothing. While the run switch is on, its standing note says so in the
+    # switch's own words instead of describing an endpoint fault.
+    from app.Tefca import sam_screening as _sam_screening
+    if _sam_screening.live_api_attempts_disabled():
+        out["sam_gov"]["reason"] = _sam_screening.LIVE_API_DISABLED_REASON
+        out["sam_gov"]["not_attempted"] = _sam_screening.LIVE_API_DISABLED_MARKER      # status is unchanged
 
     if not npi:
         for key in ("nppes", "pecos", "oig_leie"):
@@ -105,7 +226,12 @@ async def probe_sources(db, entity_id) -> Dict[str, dict]:
         # and the delivery path already does that (`evidence_service.
         # gather_sources`, `leie_org`). Before this, a manual review of an
         # NPI-less entity never screened the exclusion list at all.
-        out["oig_leie"] = await _leie_org_name_screen(db, entity_id)
+        if name_screen is None:
+            out["oig_leie"] = await _leie_org_name_screen(db, entity_id)
+        elif name_screen.get("established") and name_screen.get("name"):
+            out["oig_leie"] = await _leie_org_name_screen(db, entity_id, name=name_screen["name"])
+        else:
+            out["oig_leie"] = _name_screen_refused()
         return out
 
     # Centralised gate (Fix 1), ahead of the connector loop: a present but
@@ -225,8 +351,12 @@ async def probe_sources(db, entity_id) -> Dict[str, dict]:
 MATCHED_BY_ORG_NAME = "organisation_name"
 
 
-async def _leie_org_name_screen(db, entity_id) -> dict:
+async def _leie_org_name_screen(db, entity_id, *, name: Optional[str] = None) -> dict:
     """OIG LEIE screened by organisation name for an entity with no NPI.
+
+    `name` (record-specific review only) is the selected record's delivered
+    name, already established to be this entity's name; without it the entity's
+    registered name is used (entity-level review, unchanged).
 
     Uses the SAME two classifier states the delivery path produces for the
     same evidence (`arc_pipeline.evidence_item_state` on the exclusion
@@ -244,9 +374,11 @@ async def _leie_org_name_screen(db, entity_id) -> dict:
 
     base = {"label": SOURCE_LABELS.get("oig_leie"), "subtitle": SOURCE_SUBTITLES.get("oig_leie"),
             "matched_by": MATCHED_BY_ORG_NAME}
-    name = ((await db.execute(
-        select(reg.TefcaRegEntity.name).where(reg.TefcaRegEntity.id == entity_id))
-    ).scalar_one_or_none() or "").strip()
+    if name is None:
+        name = (await db.execute(
+            select(reg.TefcaRegEntity.name).where(reg.TefcaRegEntity.id == entity_id))
+        ).scalar_one_or_none()
+    name = (name or "").strip()
     if not name:
         return {**base, "status": NOT_CHECKED, "matched_by": None,
                 "reason": ("entity has neither an NPI nor an organisation name; no "
@@ -311,8 +443,12 @@ PERSISTED_EVIDENCE_SOURCES = {"SAM_GOV": "sam_gov", "OIG_LEIE": "oig_leie",
                               "CMS_REVOCATION": "cms_revocation"}
 #: Worst first. "excluded"/"clear" are the manual path's own literals for the
 #: exclusion list; the five canonical states sit between them.
-_PERSISTED_PRECEDENCE = {"excluded": 0, FAILED: 1, NOT_FOUND: 2, UNAVAILABLE: 3,
-                         NOT_CHECKED: 4, VERIFIED: 5, "clear": 5}
+#: "possible_match" (PROPOSED exclusion-candidate state, EX-3/D-16, emitted by
+#: the shared translator only under its flag) ranks between a hard finding and
+#: an outage: worse than unavailable, better than a disqualifying not_found.
+_PERSISTED_PRECEDENCE = {"excluded": 0, FAILED: 1, NOT_FOUND: 2,
+                         "possible_match": 3, UNAVAILABLE: 4,
+                         NOT_CHECKED: 5, VERIFIED: 6, "clear": 6}
 
 
 def _precedence(status: Optional[str]) -> int:
@@ -320,22 +456,42 @@ def _precedence(status: Optional[str]) -> int:
     return _PERSISTED_PRECEDENCE.get(status, len(_PERSISTED_PRECEDENCE))
 
 
-async def latest_persisted_exclusion_evidence(db, entity_id) -> Dict[str, Any]:
+async def latest_persisted_exclusion_evidence(db, entity_id, *, accept=None, source_names=None) -> Dict[str, Any]:
     """Most recent `tefca_dimension_evidence` row per source for the
     EXCLUSION_REVOCATION dimension. Rows are append-only, so the newest
-    `created_at` is the newest generation."""
+    `created_at` is the newest generation.
+
+    `accept(source, row)` restricts WHICH rows may be chosen, and it is applied
+    BEFORE the newest is taken: a record-specific review wants the newest row
+    keyed by an identifier that record carries, and a newer row keyed by
+    something else must not hide it (review finding 2026-11-14)."""
     from sqlalchemy import select
     from app.Tefca.models import TEFCADimensionEvidence as DE
 
     rows = (await db.execute(
         select(DE).where(DE.entity_id == str(entity_id),
                          DE.evidence_dimension == PERSISTED_EXCLUSION_DIMENSION,
-                         DE.source.in_(list(PERSISTED_EVIDENCE_SOURCES)))
+                         DE.source.in_(list(source_names) if source_names is not None
+                                       else list(PERSISTED_EVIDENCE_SOURCES)))
         .order_by(DE.created_at.desc(), DE.generation_timestamp.desc()))).scalars().all()
     latest: Dict[str, Any] = {}
     for row in rows:
+        if accept is not None and not accept(row.source, row):
+            continue
         latest.setdefault(row.source, row)
     return latest
+
+
+async def latest_persisted_extract_evidence(db, entity_id, *, accept=None):
+    """Newest persisted dated-extract screen (`SAM_EXTRACT_SUPPLEMENTARY`, EXCLUSION_REVOCATION) for the entity, or None.
+    Read-only, through the module's ONE sanctioned evidence read (`latest_persisted_exclusion_evidence`), with the same
+    record-identity `accept` rule. The extract is supplementary: it is only ever handed to the mandatory-source POLICY
+    (never to the rules engine and never written back as a live SAM answer)."""
+    from app.tefca_registry.rce.arc_pipeline import EXTRACT_EVIDENCE_SOURCE
+
+    rows = await latest_persisted_exclusion_evidence(
+        db, entity_id, accept=accept, source_names=(EXTRACT_EVIDENCE_SOURCE,))
+    return rows.get(EXTRACT_EVIDENCE_SOURCE)
 
 
 def _evidence_age_days(generation_timestamp: Optional[str]) -> Optional[float]:
@@ -371,7 +527,15 @@ def apply_persisted_exclusion_evidence(sources: Dict[str, dict],
             "normalized_values": getattr(row, "normalized_values", None)})
         live = sources.get(key) or {}
         live_status = live.get("status")
-        live_answered = live_status in ("excluded", "clear", VERIFIED, NOT_FOUND)
+        # "possible_match" IS an answered live state (review finding
+        # 2026-11-08): under the EX-3 flag `_leie_org_name_screen` emits it
+        # for a live candidate hit, and without it here an OLDER persisted
+        # "clear" row (precedence 6) replaced the live candidate (precedence
+        # 3) — the worse-state-wins contract inverted, B1 reachable with an
+        # un-adjudicated live hit. With the flag off the same hit is
+        # not_found, which was always protected.
+        live_answered = live_status in ("excluded", "clear", VERIFIED,
+                                        NOT_FOUND, "possible_match")
         if live_answered and _precedence(live_status) <= _precedence(state):
             # The live probe already said something at least as bad. Keep it;
             # note that the persisted row was seen and not needed.
@@ -399,6 +563,10 @@ def apply_persisted_exclusion_evidence(sources: Dict[str, dict],
             "lookup_identifier": row.query_identifier,
             "persisted_evidence": provenance,
         }
+        # The name-only marker comes from the PERSISTED row's own identifier, never copied from the live source it
+        # replaces: an `org=` row keeps coverage_note()'s name-only exclusion, an NPI-keyed row never inherits it.
+        if persisted_evidence_is_name_keyed(source_name, row.query_identifier):
+            sources[key]["matched_by"] = MATCHED_BY_ORG_NAME
         used.append(provenance)
     return used
 
@@ -457,8 +625,11 @@ def coverage_note(sources: Dict[str, dict]) -> dict:
     impl = {k: v for k, v in sources.items() if k in IMPLEMENTED_SOURCES}
     unimplemented = sorted(k for k in sources if k not in IMPLEMENTED_SOURCES)
 
+    # "possible_match" is an ANSWERED screen pending adjudication: checked,
+    # never verified (same reading as BucketClassifier.evidence_summary).
     checked = [k for k, v in impl.items()
-               if v.get("status") in (VERIFIED, NOT_FOUND, "clear", "excluded")]
+               if v.get("status") in (VERIFIED, NOT_FOUND, "clear", "excluded",
+                                      "possible_match")]
     unavailable = [k for k, v in impl.items() if v.get("status") == UNAVAILABLE]
     not_checked = [k for k, v in impl.items() if v.get("status") == NOT_CHECKED]
     failed = [k for k, v in impl.items() if v.get("status") == FAILED]
@@ -523,6 +694,65 @@ def detect_source_conflict(sources: Dict[str, dict]) -> bool:
     if pecos == VERIFIED and oig == "excluded":
         return True
     return False
+
+
+async def _treatment_field_signals(db, entity) -> dict:
+    """Treatment FIELD signals for ONE registry entity, via the SAME shared
+    producer the bulk path uses (path-parity review findings, 2026-11-10):
+    the inputs are the entity's immutable Area-1 source record's `parsed`
+    delivered cells — never the curated `entity_level` (which defaults a
+    blank/garbled sequoiaorgtype to 'participant'), never
+    `rce_attributes.*_raw` (preserved only for 1.3.0+ curations and only
+    when non-blank), and never the identifier table (which deliberately
+    omits malformed and delivery-shared NPIs, so a missing identifier row is
+    NOT a submitted-blank fact). The assessment date is the UTC date,
+    matching the codebase's run rows and D-12 gates (that is the labelled
+    FALLBACK only: when the source record's intake has a completed run, the
+    assessment date is that run's recorded date - see
+    rce/assessment_context.py). Signals stay inert until their consuming rule
+    component is activated.
+
+    A promoted entity with no readable source record is a refusal, never a
+    silent clean classification: this raises, and run_review fails loudly —
+    classification inputs are never silently dropped."""
+    signals, _assessment = await _treatment_signals_and_assessment(db, entity)
+    return signals
+
+
+async def _treatment_signals_and_assessment(db, entity, selected=None):
+    """(signals, assessment_as_of dict or None). The date is validated against
+    the source record's OWN intake, so a review of an October record is
+    assessed as of the October run's date, never an unrelated run's.
+
+    `selected` is the VALIDATED record an explicit record review is about. When
+    given it is the ONLY source of the delivered Treatment fields and of the
+    intake/run that pins the date - `entity.source_record_id` (whichever record
+    first created a shared entity) is not consulted, so reviewing delivery B's
+    record is never classified on delivery A's purposes, NPI or assessment date.
+    Without it (entity-only reviews) behaviour is unchanged."""
+    from app.tefca_registry.rce import models as rce_m
+    from app.tefca_registry.rce import npi_applicability as _npa
+    from app.tefca_registry.rce.assessment_context import resolve_assessment_date
+    from app.tefca_registry.rce.quality_rules import BR_NPI_TRTMNT_EFFECTIVE
+    if selected is not None:
+        row = selected
+    elif entity.source_record_id is None:
+        # Entities that predate RCE deliveries carry no delivered purposes at
+        # all: there is no Treatment-lane evidence to produce, which is a
+        # fact, not a dropped input.
+        return {}, None
+    else:
+        row = await db.get(rce_m.RceSourceRecord, entity.source_record_id)
+    if row is None:
+        raise RuntimeError(
+            f"entity {entity.id} names source record "
+            f"{entity.source_record_id}, which does not exist — refusing to "
+            f"classify without its delivered values (a wrong bucket is worse "
+            f"than a failed review).")
+    assessment = await resolve_assessment_date(db, row.source_intake_id)
+    return (_npa.treatment_signals_from_parsed(
+        row.parsed, assessment_date=assessment.value,
+        requirement_effective=BR_NPI_TRTMNT_EFFECTIVE), assessment.as_dict())
 
 
 def _derived_fields(sources: Dict[str, dict], npi_flagged: bool) -> dict:
@@ -716,12 +946,86 @@ async def _compare_addresses(entity, sources: Dict[str, dict]) -> dict:
     return payload
 
 
+async def _validated_source_record(db, entity, source_record_id):
+    """The delivered RECORD (an RceSourceRecord row) a single-entity review is
+    ABOUT, or None.
+
+    Only an EXPLICIT id from a caller that knows the delivery context is used,
+    and only after it is confirmed to be linked to THIS entity through its
+    curated record. It is never taken from `entity.source_record_id` (an entity
+    can be promoted by several deliveries; that column names whichever record
+    created it) and never guessed. A record that is not this entity's, or is
+    unknown, is a refusal - a review wrongly anchored to another delivery's
+    record would silently attach one delivery's result to another."""
+    if source_record_id is None:
+        return None
+    import uuid as _uuidlib
+    from sqlalchemy import select
+    from app.tefca_registry.rce import models as rce_m
+    try:
+        sid = (source_record_id if isinstance(source_record_id, _uuidlib.UUID)
+               else _uuidlib.UUID(str(source_record_id)))
+    except (ValueError, TypeError):
+        raise ValueError(f"source_record_id {source_record_id!r} is not a UUID")
+    row = (await db.execute(
+        select(rce_m.RceCuratedRecord.canonical_entity_id)
+        .where(rce_m.RceCuratedRecord.source_record_id == sid))).first()
+    if row is None:
+        raise ValueError(f"source record {sid} has no curated record, so its link "
+                         f"to entity {entity.id} cannot be confirmed")
+    if row[0] is None or str(row[0]) != str(entity.id):
+        raise ValueError(
+            f"source record {sid} is not linked to entity {entity.id}; refusing "
+            f"to attach this review to another delivery's record")
+    record = await db.get(rce_m.RceSourceRecord, sid)
+    if record is None:                       # the curated row names a record that is gone
+        raise ValueError(f"source record {sid} does not exist")
+    return record
+
+
 async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
-                     sample_id=None, trigger: str = "manual") -> dict:
-    """Verify, classify, persist a ReviewRecord, return the response envelope."""
+                     sample_id=None, trigger: str = "manual",
+                     source_record_id=None) -> dict:
+    """Verify, classify, persist a ReviewRecord, return the response envelope.
+
+    `source_record_id` (optional, validated) anchors the review to the delivered
+    record it is about. The entity-only entry points (priority review, entity
+    verify) pass none: their reviews are entity-level and stay UNANCHORED, which
+    the reporting loader states explicitly instead of attaching them."""
     from app.services.npi_validator import validate_npi
     from sqlalchemy import select
     from app.tefca_registry.review_routes import generate_review_id
+
+    selected = await _validated_source_record(db, entity, source_record_id)
+    source_record_id = selected.id if selected is not None else None
+    # The registered NPI is read ONCE, before any other awaited work, and this one value is used for the match,
+    # the probes, the persisted-evidence filter and the classification facts.
+    _npi_select = select(reg.TefcaEntityIdentifier.identifier_value).where(
+        reg.TefcaEntityIdentifier.entity_id == entity.id,
+        reg.TefcaEntityIdentifier.identifier_type == "npi")
+    if selected is not None:
+        _registered_rows = list((await db.execute(_npi_select)).scalars().all())
+        registered_npi = _registered_rows[0] if _registered_rows else None
+    else:
+        registered_npi = (await db.execute(_npi_select.limit(1))).scalar_one_or_none()
+    if selected is not None:
+        registered = set(_registered_rows)
+        submitted = str((selected.parsed or {}).get("NPI", selected.npi) or "").strip()
+        if registered != ({submitted} if submitted else set()):
+            raise ValueError("selected record's submitted NPI does not match the registered "
+                             "source-probe identifier; refusing a record-specific classification "
+                             "using another identifier's evidence")
+
+    # NPI-less record (W4, 2026-11-14): the only live exclusion screen left is a
+    # NAME screen. It may run for this record only when the record's delivered
+    # name is established to be the entity's name; otherwise it is refused and
+    # the source stays NOT_CHECKED. Decided BEFORE any probe or write.
+    name_identity: Optional[dict] = None
+    if selected is not None and not submitted:
+        delivered_name = (selected.parsed or {}).get("name")
+        established = names_establish_one_identity(delivered_name, entity.name)
+        name_identity = {"established": established,
+                         "name": str(delivered_name).strip() if established else None}
 
     await ensure_seed_rules(db)
     # v2 wires SAM.gov into classification. Every SAM condition fires only
@@ -732,22 +1036,68 @@ async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
     # (2026-10-02; see bucket_classifier._v3_rules's docstring). Purely
     # additive over v2, same no-op-when-silent guarantee. Idempotent.
     await ensure_rules_v3(db)
+
+    # Release-prerequisite controls (2026-11-08), BEFORE the first staged
+    # write (the verification_started audit row): mark this transaction
+    # in-flight + refuse while the transition barrier is on, then refuse if
+    # the EX-3 producer flag disagrees with the effective rule configuration.
+    # The rules checked here come from the SAME module classifier (cache
+    # included) that `classify_with_db` below will use, so the guard's view
+    # and classification's view can never diverge — a stale cache after an
+    # activation produces a refusal, never a wrong bucket.
+    from app.tefca_registry.processing_controls import (
+        assert_exclusion_configuration_consistent, enter_processing)
+    await enter_processing(db)
+    assert_exclusion_configuration_consistent(await _classifier.load_rules(db))
+
     actor_id, actor_email = reg_audit.actor_of(user)
 
     reg_audit.record(db, reg_audit.VERIFICATION_STARTED, entity.id,
                      actor_id=actor_id, actor_email=actor_email,
                      ip_address=ip_address, metadata={"trigger": trigger})
 
-    sources = await probe_sources(db, entity.id)
+    if name_identity is None:
+        sources = await probe_sources(db, entity.id, registered_npi=registered_npi)
+    else:
+        sources = await probe_sources(db, entity.id, name_screen=name_identity, registered_npi=registered_npi)
 
     # Persisted exclusion/revocation evidence from the bulk path (2026-10-03).
     # Read-only, no network; see PERSISTED_EVIDENCE_SOURCES. A query failure
     # here must not fail the review, but it must not pass silently either:
     # the stub stays NOT_CHECKED and the failure is logged, never "clear".
     persisted_used: List[dict] = []
+    extract_row = None
     try:
-        persisted_rows = await latest_persisted_exclusion_evidence(db, entity.id)
+        persisted_rows = {}
+        if selected is None:
+            persisted_rows = await latest_persisted_exclusion_evidence(db, entity.id)
+        else:
+            # An entity may have historical evidence for an older identifier.
+            # Reuse only an explicit query identifier carried by THIS record.
+            # NPI evidence: the record's own submitted NPI, exactly. NAME
+            # evidence: the source's prefix parsed explicitly (W5) and the name
+            # compared under the SAME identity rule as the live screen (W4);
+            # for an NPI-less record it is used only when that identity is
+            # established - never another record's or another name's result.
+            record_identity = record_name_identity((selected.parsed or {}).get("name"))
+            names_usable = bool(record_identity) and (
+                name_identity is None or name_identity["established"])
+
+            def _is_this_records(source, row) -> bool:
+                return persisted_evidence_is_for_record(
+                    source, row.query_identifier, submitted_npi=submitted,
+                    record_identity=record_identity, names_usable=names_usable)
+
+            # Filtered inside the read (newest ACCEPTED row per source), and
+            # again here so a reader that ignores `accept` cannot widen it.
+            persisted_rows = await latest_persisted_exclusion_evidence(
+                db, entity.id, accept=_is_this_records)
+            persisted_rows = {source: row for source, row in persisted_rows.items()
+                              if _is_this_records(source, row)}
         persisted_used = apply_persisted_exclusion_evidence(sources, persisted_rows)
+        # The dated-extract screen the bulk path hands to the mandatory-source policy (M-1). Same row-selection rule.
+        extract_row = await latest_persisted_extract_evidence(
+            db, entity.id, accept=(None if selected is None else _is_this_records))
     except Exception as exc:  # noqa: BLE001 — evidence read must not sink the review
         logger.error("Persisted exclusion evidence not consumed for %s: %s",
                      entity.id, type(exc).__name__, exc_info=True)
@@ -757,23 +1107,62 @@ async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
     # repeat verification with the same outcome writes nothing new.
     try:
         from app.tefca_registry.rce import verification_findings as vf
-        await vf.record_from_sources(db, entity_id=entity.id, sources=sources)
+        # Only a review anchored to a validated delivered record (`selected`) writes the ledger row, on THAT record.
+        await vf.record_from_sources(
+            db, entity_id=entity.id, sources=sources,
+            source_record_id=(selected.id if selected is not None else None),
+            intake_id=(selected.source_intake_id if selected is not None else None))
     except Exception as exc:  # noqa: BLE001 — the ledger must not fail a review
         logger.error("NPI verification outcome not recorded for %s: %s",
                      entity.id, type(exc).__name__, exc_info=True)
 
-    npi = (await db.execute(
-        select(reg.TefcaEntityIdentifier.identifier_value).where(
-            reg.TefcaEntityIdentifier.entity_id == entity.id,
-            reg.TefcaEntityIdentifier.identifier_type == "npi").limit(1))
-    ).scalar_one_or_none()
-    npi_flagged = bool(npi) and not validate_npi(npi)[0]
+    npi = registered_npi
+    # The NPI behind the applicability fact and NPI validation. For an explicit
+    # record review this is the SELECTED record's delivered NPI (blank stays
+    # blank): the entity's registered identifier belongs to the entity and may
+    # differ between deliveries (or be omitted as malformed/shared).
+    if selected is not None:
+        _delivered = (selected.parsed or {}).get("NPI") \
+            if "NPI" in (selected.parsed or {}) else selected.npi
+        record_npi = (str(_delivered).strip() if _delivered is not None else "") or None
+    else:
+        record_npi = npi
+    npi_flagged = bool(record_npi) and not validate_npi(record_npi)[0]
 
     results = {"sources": sources, "fields": _derived_fields(sources, npi_flagged),
                "confidence_score": None,
                # Provenance of every source state taken from persisted evidence
                # rather than a live probe — part of the review snapshot.
                "persisted_evidence": persisted_used}
+
+    # Treatment FIELD signals — PATH PARITY with the bulk pipeline (review
+    # findings 2026-11-10): the SAME shared producer over the SAME delivered
+    # values (the entity's Area-1 source record), covering every treatment
+    # regime's signal, not one. Deliberately NOT wrapped in a blanket except:
+    # these are classification INPUTS, and the codebase's norm is a refusal,
+    # never a wrong bucket — a producer failure must fail the review loudly
+    # rather than silently classify without a B4-eligible condition.
+    _signals, _assessment = await _treatment_signals_and_assessment(db, entity, selected)
+    results["fields"].update(_signals)
+    if _assessment is not None:
+        results["assessment_as_of"] = _assessment
+    if selected is not None:
+        # Provenance of the record-specific inputs. The source PROBES above are
+        # still keyed by the entity's registered identifier (not this record's
+        # delivered NPI) - stated, not hidden.
+        results["record_context"] = {
+            "source_record_id": str(selected.id),
+            "source_intake_id": str(selected.source_intake_id),
+            "source_line": selected.line_number,
+            "treatment_fields_from": "selected record's delivered values",
+            "submitted_npi_basis": "selected record's delivered NPI",
+            "source_probes_keyed_by": "entity registered identifier"}
+        if name_identity is not None:
+            results["record_context"]["name_identity"] = {
+                "established": name_identity["established"],
+                "rule": NAME_IDENTITY_RULE,
+                "name_screen": ("selected record's delivered name"
+                                if name_identity["established"] else "refused; NOT_CHECKED")}
     # Policy status beside the sources (2026-10-04). Not read by the
     # classifier (`classify_with_db` reads sources/fields only).
     from app.Tefca import source_policy as _source_policy
@@ -808,6 +1197,30 @@ async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
         results["address_match"] = {"method": "skipped", "reason": str(e)[:200]}
 
     classification = await _classifier.classify_with_db(db, results)
+
+    # M-4 mandatory-source enforcement - PARITY with the bulk path. The SAME
+    # function (rce.source_policy.enforce_on_classification, NOT
+    # app.Tefca.source_policy) and the SAME active policy rows decide, so a
+    # record cannot reach B1/B2 here with an applicable mandatory source
+    # missing when the bulk path would send it to B3. No active policy row
+    # (the shipped state) -> no-op. NOTE for any future PECOS designation: this
+    # path's "pecos" key is the legacy NPPES-proxy connector, not CMS PPEF
+    # enrollment - see PECOS_UI_LABEL; that designation must be reconciled
+    # before a pecos policy row is activated.
+    from app.tefca_registry.rce import source_policy as _rce_source_policy
+    _active_policies = await _rce_source_policy.load_active_policies(db)
+    # PARITY (CodeRabbit on #233): the bulk path supplies `sam_extract` from the D6 evidence; so does this one, from the
+    # same persisted rows through the same translation (arc_pipeline.extract_state_of). It is handed to the POLICY only -
+    # not added to `sources`, which feed the rules engine, the verification audit rows and the review snapshot.
+    from app.tefca_registry.rce.arc_pipeline import extract_state_of
+    _policy_sources = dict(sources)
+    if extract_row is not None:
+        _policy_sources["sam_extract"] = {"status": extract_state_of(extract_row.disposition)}
+    classification, _matched_policy = (
+        _rce_source_policy.enforce_on_classification(
+            classification, _policy_sources, {"has_submitted_npi": bool(record_npi)},
+            _active_policies))
+
     # The rule set and version path are unchanged; only the rationale text
     # gains the evidence provenance, so a reviewer can see how old the
     # SAM/LEIE evidence behind this determination is.
@@ -830,6 +1243,7 @@ async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
 
     db.add(reg.ReviewRecord(
         review_id=review_id, entity_id=entity.id, sample_id=sample_id,
+        source_record_id=source_record_id,     # None unless explicitly, validly given
         verification_results=results,          # snapshot, not a live pointer
         classification_bucket=classification.bucket,
         classification_rule=rule_code,
@@ -866,6 +1280,7 @@ async def run_review(db, entity, *, user=None, ip_address: Optional[str] = None,
     return {
         "entity_id": str(entity.id),
         "review_id": review_id,
+        "source_record_id": str(source_record_id) if source_record_id else None,
         "verification": sources,
         "classification": {
             **classification.as_dict(),

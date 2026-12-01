@@ -183,7 +183,9 @@ async def _run_stages(db, job, detail: Dict[str, Any]) -> str:
             await _close(db, ev_schema, "FAILED", failure=exc)
             await _close(db, ev_parse, "FAILED", failure=exc)
             await jobs.finish_failed(db, job_id, reason,
-                                     detail={"PARSING": {"error": stage_events.safe_failure_text(exc, 1000)}})
+                                     detail={"PARSING": {
+                                         "error": stage_events.safe_failure_text(exc, 1000),
+                                         "error_writer": stage_events.ERROR_WRITER}})
             return RceDeliveryJob.STATE_FAILED
 
         for ev in (ev_schema, ev_parse):
@@ -273,6 +275,7 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
             except Exception as exc:  # noqa: BLE001
                 stage_error = _reason(stage_name, exc)
                 detail[stage_name] = {"error": stage_events.safe_failure_text(exc, 1000),
+                                      "error_writer": stage_events.ERROR_WRITER,
                                       "completed": False}
                 logger.error("delivery job %s stage %s did not complete: %s",
                              job_id, stage_name, type(exc).__name__, exc_info=True)
@@ -339,7 +342,8 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
             passed = bool(recon.get("passed"))
         except Exception as exc:  # noqa: BLE001
             detail[RceDeliveryJob.STAGE_RECONCILIATION] = {
-                "error": stage_events.safe_failure_text(exc, 1000), "completed": False}
+                "error": stage_events.safe_failure_text(exc, 1000),
+                "error_writer": stage_events.ERROR_WRITER, "completed": False}
             logger.error("delivery job %s reconciliation did not complete: %s",
                          job_id, type(exc).__name__, exc_info=True)
             await _settle(db)
@@ -357,6 +361,7 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
                              job_id, type(exc).__name__, exc_info=True)
                 await _settle(db)
                 recon["snapshot_error"] = stage_events.safe_failure_text(exc, 500)
+                recon["snapshot_error_writer"] = stage_events.ERROR_WRITER
             detail[RceDeliveryJob.STAGE_RECONCILIATION] = recon
             eq = (full.get("equation") or {})
             await _close(db, ev, "COMPLETED",
@@ -367,6 +372,7 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
                          detail={"passed": passed,
                                  "snapshot_id": recon.get("snapshot_id"),
                                  "snapshot_error": recon.get("snapshot_error"),
+                                 "snapshot_error_writer": recon.get("snapshot_error_writer"),
                                  "failed_checks": [c["check"] for c in
                                                    (full.get("failed_checks") or [])][:20],
                                  "equation": eq})
@@ -376,6 +382,15 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
         await jobs.finish_failed(db, job_id, stage_error, detail=detail)
         return RceDeliveryJob.STATE_FAILED
 
+    # PROPOSED 2026-11-26 (owner decision required). The ONLY failed check is
+    # the adjudication one (an earlier delivery of the same organisations left
+    # default-routed determinations unadjudicated): the populations close, so
+    # the delivery is ready for review - and it is still NOT reconciled. The
+    # job stores reconciliation_passed=false and the event says what is open.
+    adjudication_only = False
+    if not passed and snapshot is not None:
+        from app.tefca_registry.rce import reconciliation as _recon
+        adjudication_only = _recon.gate_view(snapshot.checks)["only_adjudication_open"]
     if passed and snapshot is not None:
         await stage_events.record_instant(
             db, job_id, "READY_FOR_REVIEW", intake_id=intake_id,
@@ -383,8 +398,22 @@ async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
             detail={"snapshot_id": str(snapshot.id),
                     "note": ("Readiness for review is a workflow state, not a "
                              "statement that the data is clean.")})
+    elif adjudication_only:
+        open_count = int((((snapshot.dimensions or {}).get("verification") or {})
+                          .get("default_unadjudicated")) or 0)
+        await stage_events.record_instant(
+            db, job_id, "READY_FOR_REVIEW", intake_id=intake_id,
+            output_count=record_count,
+            detail={"snapshot_id": str(snapshot.id),
+                    "reconciliation_passed": False,
+                    "adjudication_open": open_count,
+                    "note": (f"Classification may continue - adjudication open "
+                             f"({open_count}). Reconciliation has NOT passed and "
+                             f"the delivery cannot be approved until the "
+                             f"default-routed determinations are adjudicated.")})
     await jobs.finish_succeeded(
         db, job_id, reconciliation_passed=passed,
+        classification_may_continue=adjudication_only,
         records_processed=_reconciled_count(
             detail.get(RceDeliveryJob.STAGE_RECONCILIATION)),
         detail=detail)
@@ -569,8 +598,10 @@ async def _snapshot_effects(db, intake_id, actor) -> Dict[str, Any]:
             logger.error("snapshot failure row for %s not written: %s",
                          intake_id, type(exc2).__name__, exc_info=True)
             await _settle(db)
-            failure = {"recorded": False, "error": stage_events.safe_failure_text(exc2, 300)}
-        return {"completed": False, "error": error, "failure_record": failure}
+            failure = {"recorded": False, "error": stage_events.safe_failure_text(exc2, 300),
+                       "error_writer": stage_events.ERROR_WRITER}
+        return {"completed": False, "error": error,
+                "error_writer": stage_events.ERROR_WRITER, "failure_record": failure}
 
 
 def _snapshot_summary(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -582,7 +613,9 @@ def _snapshot_summary(result: Dict[str, Any]) -> Dict[str, Any]:
             "material_changes": delta.get("material_changes"),
             "presence": result.get("presence"),
             "stale_marked": (result.get("stale") or {}).get("marked"),
-            "error": result.get("error")}
+            "error": result.get("error"),
+            # Carried with the error it vouches for, or absent with it.
+            "error_writer": result.get("error_writer") if result.get("error") else None}
 
 
 async def _stage_promotion(db, intake_id, actor):
@@ -709,7 +742,8 @@ async def _bridge(db, intake_id, actor) -> Dict[str, Any]:
         logger.error("delivery %s: review bridge did not complete: %s", intake_id,
                      type(exc).__name__, exc_info=True)
         await _settle(db)
-        return {"completed": False, "error": stage_events.safe_failure_text(exc, 500)}
+        return {"completed": False, "error": stage_events.safe_failure_text(exc, 500),
+                "error_writer": stage_events.ERROR_WRITER}
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────

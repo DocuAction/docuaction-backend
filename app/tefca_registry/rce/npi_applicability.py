@@ -7,8 +7,10 @@ Official basis for the requirement and its date: Treatment XP SOP v2.0 (RCE, 7.1
 SOP effective 2026-08-03), §7 "RCE Directory Service Requirements for Treatment XP Codes"
 and §8 "Compliance Dates" (§7 compliance date 2026-09-03, applicability QHINs).
 
-PURE. This module reads two delivered values (the `purposesofuse` list and the `NPI`), plus
-dates and provenance the caller already holds, and returns data. It never writes, never
+PURE. This module reads delivered values only — the `purposesofuse` list and the `NPI` for
+the six-case assignment, plus (for the ONC-scope producer added 2026-11-09) the delivered
+`active` flag and `sequoiaorgtype` participation level — together with dates and provenance
+the caller already holds, and returns data. It never writes, never
 looks anything up, never decides a bucket (B1–B4), never holds a record (HELD), never
 corrects a value and never approves anything. Those are separate controls, deliberately.
 
@@ -167,6 +169,21 @@ def exchange_direction_from_record(org_node_type: Optional[str]) -> str:
     return DIRECTION_UNKNOWN
 
 
+class AssessmentDateRequired(ValueError):
+    """A Treatment producer was called without an assessment date. The date is
+    a classification INPUT (BR-NPI-TRTMNT-001 is date-gated); a missing one is
+    refused, never defaulted to the wall clock."""
+
+
+def _require_assessment_date(value) -> date:
+    if value is None or isinstance(value, str) or not isinstance(value, date):
+        raise AssessmentDateRequired(
+            "assessment_date is required and must be a date (use "
+            "rce.assessment_context.resolve_assessment_date); refusing to "
+            "default to today")
+    return value.date() if isinstance(value, datetime) else value
+
+
 def _as_date(value) -> Optional[date]:
     if value is None:
         return None
@@ -311,3 +328,418 @@ def describe(assignment: CaseAssignment, assessment: ApplicabilityAssessment) ->
             f"assessed={assessment.assessment_date.isoformat()}; "
             f"governing date={assessment.governing_requirement_date.isoformat()}; "
             f"deadline={assessment.deadline_applicability}; rule={assessment.rule_version}")
+
+
+# ── participation level (sequoiaorgtype) ─────────────────────────────────────
+
+#: Delivered vocabulary of `sequoiaorgtype` (program-office STATED values:
+#: "Participant" | "Subparticipant"). ONC's updated Treatment scope
+#: (relayed 2026-11-09) restricts the rule to these two levels; the
+#: normalizer tolerates case/space/hyphen/underscore form ("Sub-Participant",
+#: "sub_participant") but NEVER maps any other value into the vocabulary.
+PARTICIPATION_PARTICIPANT = "participant"
+PARTICIPATION_SUB_PARTICIPANT = "sub_participant"
+
+#: ENUMERATED accepted written forms — whole-string matches after casefold and
+#: whitespace collapse, NEVER character-stripping (review finding 2026-11-10:
+#: a strip-anywhere normalizer mapped arbitrary garbled values into the
+#: vocabulary). The delivered vocabulary is exactly Participant |
+#: Subparticipant (rce_fields.SEQUOIA_ORG_TYPES, the authority); the extra
+#: forms cover ONC's own written spelling ("Sub-Participant") and the
+#: registry's stored entity_level projection ("sub_participant"), nothing
+#: else. This is DELIBERATELY not tefca_class_of (app/Tefca/applicability.py):
+#: that classifier reads the delivered field with a FHIR-coding fallback for
+#: hierarchy logic, while this producer reads DELIVERED/PRESERVED values only
+#: (methodology purity — no fallback source may widen a classification scope).
+_PARTICIPATION_FORMS = {
+    "participant": PARTICIPATION_PARTICIPANT,
+    "subparticipant": PARTICIPATION_SUB_PARTICIPANT,
+    "sub-participant": PARTICIPATION_SUB_PARTICIPANT,
+    "sub_participant": PARTICIPATION_SUB_PARTICIPANT,
+    "sub participant": PARTICIPATION_SUB_PARTICIPANT,
+}
+
+
+def normalize_participation_level(raw: Optional[str]) -> Optional[str]:
+    """"participant" / "sub_participant", or None for blank or out-of-vocabulary.
+
+    Whole-string membership in the enumerated accepted forms only (casefolded,
+    internal whitespace collapsed). A blank, garbled, or out-of-vocabulary
+    participation level is a fact about the delivery, never coerced into a
+    level: callers must treat None as out-of-scope for any
+    participation-gated rule."""
+    text = " ".join((raw or "").strip().casefold().split())
+    return _PARTICIPATION_FORMS.get(text)
+
+
+# ── ONC updated Treatment scope (relayed 2026-11-09) ─────────────────────────
+
+def treatment_onc_scope_missing_npi(
+    purposes_raw: Optional[str],
+    npi_raw: Optional[str],
+    active_raw: Optional[str],
+    participation_raw: Optional[str],
+    *,
+    assessment_date: date,
+    requirement_effective: date,
+) -> Optional[dict]:
+    """Sole-purpose ONC scope (relayed 2026-11-09). See `_treatment_scope_signal`."""
+    return _treatment_scope_signal(
+        purposes_raw, npi_raw, active_raw, participation_raw, assessment_date=assessment_date,
+        requirement_effective=requirement_effective, combined_purposes=False)
+
+
+def treatment_combined_scope_missing_npi(
+    purposes_raw: Optional[str],
+    npi_raw: Optional[str],
+    active_raw: Optional[str],
+    participation_raw: Optional[str],
+    *,
+    assessment_date: date,
+    requirement_effective: date,
+) -> Optional[dict]:
+    """Submitted methodology v1.4 RULE-006 (owner-confirmed submitted copy, 2026-11-24; first
+    drafted as revision 1.3-A): the exact parsed T-TRTMNT token ALONE OR COMBINED with other
+    purposes is in scope (token order irrelevant; T-TREAT and near-match tokens never count).
+    Every other condition is the ONC scope's. Emitted by `treatment_field_signals` for both
+    classification paths and consumed only by the component `treatment_b4_combined_scope`,
+    which is NOT activated: ONC acceptance and the effective date are not recorded, and
+    activation is a governed owner act."""
+    return _treatment_scope_signal(
+        purposes_raw, npi_raw, active_raw, participation_raw, assessment_date=assessment_date,
+        requirement_effective=requirement_effective, combined_purposes=True)
+
+
+def _treatment_scope_signal(
+    purposes_raw: Optional[str],
+    npi_raw: Optional[str],
+    active_raw: Optional[str],
+    participation_raw: Optional[str],
+    *,
+    assessment_date: date,
+    requirement_effective: date,
+    combined_purposes: bool,
+) -> Optional[dict]:
+    """The ONC-updated-scope Treatment missing-NPI signal, or None when out of
+    scope. A NEW VERSION of the RULE-006 condition (the owner-adopted
+    any-combination definition survives as the prior version; this one
+    supersedes it on activation, never silently).
+
+    In scope only when ALL of (ONC updated scope, relayed 2026-11-09):
+      1. the parsed purpose list contains the exact token T-TRTMNT as its
+         SOLE purpose — a combined-purpose value such as "T-PH-ECR,T-TRTMNT"
+         is OUT of this rule's scope (it is not exempted; it is evaluated by
+         the remaining applicable rules), and T-TREAT is never a substitute;
+      2. the participation level (`sequoiaorgtype`) normalizes to
+         Participant or Sub-Participant — blank or out-of-vocabulary levels
+         are out of scope, never presumed;
+      3. the record is Active (the active flag normalizes to "1");
+      4. the ORIGINAL SUBMITTED NPI is blank;
+      5. the NPI requirement is in force on `assessment_date`.
+
+    There is deliberately NO initiating-node requirement: organizationNodeType
+    is not read by this function at all.
+
+    PURE: reads delivered values only. A supplemental NPI found by manual QA,
+    NPPES or IQVIA is separate analyst-side evidence — it never fills the
+    submitted blank and never suppresses this signal.
+    """
+    from app.tefca_registry.rce.field_map import normalize_active
+
+    assessment_date = _require_assessment_date(assessment_date)
+    if assessment_date < requirement_effective:
+        return None
+    if normalize_active(active_raw) != "1":
+        return None
+    assignment = assign_case(purposes_raw, npi_raw)
+    # Sole purpose: exactly one parsed token, and it is T-TRTMNT.
+    token_in_scope = (assignment.has_trtmnt if combined_purposes
+                      else assignment.tokens == (TOKEN_TRTMNT,))
+    if not (token_in_scope and not assignment.npi_supplied):
+        return None
+    participation = normalize_participation_level(participation_raw)
+    if participation is None:
+        return None
+
+    return {
+        "status": True,
+        "reason_code": ("TREATMENT_TOKEN_NPI_MISSING_COMBINED_SCOPE" if combined_purposes
+                        else "TREATMENT_SOLE_PURPOSE_NPI_MISSING_ONC_SCOPE"),
+        "scope_basis": ("Submitted methodology v1.4 combined-purpose Treatment scope (ONC acceptance and "
+                        "effective date not recorded)" if combined_purposes
+                        else "ONC updated Treatment scope (relayed 2026-11-09)"),
+        "participation_level": participation,
+        "raw_participation_level": (participation_raw or ""),
+        "raw_purposes": assignment.raw_purposes,
+        "raw_npi": assignment.raw_npi,
+        "raw_active": (active_raw or ""),
+        "purpose_tokens": list(assignment.tokens),
+        "requirement": "BR-NPI-TRTMNT-001 (Treatment XP SOP v2.0 §7/§8)",
+        "requirement_effective": requirement_effective.isoformat(),
+        "assessment_date": assessment_date.isoformat(),
+        "note": ("Active Participant/Sub-Participant record asserting the "
+                 + ("exact T-TRTMNT exchange purpose, alone or combined with other purposes, with a "
+                    "blank submitted NPI (combined-purpose scope). A supplemental NPI "
+                    if combined_purposes else
+                    "exact T-TRTMNT exchange purpose as its sole purpose with a "
+                    "blank submitted NPI (ONC updated scope). A supplemental NPI ")
+                 + "from manual QA, NPPES or IQVIA remains separate evidence "
+                 "and never fills the submitted blank. No initiating-node "
+                 "requirement applies."),
+    }
+
+
+# ── ONE shared treatment-signal producer for BOTH classification paths ───────
+
+def treatment_field_signals(
+    purposes_raw: Optional[str],
+    npi_raw: Optional[str],
+    active_raw: Optional[str],
+    participation_raw: Optional[str],
+    org_node_type: Optional[str],
+    *,
+    assessment_date: date,
+    requirement_effective: date,
+) -> dict:
+    """Every treatment-lane FIELD signal, produced once, for both paths.
+
+    Review finding (2026-11-10, PR #210): the bulk pipeline and the
+    single-record review built these signals separately, so each new regime
+    reintroduced path divergence. This is now the single producer; the bulk
+    path (arc_pipeline.verify_and_classify) and the single-record path
+    (review_service.run_review) both call it with DELIVERED values only —
+    the single-record path reads them from the entity's immutable Area-1
+    source record (`rce_source_records.parsed`), never from curated
+    projections, defaulted columns, or identifier rows (which deliberately
+    omit malformed and delivery-shared NPIs).
+
+    Returns a dict of field-signal payloads (possibly empty). Payloads are
+    the exact shapes the bulk path has always emitted. Every signal remains
+    inert until its consuming rule component is activated.
+    """
+    from app.tefca_registry.rce.field_map import normalize_active
+
+    assessment_date = _require_assessment_date(assessment_date)
+    fields: dict = {}
+    b4_signal = active_treatment_missing_required_npi(
+        purposes_raw, npi_raw, active_raw,
+        assessment_date=assessment_date,
+        requirement_effective=requirement_effective,
+        org_node_type=org_node_type)
+    if b4_signal is None:
+        # INACTIVE records with the same token condition get an OBSERVATION
+        # (owner instruction 2026-11-08), never a bucket signal. No rule
+        # consumes it; it exists for reporting and analyst view.
+        assignment = assign_case(purposes_raw, npi_raw)
+        if assignment.case == 1 and normalize_active(active_raw) != "1":
+            fields["inactive_treatment_npi_missing"] = {
+                "status": True,
+                "reason_code": "INACTIVE_TREATMENT_NPI_MISSING",
+                "raw_purposes": assignment.raw_purposes,
+                "raw_npi": assignment.raw_npi,
+                "raw_active": (active_raw or ""),
+                "purpose_tokens": list(assignment.tokens),
+            }
+    else:
+        fields["active_treatment_missing_required_npi"] = b4_signal
+        # OWNER-ADOPTED policy condition (superseding D-01 record,
+        # 2026-11-08): the signal's very existence IS the owner's condition —
+        # node type is information, not a gate. Consumed only by the
+        # owner-adopted VERSION of RULE-006 in the INACTIVE component
+        # treatment_b4_owner_adopted.
+        fields["treatment_owner_adopted_missing_npi"] = {
+            "status": True,
+            "reason_code": "TREATMENT_NPI_MISSING_OWNER_ADOPTED",
+            "raw_purposes": b4_signal["raw_purposes"],
+            "raw_npi": b4_signal["raw_npi"],
+            "raw_active": b4_signal["raw_active"],
+            "raw_org_node_type": b4_signal["raw_org_node_type"],
+            "requirement": b4_signal["requirement"],
+            "assessment_date": b4_signal["assessment_date"],
+            "note": ("Owner-adopted classification policy; not proof "
+                     "that this record independently establishes an "
+                     "SOP breach. A supplemental NPI never fills the "
+                     "submitted blank or suppresses this condition."),
+        }
+        # Unknown §7 applicability is NEVER confirmed non-compliance: its own
+        # signal, consumed by RULE-007 (B3 explicit applicability review).
+        if b4_signal.get("applicability_review"):
+            fields["treatment_npi_applicability_unresolved"] = {
+                "status": True,
+                "initiating_requirement": b4_signal["initiating_requirement"],
+                "exchange_direction": b4_signal["exchange_direction"],
+                "reason_code": b4_signal["reason_code"],
+                "raw_org_node_type": b4_signal["raw_org_node_type"],
+                "raw_purposes": b4_signal["raw_purposes"],
+                "raw_npi": b4_signal["raw_npi"],
+                "raw_active": b4_signal["raw_active"],
+                "requirement": b4_signal["requirement"],
+                "assessment_date": b4_signal["assessment_date"],
+                "note": b4_signal["note"],
+            }
+    onc_signal = treatment_onc_scope_missing_npi(
+        purposes_raw, npi_raw, active_raw, participation_raw,
+        assessment_date=assessment_date,
+        requirement_effective=requirement_effective)
+    if onc_signal is not None:
+        fields["treatment_onc_scope_missing_npi"] = onc_signal
+    # Submitted methodology v1.4 RULE-006: T-TRTMNT alone OR with other purposes. Its own signal, emitted for
+    # both paths like the others and INERT until the component `treatment_b4_combined_scope` is activated. A
+    # sole-purpose record carries both signals; only the active regime's rule reads one of them.
+    combined_signal = treatment_combined_scope_missing_npi(
+        purposes_raw, npi_raw, active_raw, participation_raw,
+        assessment_date=assessment_date,
+        requirement_effective=requirement_effective)
+    if combined_signal is not None:
+        fields["treatment_combined_scope_missing_npi"] = combined_signal
+    return fields
+
+
+def treatment_signals_from_parsed(parsed: dict, *, assessment_date: date,
+                                  requirement_effective: date) -> dict:
+    """`treatment_field_signals` over one Area-1 source record's `parsed`
+    dict (the delivered cells, keyed by the delivered header names). This is
+    the single-record path's input: the immutable delivered values, present
+    for EVERY promoted record regardless of curation version — never the
+    curated entity_level (which defaults blank/garbled sequoiaorgtype to
+    'participant') and never the identifier table (which deliberately omits
+    malformed and delivery-shared NPIs)."""
+    p = parsed or {}
+    return treatment_field_signals(
+        p.get("purposesofuse"), p.get("NPI"), p.get("active"),
+        p.get("sequoiaorgtype"), p.get("organizationNodeType"),
+        assessment_date=assessment_date,
+        requirement_effective=requirement_effective)
+
+
+# ── proposed classifier signal (SEED_RULES_V4 / RULE-006) ─────────────────────
+
+def active_treatment_missing_required_npi(
+    purposes_raw: Optional[str],
+    npi_raw: Optional[str],
+    active_raw: Optional[str],
+    *,
+    assessment_date: date,
+    requirement_effective: date,
+    org_node_type: Optional[str] = None,
+) -> Optional[dict]:
+    """The RULE-006 classifier signal, or None when the rule is out of scope.
+
+    In scope only when ALL of: the record's active flag normalizes to "1";
+    the parsed purpose list contains the EXACT token T-TRTMNT (assign_case
+    case 1 semantics — T-TREAT is case 3 and never matches, nor do casing or
+    substring variants); the submitted NPI is missing; and the NPI
+    requirement (BR-NPI-TRTMNT-001 / Treatment XP SOP v2.0 §7) is in force
+    on `assessment_date`.
+
+    APPLICABILITY IS PART OF THE SIGNAL, not assumed: §7(a) binds a
+    Participant/Subparticipant operating a Principal Node that INITIATES
+    Queries. `status` is True (B4-eligible) ONLY when the delivered
+    `organizationNodeType` establishes initiating direction
+    (`exchange_direction_from_record`). Unknown direction — a blank node
+    type, a passthrough node, or a caller that supplied no node type — is
+    `initiating_requirement = "unresolved"` with `status: False` and
+    `applicability_review: True`: unknown applicability is NEVER treated as
+    confirmed, and the record is routed to explicit analyst review
+    (RULE-007), never to B4 and never silently to B1. An explicitly
+    responding-only direction is `does_not_apply` (outside §7).
+
+    PURE: reads the delivered values only, never a supplemental source — an
+    NPI available only through supplemental evidence (vetting exports, NPPES
+    candidates) does NOT satisfy the submission requirement and is an
+    analyst-side fact, so it cannot and does not suppress this signal.
+    Original submitted values are preserved verbatim in the returned payload
+    for the classification rationale.
+    """
+    from app.tefca_registry.rce.field_map import normalize_active
+
+    assessment_date = _require_assessment_date(assessment_date)
+    if assessment_date < requirement_effective:
+        return None
+    if normalize_active(active_raw) != "1":
+        return None
+    assignment = assign_case(purposes_raw, npi_raw)
+    if assignment.case != 1:   # exact T-TRTMNT present AND NPI missing
+        return None
+
+    direction = exchange_direction_from_record(org_node_type)
+    if direction == INITIATING:
+        requirement = APPLIES
+        note = ("Submitted NPI missing on an active record claiming the exact "
+                "T-TRTMNT exchange purpose, with the §7 initiating obligation "
+                "established by the delivered organizationNodeType and the "
+                "requirement in force. A candidate NPI from supplemental "
+                "evidence does not satisfy the submission requirement; it "
+                "remains analyst-side evidence.")
+    elif direction == RESPONDING:
+        requirement = DOES_NOT_APPLY
+        note = ("§7 binds initiating Principal Nodes; the delivered direction "
+                "is responding-only, so this Treatment rule does not apply. "
+                "Other checks are unaffected.")
+    else:
+        requirement = UNRESOLVED
+        note = ("Submitted NPI missing on an active record claiming the exact "
+                "T-TRTMNT exchange purpose, but the exchange direction is not "
+                "documented in the delivery (organizationNodeType does not "
+                "establish an initiating Principal Node). Whether the §7 "
+                "obligation applies is UNRESOLVED: explicit applicability "
+                "review required — never confirmed non-compliance (B4) and "
+                "never a silent pass (B1).")
+    # Reason codes are EMITTED BY THIS PRODUCER (matrix TR-1/TR-2/TR-3), so a
+    # report can only ever repeat what the classifier input actually carried —
+    # never invent its own. Mutually exclusive by construction: initiating
+    # (TR-1) / blank node type (TR-2, applicability presumed per the owner's
+    # recorded direction) / a delivered but non-initiating node type (TR-3,
+    # passthrough-node or no-node — triggers examination, never automatic
+    # exclusion). A responding-only direction has its own code and is
+    # unreachable from delivered fields today (nothing maps to RESPONDING).
+    if requirement == APPLIES:
+        reason_code = "TREATMENT_NPI_MISSING_B4_CANDIDATE"
+    elif requirement == DOES_NOT_APPLY:
+        reason_code = "TREATMENT_DIRECTION_RESPONDING_NOT_APPLICABLE"
+    elif not (org_node_type or "").strip():
+        reason_code = "TREATMENT_APPLICABILITY_PRESUMED_NPI_MISSING"
+    else:
+        reason_code = "TREATMENT_NODE_TYPE_REVIEW"
+
+    return {
+        # True ONLY when the §7 initiating applicability is established.
+        "status": requirement == APPLIES,
+        "initiating_requirement": requirement,
+        "exchange_direction": direction,
+        "reason_code": reason_code,
+        "applicability_review": requirement == UNRESOLVED,
+        "case": assignment.case,
+        "case_label": assignment.label,
+        "raw_purposes": assignment.raw_purposes,
+        "raw_npi": assignment.raw_npi,
+        "raw_active": (active_raw or ""),
+        "raw_org_node_type": (org_node_type or ""),
+        "purpose_tokens": list(assignment.tokens),
+        "requirement": "BR-NPI-TRTMNT-001 (Treatment XP SOP v2.0 §7/§8)",
+        "requirement_effective": requirement_effective.isoformat(),
+        "assessment_date": assessment_date.isoformat(),
+        "note": note,
+    }
+
+
+def compare_treatment_scopes(rows, *, assessment_date: date, requirement_effective: date) -> dict:
+    """IMPACT COMPARISON ONLY (no classification, no activation, no recalculation).
+
+    `rows` are dicts with purposes, npi, active, participation (delivered values). Counts the
+    records the sole-purpose ONC scope selects, the records the combined-purpose scope would
+    select, and those only the combined scope adds. The combined scope is a superset, so
+    `sole_only` must be 0; it is reported so a violation cannot pass silently."""
+    out = {"records": 0, "sole_purpose_scope": 0, "combined_purpose_scope": 0,
+           "added_by_combined": 0, "sole_only": 0}
+    kw = dict(assessment_date=assessment_date, requirement_effective=requirement_effective)
+    for r in rows:
+        out["records"] += 1
+        args = (r.get("purposes"), r.get("npi"), r.get("active"), r.get("participation"))
+        sole = treatment_onc_scope_missing_npi(*args, **kw) is not None
+        comb = treatment_combined_scope_missing_npi(*args, **kw) is not None
+        out["sole_purpose_scope"] += sole
+        out["combined_purpose_scope"] += comb
+        out["added_by_combined"] += comb and not sole
+        out["sole_only"] += sole and not comb
+    return out
