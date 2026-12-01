@@ -234,6 +234,10 @@ class ReviewCycleRequest(BaseModel):
                     "undrawn records; use this when the methodology requires "
                     "classifying the whole population. Same gates, batching "
                     "and audit; expect population-many verification calls.")
+    after_member_id: Optional[uuid.UUID] = Field(
+        None, description="Continue behind this sample member: the "
+                          "`next_after_member_id` of a response whose "
+                          "`identity_check_limit_reached` is true. Omit otherwise.")
 
 
 @router.post("/deliveries/{intake_id}/review-cycle",
@@ -265,8 +269,45 @@ async def create_review_cycle_route(
             include_held=body.include_held, seed=body.random_seed,
             sample_name=body.sample_name, batch=body.batch,
             ip_address=_client_ip(request),
-            full_population=body.full_population)
+            full_population=body.full_population,
+            after_member_id=body.after_member_id)
     except CycleRefused as exc:
+        raise HTTPException(409, str(exc))
+
+
+@router.get("/deliveries/{intake_id}/review-cycle/identity-precheck",
+            summary="READ-ONLY prediction: members a review cycle could not review for identity reasons")
+async def review_cycle_identity_precheck_route(
+    intake_id: uuid.UUID,
+    after_entity_id: Optional[uuid.UUID] = Query(None, description=(
+        "Continue behind this entity id: the `page.next_after_entity_id` of the previous page.")),
+    limit: int = Query(150, ge=1, le=180, description=(
+        "Members examined per call (~0.2 s each on DEV); bounded so a page returns inside a minute (a slower "
+        "response was re-sent by the browser and ran twice). Walk the frame with page.next_after_entity_id.")),
+    full_population: bool = Query(False, description=(
+        "Preview the FULL-POPULATION classification frame (entity-level in_review status does not exclude), the "
+        "frame a full_population review cycle enumerates. Default: the statistical sampling frame.")),
+    db: AsyncSession = Depends(get_db),
+    user=Depends(require_role("program_manager")),
+):
+    """PROGRAM MANAGER (the role of the POST it previews). Counts, before any review cycle is created, the
+    members the cycle's identity pre-check would set aside - by reason, with the submitted-NPI refusals split
+    into "record delivered no NPI" and "record delivered a different NPI" - and lists them (entity id, delivered
+    reference, reason; never an NPI or any other delivered value).
+
+    READ-ONLY: it draws no plan, creates no sample, review, evidence or audit row, and asks no external
+    source. It is a prediction from local registry data at call time; promotion or analyst decisions after the
+    call can change it. A reference that does not resolve is reported as such (kind transient), not as
+    refused. 409 when the resolver is not the registry one (the pre-check could establish nothing)."""
+    from app.tefca_registry import review_cycle as rc
+    from app.tefca_registry.rce import models as rce_models
+
+    if await db.get(rce_models.RceSourceIntake, intake_id) is None:
+        raise HTTPException(404, f"No delivery {intake_id}")
+    try:
+        return await rc.preview_identity_precheck(
+            db, intake_id, after_entity_id=after_entity_id, limit=limit, full_population=full_population)
+    except rc.IdentityPrecheckUnavailable as exc:
         raise HTTPException(409, str(exc))
 
 

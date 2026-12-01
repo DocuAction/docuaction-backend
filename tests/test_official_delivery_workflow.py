@@ -695,12 +695,19 @@ class TestReadsStayAtTheViewerFloor:
         """Pinned locally so a future edit fails with an obvious message."""
         from app.tefca_registry import workflow_routes
 
+        # ONE named exception (2026-11-25, owner instruction): the read-only
+        # identity pre-check previews the program_manager-only POST beside it
+        # and carries that role. Anything else above viewer still fails here.
+        above_viewer = {
+            "/api/tefca/workflow/deliveries/{intake_id}/review-cycle/identity-precheck": "program_manager",
+        }
         checked = 0
         for route in workflow_routes.router.routes:
             if "GET" not in getattr(route, "methods", set()):
                 continue
             floors = _role_floors(workflow_routes.router, route.path)
-            assert floors and max(floors) == role_level("viewer"), route.path
+            expected = above_viewer.get(route.path, "viewer")
+            assert floors and max(floors) == role_level(expected), route.path
             checked += 1
         assert checked >= 5
 
@@ -738,6 +745,11 @@ class TestReviewCycleGate:
         monkeypatch.setattr(reconciliation, "reconcile_delivery", not_passed)
         import app.tefca_registry.qhin_sampling as qs
         monkeypatch.setattr(qs, "finalize_plan", must_not_run)
+        # Nothing downstream of the gate may start either: no classification call and no source evidence
+        # gathering (2026-11-26). Both are looked up at call time, so patching the module attribute is enough.
+        import app.tefca_registry.rce.arc_pipeline as ap
+        monkeypatch.setattr(ap, "verify_and_classify", must_not_run)
+        monkeypatch.setattr(ap, "_gather_all_evidence", must_not_run)
 
         audited = []
 
@@ -771,11 +783,30 @@ class TestReviewCycleGate:
             id = None
             email = "pm@example.test"
 
-        with pytest.raises(review_cycle.CycleRefused) as refused:
-            asyncio.run(review_cycle.create_review_cycle(Db(), "intake", user=User()))
-        assert "not passed reconciliation" in str(refused.value)
-        assert drawn == [], "sampling must not run on an unreconciled delivery"
-        assert any(getattr(r, "action", "") == "review_cycle_refused" for r in audited)
+        intake = "0b6f1d0e-8a57-4c58-9a44-3f6f6f0d2a11"       # a well-formed id: only that can name a delivery
+        for spelling in (intake, intake.upper()):
+            audited.clear()
+            with pytest.raises(review_cycle.CycleRefused) as refused:
+                asyncio.run(review_cycle.create_review_cycle(Db(), spelling, user=User()))
+            assert "not passed reconciliation" in str(refused.value)
+            assert drawn == [], ("neither sampling, classification nor source evidence gathering may start "
+                                 "on an unreconciled delivery")
+            assert any(getattr(r, "action", "") == "review_cycle_refused" for r in audited)
+
+        # An id that is not a UUID cannot name a delivery (2026-11-26): it is refused as "No delivery" before
+        # anything is looked up, locked, reconciled or sampled - the per-delivery lock is keyed on the parsed id.
+        looked_up = []
+
+        class NothingIsRead(Db):
+            async def get(self, model, key):
+                looked_up.append(key)
+
+            async def execute(self, *a, **k):
+                looked_up.append(a)
+
+        with pytest.raises(review_cycle.CycleRefused, match="No delivery intake"):
+            asyncio.run(review_cycle.create_review_cycle(NothingIsRead(), "intake", user=User()))
+        assert looked_up == [] and drawn == []
 
     def test_the_cycle_route_uses_the_approved_sampler_only(self):
         """No Cochran call, no draw_sample, no formula — `finalize_plan` only."""
@@ -794,7 +825,9 @@ class TestReviewCycleGate:
 
         from app.tefca_registry import review_cycle
 
-        source = inspect.getsource(review_cycle.create_review_cycle)
+        # The public entry point pins the connection across internal commits;
+        # the unchanged linking contract lives in its delegated operation.
+        source = inspect.getsource(review_cycle._create_review_cycle)
         for key in ('"source_intake_id": str(intake_id)',
                     '"queue_source": QUEUE_SOURCE',
                     "record.sample_id = sample_id",

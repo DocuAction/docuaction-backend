@@ -31,7 +31,16 @@ DECLARE
     -- 20261108_iqvia_advisory_outcome (D-10): append-only trigger + app
     -- SELECT/INSERT only -- owner must own it or the constrained role could
     -- disable its own trigger (same contract as iqvia_advisory_assessment).
-    'iqvia_advisory_comparison_outcome'];
+    'iqvia_advisory_comparison_outcome',
+    -- 20261112_rce_record_comments: append-only trigger + app SELECT/INSERT only
+    -- -- owner must own it or the runtime role could drop its own trigger.
+    'rce_record_comments',
+    -- 20261115_rce_npi_research: append-only trigger + app SELECT/INSERT only -- owner-owned.
+    'rce_supplemental_npi_research',
+    -- 20261127_rce_record_sam_screen: append-only trigger + app SELECT/INSERT only -- owner-owned.
+    'rce_record_sam_screenings',
+    -- 20261130_iqvia_flg07_outcome: append-only trigger + app SELECT/INSERT only -- owner-owned.
+    'iqvia_flg07_record_outcome'];
   r record;
   owning_tbl text;
 BEGIN

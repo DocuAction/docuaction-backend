@@ -324,6 +324,43 @@ async def _fetch_and_index_sam_extract() -> bool:
     return True
 
 
+async def screening_not_ready_reason() -> Optional[str]:
+    """Why the extract screen could NOT answer right now, or None when it can: the flag is off, the extract
+    cannot be loaded (downloaded on first use, as a screen would), or its edition fails the freshness rule.
+    The same three checks, in the same order, every screen makes."""
+    if os.getenv(ENV_FLAG, "").strip().lower() not in ("1", "true", "yes"):
+        return f"extract screening is not enabled ({ENV_FLAG})"
+    if not await _load_sam_extract():
+        return "the extract is unavailable or was refused"
+    stale = _extract_staleness_reason(_time.time())
+    return f"stale_source: {stale}" if stale else None
+
+
+#: The ONE unsuccessful screen that is a fact about the ENTITY, not the source: `screen` found neither a usable NPI
+#: nor an organisation name. Every other unsuccessful screen (flag off, extract unavailable, stale) is about the
+#: source and must be retried, never recorded as an attempt against an edition.
+NOT_SCREENABLE_REASON = "no_usable_identifier"
+_UNAVAILABLE_PREFIX = "SAM_EXTRACT unavailable: "        # what SourceResult.unavailable puts before every reason
+
+
+def is_not_screenable_error(error: Optional[str]) -> bool:
+    """True only for the entity-specific `no_usable_identifier` refusal, in the form `SourceResult.unavailable`
+    stores it (`"SAM_EXTRACT unavailable: no_usable_identifier: ..."`) or as the bare reason."""
+    text = (error or "").strip()
+    if text.startswith(_UNAVAILABLE_PREFIX):
+        text = text[len(_UNAVAILABLE_PREFIX):]
+    return text.startswith(NOT_SCREENABLE_REASON + ":")
+
+
+def loaded_edition() -> Dict[str, Any]:
+    """The edition currently loaded, for attribution: filename, publication date, sha256, rows."""
+    pub = _SAM_CACHE.get("publication_date")
+    return {"extract_filename": _SAM_CACHE.get("filename"),
+            "publication_date": pub.isoformat() if pub else None,
+            "extract_sha256": _SAM_CACHE.get("sha256"),
+            "list_rows_searched": _SAM_CACHE.get("row_count", 0)}
+
+
 class SAMExtractConnector:
     """Candidate-only screening against the GSA SAM public exclusions extract.
 
@@ -423,7 +460,7 @@ class SAMExtractConnector:
         if not has_usable_npi and not has_name:
             return SourceResult.unavailable(
                 "SAM_EXTRACT",
-                "no_usable_identifier: neither a valid NPI nor an organisation "
+                f"{NOT_SCREENABLE_REASON}: neither a valid NPI nor an organisation "
                 "name is available to screen on",
                 qp, API_VERSION)
         if not await _load_sam_extract():
