@@ -172,7 +172,41 @@ def test_production_requires_its_own_authorisation():
 
 
 def test_production_is_gated_behind_a_successful_dev_deployment():
-    assert _job(DEPLOY, "deploy-prod")["needs"] == "deploy-dev"
+    """deploy-prod needs the DEV deployment AND the fail-closed Production preflight."""
+    assert set(_job(DEPLOY, "deploy-prod")["needs"]) == {"deploy-dev", "prod-preflight"}
+
+
+def test_production_preflight_is_read_only_and_binds_an_immutable_candidate():
+    """The preflight holds no cloud identity, no secrets and no database access; it
+    refuses unless the request names a full commit SHA that is on main, whose image
+    tag is a prefix, with DEV validation recorded and no migrations requested."""
+    job = _job(DEPLOY, "prod-preflight")
+    assert job["if"] == "inputs.environment == 'production'"
+    assert job["permissions"] == {"contents": "read"}
+    text = _text(DEPLOY)
+    pre = text[text.index("  prod-preflight:"):text.index("  deploy-dev:")]
+    for banned in ("azure/login", "secrets.", "az ", "psql", "alembic upgrade", "id-token"):
+        assert banned not in pre, f"preflight must stay read-only ({banned!r})"
+    for needle in ("refs/heads/main", "merge-base --is-ancestor", "dev_validation_ref is required",
+                   "run_migrations must be 'false'", "candidate Alembic head", "expected_schema_head"):
+        assert needle in pre, f"preflight must check: {needle}"
+    inputs = _dispatch_inputs(DEPLOY)
+    assert {"release_sha", "dev_validation_ref", "expected_schema_head"} <= inputs
+
+
+def test_production_release_path_runs_no_seed_import_fixture_or_backfill():
+    """Nothing in the Production job may migrate, seed, import, backfill or load fixtures
+    (the one `az acr import` is the image digest promotion)."""
+    text = _text(DEPLOY)
+    prod = text[text.index("  deploy-prod:"):]
+    lowered = prod.lower()
+    for banned in ("alembic upgrade", "alembic stamp", "psql ", "seed", "backfill", "fixture",
+                   "pg_restore", "pg_dump", "create_all", "run_migrations"):
+        assert banned not in lowered, f"Production job must not contain {banned!r}"
+    for needle in ("az acr import", "Capture the PROD rollback point BEFORE any change",
+                   "Verify the running build is the candidate", "release-manifest.json",
+                   "group: docuaction-prod-release", "cancel-in-progress: false"):
+        assert needle in prod, f"Production job must contain: {needle}"
 
 
 def test_both_deployments_are_bound_to_a_protected_environment():
