@@ -1293,18 +1293,36 @@ logger.info(
 )
 
 
+def _is_google_news_url(url: str) -> bool:
+    """True only when the URL's HOST is news.google.com (or a subdomain of it).
+
+    The host is parsed out of the URL rather than searched for in the whole
+    string, so the name appearing in a path, query or look-alike host does not
+    count. Only http(s) links qualify.
+    """
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit((url or "").strip())
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    return host == "news.google.com" or host.endswith(".news.google.com")
+
+
 async def _resolve_google_news_url(client, url: str) -> str:
     """Google News RSS items link to a news.google.com redirect, not the publisher.
     Follow it so dedup keys off the REAL article URL — otherwise the same story
     counts twice (once via a Google News query, once via its direct feed). Falls
     back to the original URL on any failure (incl. Google's JS interstitial, which
     returns 200 without an HTTP redirect — in that case the link stays as-is)."""
-    if "news.google.com" not in (url or ""):
+    if not _is_google_news_url(url):
         return url
     try:
         r = await client.head(url, headers=HTTP_HEADERS, follow_redirects=True, timeout=5.0)
         final = str(r.url)
-        if final and "news.google.com" not in final:
+        if final and not _is_google_news_url(final):
             return final
     except Exception:
         pass
@@ -1406,7 +1424,7 @@ async def ingest_rss(agency: AgencyConfig, lookback_hours: int = 24) -> list:
                         (item.find("atom:link", ns).get("href") if item.find("atom:link", ns) is not None else "") or ""
                     ).strip())
                 _link_map = {}
-                if any("news.google.com" in (lk or "") for lk in _raw_links):
+                if any(_is_google_news_url(lk) for lk in _raw_links):
                     _resolved = await asyncio.gather(*[_resolve_google_news_url(client, lk) for lk in _raw_links])
                     _link_map = {raw: res for raw, res in zip(_raw_links, _resolved)}
 

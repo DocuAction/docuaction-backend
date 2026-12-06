@@ -52,9 +52,13 @@ def _probe() -> tuple:
     try:
         import weasyprint  # noqa: F401
     except ImportError as exc:
+        # The exception text goes to the server log only. The reason below is
+        # served by the engine health endpoint and stored in report snapshots,
+        # so it is a fixed sentence.
+        logger.warning("PDF engine probe: WeasyPrint import failed (%s: %s)", type(exc).__name__, exc)
         return False, (
-            f"WeasyPrint is not installed ({exc}). Install it with "
-            f"`pip install weasyprint`; it is already listed in requirements.txt."
+            "WeasyPrint is not installed. Install it with "
+            "`pip install weasyprint`; it is already listed in requirements.txt."
         )
     except OSError as exc:
         # This message used to say the libraries "are present in the project's
@@ -64,12 +68,13 @@ def _probe() -> tuple:
         # step that fails the build if the engine cannot start. Saying where
         # something IS supposed to work has to stay true, or it stops anyone
         # from looking.
+        logger.warning("PDF engine probe: native libraries failed to load (%s: %s)", type(exc).__name__, exc)
         return False, (
-            f"WeasyPrint is installed but its native libraries are missing: {exc}. "
-            f"WeasyPrint requires the Pango/Cairo/GObject stack. The project "
-            f"Dockerfile installs it (libpango, libcairo, libgdk-pixbuf) and "
-            f"verifies the engine at build time; on Windows it requires the GTK3 "
-            f"runtime to be installed separately."
+            "WeasyPrint is installed but its native libraries are missing. "
+            "WeasyPrint requires the Pango/Cairo/GObject stack. The project "
+            "Dockerfile installs it (libpango, libcairo, libgdk-pixbuf) and "
+            "verifies the engine at build time; on Windows it requires the GTK3 "
+            "runtime to be installed separately."
         )
     return True, "WeasyPrint and its native dependencies are available."
 
