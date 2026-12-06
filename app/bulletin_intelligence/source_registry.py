@@ -335,7 +335,7 @@ async def fetch_sources(enabled_only: bool = False,
     from app.bulletin_intelligence import bulletin_store as store
     if not getattr(store, "_enabled", False):
         return []
-    q = f"SELECT {_SELECT} FROM bulletin_source_registry"
+    q = f"SELECT {_SELECT} FROM bulletin_source_registry"  # nosec B608  # BEX-B608-04: module-constant column list; limit bound
     if enabled_only:
         q += " WHERE enabled IS TRUE"
     q += " ORDER BY authority_score DESC NULLS LAST, name LIMIT :lim"

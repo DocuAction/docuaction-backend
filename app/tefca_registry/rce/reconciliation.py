@@ -101,7 +101,7 @@ async def default_routed_unadjudicated(db, intake_id) -> int:
         "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
         "                      WHERE source_intake_id = CAST(:i AS uuid) "
         "                        AND canonical_entity_id IS NOT NULL) "
-        + _NOT_WORK_ITEM +
+        + _NOT_WORK_ITEM +  # nosec B608  # BEX-B608-12: constant SQL fragments and view name; values bound
         "  AND r.classification_rule = :dc "
         "  AND r.reviewer_resolution IS NULL "
         "  AND NOT EXISTS ("
@@ -163,7 +163,7 @@ async def reconcile_delivery(db, intake_id) -> Dict[str, Any]:
         WHERE c.source_intake_id = CAST(:i AS uuid)
           AND c.canonical_entity_id IS NULL
           AND c.record_status NOT IN ('HELD', 'REJECTED')
-          AND d.disposition IN ('EXCLUDED', 'MISSING_KEY')""").bindparams(i=intake_id))
+          AND d.disposition IN ('EXCLUDED', 'MISSING_KEY')""").bindparams(i=intake_id))  # nosec B608  # BEX-B608-12: constant SQL fragments and view name; values bound
     b_total = b_held + b_rejected + b_excluded
     c_eligible = a_received - b_total
 
@@ -329,20 +329,20 @@ async def reconcile_delivery(db, intake_id) -> Dict[str, Any]:
         "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
         "                      WHERE source_intake_id = CAST(:i AS uuid) "
         "                        AND canonical_entity_id IS NOT NULL) "
-        + _not_work_item +
+        + _not_work_item +  # nosec B608  # BEX-B608-12: constant SQL fragments and view name; values bound
         "  AND (r.verification_results IS NULL "
         "       OR r.verification_results->'dimensions' IS NULL "
         "       OR jsonb_array_length(r.verification_results->'dimensions') = 0)"
         "  AND NOT EXISTS (SELECT 1 FROM tefca_verifications v "
         "                  WHERE v.review_id = r.review_id "
-        f"                   AND v.verification_status IN {_QUALIFYING_VERIFICATION_STATUSES})"
+        f"                   AND v.verification_status IN {_QUALIFYING_VERIFICATION_STATUSES})"  # nosec B608  # BEX-B608-12: constant SQL fragments and view name; values bound
     ).bindparams(i=intake_id))
     reviews_without_rule = await _scalar(db, text(
         "SELECT count(*) FROM review_records r "
         "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
         "                      WHERE source_intake_id = CAST(:i AS uuid) "
         "                        AND canonical_entity_id IS NOT NULL) "
-        + _not_work_item +
+        + _not_work_item +  # nosec B608  # BEX-B608-12: constant SQL fragments and view name; values bound
         "  AND r.classification_bucket IS NOT NULL "
         "  AND r.classification_rule IS NULL").bindparams(i=intake_id))
     # Default-routed determinations are the complement of the rule-citation

@@ -398,7 +398,7 @@ async def _chart_connector_health_trend(db, start, end) -> list:
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     sql = ("SELECT checked_at::date AS d, lower(connector_name) AS c, "
            "round(100.0 * sum(CASE WHEN status='available' THEN 1 ELSE 0 END) / count(*), 0) AS pct "
-           "FROM tefca_connector_logs" + where + " GROUP BY 1, 2 ORDER BY 1")
+           "FROM tefca_connector_logs" + where + " GROUP BY 1, 2 ORDER BY 1")  # nosec B608  # BEX-B608-01: WHERE built from fixed clause literals; values bound
     rows = (await db.execute(text(sql), params)).fetchall()
     name_map = {"nppes": "nppes", "pecos": "pecos", "sam_gov": "sam", "oig_leie": "leie"}
     by_date: dict = {}

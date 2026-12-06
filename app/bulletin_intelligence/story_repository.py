@@ -29,7 +29,7 @@ from typing import List, Dict, Any, Optional
 logger = logging.getLogger(__name__)
 
 # Default DB path; override with BULLETIN_DB_PATH. /tmp is writable on Railway.
-DB_PATH = os.getenv("BULLETIN_DB_PATH", "/tmp/bulletin_stories.db")
+DB_PATH = os.getenv("BULLETIN_DB_PATH", "/tmp/bulletin_stories.db")  # nosec B108  # BEX-B108-01: configurable default path in a single-tenant container
 
 _lock = threading.Lock()
 

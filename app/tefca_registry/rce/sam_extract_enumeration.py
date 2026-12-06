@@ -105,7 +105,7 @@ _SUMMARY_SQL = _LATEST_CTE + """
            (SELECT count(*) FROM pop p
             WHERE p.eid::text NOT IN (SELECT entity_id FROM latest)) AS missing_independent
     FROM latest
-"""
+"""  # nosec B608  # BEX-B608-13: constant SQL fragments; values bound
 
 _EDITIONS_SQL = _LATEST_CTE + """
     SELECT coalesce(dataset_version_anchor, 'not recorded') AS anchor,
@@ -115,7 +115,7 @@ _EDITIONS_SQL = _LATEST_CTE + """
     FROM latest
     GROUP BY 1, 2, 3
     ORDER BY entities DESC
-"""
+"""  # nosec B608  # BEX-B608-13: constant SQL fragments; values bound
 
 #: One representative curated row per candidate entity (earliest line_number,
 #: `source_record_id` tiebreak — `verification_drilldown._entity_rows_cte`'s
@@ -158,7 +158,7 @@ _CANDIDATES_SQL = _LATEST_CTE + """,
     WHERE r.rep_rn = 1
     ORDER BY r.line_number NULLS LAST, r.entity_id
     LIMIT :limit OFFSET :offset
-"""
+"""  # nosec B608  # BEX-B608-13: constant SQL fragments; values bound
 
 #: Applied only when the name-only store exists (before its migration no name-only finding can exist).
 _NAME_ONLY_ISSUE_EXCLUSION = (
@@ -166,7 +166,7 @@ _NAME_ONLY_ISSUE_EXCLUSION = (
 
 _CANDIDATES_COUNT_SQL = _LATEST_CTE + """
     SELECT count(*) FROM latest WHERE outcome = 'candidate'
-"""
+"""  # nosec B608  # BEX-B608-13: constant SQL fragments; values bound
 
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50

@@ -81,7 +81,7 @@ class ArcPopulationReport:
         """
         records = await self._scalar("select count(*) from rce_source_records")
         with_evidence = await self._scalar(
-            f"select count(distinct entity_id) from {_EV} where rule_version = :v")
+            f"select count(distinct entity_id) from {_EV} where rule_version = :v")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         intake = (await self.db.execute(text(
             "select id, sha256, schema_fingerprint, record_count, original_filename "
             "from rce_source_intakes"))).mappings().first()
@@ -109,7 +109,7 @@ class ArcPopulationReport:
             f"select source, dimension_disposition, count(*) obs, "
             f"count(distinct entity_id) ents from {_EV} "
             f"where rule_version = :v and dimension_disposition is not null "
-            f"group by 1, 2"), {"v": current_rule_version()})).mappings().all()
+            f"group by 1, 2"), {"v": current_rule_version()})).mappings().all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         by_source: Dict[str, Dict[str, Dict[str, int]]] = {}
         for r in rows:
             by_source.setdefault(r["source"], {})[r["dimension_disposition"]] = {
@@ -118,14 +118,14 @@ class ArcPopulationReport:
         n = total["delivery_records"]
         any_conflict = await self._scalar(
             f"select count(distinct entity_id) from {_EV} "
-            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")
+            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         conflict_obs = await self._scalar(
             f"select count(*) from {_EV} "
-            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")
+            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         both = await self._scalar(
             f"select count(*) from (select entity_id from {_EV} "
             f"where rule_version = :v and dimension_disposition = 'CONFLICT' "
-            f"group by entity_id having count(distinct source) > 1) t")
+            f"group by entity_id having count(distinct source) > 1) t")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         return {
             "by_source": by_source,
             "conflict": Metric(
@@ -160,7 +160,7 @@ class ArcPopulationReport:
             f"and observation_result in "
             f"('MATCH_OBSERVED','AMBIGUOUS','MULTIPLE_MATCHES','NO_MATCH_OBSERVED') "
             f"and source in ('OIG_LEIE','CMS_REVOCATION','NPPES') "
-            f"group by 1, 2 order by 1, 2"), {"v": current_rule_version()})).mappings().all()
+            f"group by 1, 2 order by 1, 2"), {"v": current_rule_version()})).mappings().all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         return {"rows": [dict(r) for r in rows],
                 "note": ("A match is an observation from an authoritative source. "
                          "It becomes a finding only after analyst determination and "
@@ -169,7 +169,7 @@ class ArcPopulationReport:
     async def applicability(self) -> Dict[str, int]:
         rows = (await self.db.execute(text(
             f"select dimension_applicability, count(*) from {_EV} "
-            f"where rule_version = :v group by 1"), {"v": current_rule_version()})).all()
+            f"where rule_version = :v group by 1"), {"v": current_rule_version()})).all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
         return {r[0]: r[1] for r in rows}
 
     async def qa_status(self) -> Dict[str, Any]:
