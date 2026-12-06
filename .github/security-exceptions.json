@@ -1,5 +1,5 @@
 {
-  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). Bandit findings are suppressed inline, one line and one rule at a time (`# nosec BXXX  # BEX-BXXX-NN: reason`), and every marker must cite a `bandit` entry here: id, rule, path, occurrences, sites, justification, compensating_controls, owner, recorded_on and expires (at most 90 days after recorded_on). FAIL CLOSED: an entry counts only when approval_status is exactly 'approved', approved_by names a person and approved_on is an ISO date on or after recorded_on; any other state fails the scan (exit 3). Recording an entry is not approving it. Each site carries the SHA-256 fingerprint of the marked statement and of the same-file definitions it interpolates (print the current values with `scanner_exceptions.py fingerprints`); a changed statement fails the scan (exit 2) until it is re-read, the fingerprint updated and the approval renewed. An expired or malformed entry, a bare or uncited marker, or a marker count that differs from the register also fails. The per-entry review record is EXCEPTION_APPROVAL_REGISTER.md in the evidence folder. One inline Semgrep suppression form is accepted, for a `semgrep` entry here only: `<code>  # SGX-NN: reason | nosemgrep: <complete.rule.id>` as the whole comment, with the rule id last, on a one-line statement that is the last statement of an undecorated module-level function in a .py file under app/ or scripts/. A semgrep entry needs id, rule (the complete dotted id), path, occurrences, sites (function name and the fingerprint of the whole function), purpose, justification, invalidated_by, compensating_controls, owner, recorded_on and expires (at most 90 days; renewal is the review), and is under the same approval rule. Every other inline Semgrep suppression fails the scan. composed_statements is not a list of exceptions: it records every module-level SQL constant whose text is put together with str.join from other constants, a form Bandit does not report. Each has path, symbol and fingerprint; the scan fails when one is added, removed or changed without this list being updated, and tests/test_composed_sql_text_pins_2026_12_06.py pins the evaluated text of each.",
+  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). Bandit findings are suppressed inline, one line and one rule at a time (`# nosec BXXX  # BEX-BXXX-NN: reason`), and every marker must cite a `bandit` entry here: id, rule, path, occurrences, sites, justification, compensating_controls, owner, recorded_on and expires (at most 90 days after recorded_on). FAIL CLOSED: an entry counts only when approval_status is exactly 'approved', approved_by names a person and approved_on is an ISO date on or after recorded_on; any other state fails the scan (exit 3). Recording an entry is not approving it. Each site carries the SHA-256 fingerprint of the marked statement and of the same-file definitions it interpolates (print the current values with `scanner_exceptions.py fingerprints`); a changed statement fails the scan (exit 2) until it is re-read, the fingerprint updated and the approval renewed. An expired or malformed entry, a bare or uncited marker, or a marker count that differs from the register also fails. The per-entry review record is EXCEPTION_APPROVAL_REGISTER.md in the evidence folder. One inline Semgrep suppression form is accepted, for a `semgrep` entry here only: `<code>  # SGX-NN: reason | nosemgrep: <complete.rule.id>` as the whole comment, with the rule id last, on a one-line statement that is the last statement of an undecorated module-level function in a .py file under app/ or scripts/. A semgrep entry needs id, rule (the complete dotted id), path, occurrences, sites (function name and the fingerprint of the whole function), purpose, justification, invalidated_by, compensating_controls, owner, recorded_on and expires (at most 90 days; renewal is the review), and is under the same approval rule. Every other inline Semgrep suppression fails the scan. composed_statements is not a list of exceptions: it records every module-level SQL constant whose text is put together with str.join or str.replace from other constants, a form Bandit does not report. Each has path, symbol and fingerprint; the scan fails when one is added, removed or changed without this list being updated, and tests/test_composed_sql_text_pins_2026_12_06.py pins the evaluated text of each.",
   "pip_audit": [],
   "bandit": [
     {
@@ -101,6 +101,11 @@
       "fingerprint": "72675cd50179b7557f47773eaadc112ebcbba56bf6bcfd0be1b256b297bc2a8a"
     },
     {
+      "path": "app/tefca_registry/rce/automated_verification.py",
+      "symbol": "_SAM_EXTRACT_EDITION_NAME_ONLY_NOT_COVERED_SQL",
+      "fingerprint": "e200245a3bc3fe66304dbfadc53e95b28dc40960dcb7feec632628a710d42d98"
+    },
+    {
       "path": "app/tefca_registry/rce/exception_ledger.py",
       "symbol": "_DISPOSITION_COUNT_SQL",
       "fingerprint": "7cf4abf666ff692ad303cb0f9e780902cc0e1fe0366e846e3ced190056ba3514"
@@ -144,6 +149,11 @@
       "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
       "symbol": "_CANDIDATES_SQL",
       "fingerprint": "6a94d0574e38638ba3c580366d3e81271857eefb135ac23c6284da888ef729e5"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_CANDIDATES_SQL_BY_NAME_ONLY_STORE",
+      "fingerprint": "058d41d73bdfd293b90c99ab1d306d8453bd020f251a7d19ae115781ae962597"
     },
     {
       "path": "app/tefca_registry/rce/sam_extract_enumeration.py",

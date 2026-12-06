@@ -115,7 +115,9 @@ Two further rules make the register fail closed (2026-12-06):
                recorded statement's evaluated text is also pinned by
                tests/test_composed_sql_text_pins_2026_12_06.py. Detection is
                by shape (a string-literal separator joined over a tuple or
-               list literal that looks like SQL); other spellings are a limit.
+               list literal that looks like SQL, or `.replace` called on an
+               upper-case name with the word SQL, CTE or STATEMENT in it);
+               other spellings are a limit.
 
 Usage:
   python scripts/ci/scanner_exceptions.py validate [--file F] [--today YYYY-MM-DD]
@@ -602,13 +604,15 @@ def _fingerprint(source: str, bindings: Dict[str, List[Tuple[str, Any]]], best: 
 
 _SQL_WORDS = re.compile(r"\b(SELECT|INSERT INTO|UPDATE|DELETE FROM|WITH|FROM|WHERE|ORDER BY|LIMIT)\b")
 _SQL_NAME = re.compile(r"SQL|CTE|QUERY|STATEMENT", re.I)
+_SQL_CONSTANT = re.compile(r"(^|_)(SQL|CTE|STATEMENT)(_|$)")      # an upper-case constant name
 
 
 def composed_sites(source: str) -> Tuple[Dict[str, str], List[str]]:
-    """Module constants whose SQL text is put together with `str.join`: ({name: fingerprint}, [problems]).
+    """Module constants whose SQL text is put together with `str.join` or
+    `str.replace`: ({name: fingerprint}, [problems]).
 
     Bandit reports SQL built with an f-string, `+`, `%` or `.format`; it does
-    not report `"".join((a, b))`. Such a statement is therefore governed here
+    not report `"".join((a, b))` or `A_SQL.replace(x, y)`. Such a statement is therefore governed here
     instead: it must be a module-level `NAME = ...` bound once (a mapping of
     statements counts), or come from a module-level helper that is only ever
     called from such assignments, and every name it reads must be a module
@@ -647,9 +651,14 @@ def composed_sites(source: str) -> Tuple[Dict[str, str], List[str]]:
     symbols: Dict[str, ast.AST] = {}
     helpers: Dict[str, ast.AST] = {}
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
-                and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
-                and node.args and isinstance(node.args[0], (ast.Tuple, ast.List))):
+        joined = (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+                  and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
+                  and node.args and isinstance(node.args[0], (ast.Tuple, ast.List)))
+        # `SQL_NAME.replace(placeholder, fragment)`: the other spelling Bandit does not report
+        replaced = (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "replace" and isinstance(node.func.value, ast.Name)
+                    and bool(_SQL_CONSTANT.search(node.func.value.id)))
+        if not (joined or replaced):
             continue
         literal = " ".join(c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str))
         names = [c.id for c in ast.walk(node) if isinstance(c, ast.Name)]
@@ -702,7 +711,7 @@ def find_composed_statements(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, str]],
             except (OSError, UnicodeDecodeError):
                 problems.append(f"{rel}: unreadable; cannot check for composed SQL statements")
                 continue
-            if ".join(" not in source:
+            if ".join(" not in source and ".replace(" not in source:
                 continue
             try:
                 sites, issues = composed_sites(source)

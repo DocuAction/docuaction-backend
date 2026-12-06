@@ -1,7 +1,7 @@
 """Composed SQL statements: recorded, fingerprinted and text-pinned (2026-12-06).
 
 Bandit reports SQL text built with an f-string, `+`, `%` or `.format`. It does
-not report `"".join((a, b))`. Statements spelled that way are therefore not
+not report `"".join((a, b))` or `A_SQL.replace(x, y)`. Statements spelled that way are therefore not
 "remediated" and are not exceptions either: `.github/security-exceptions.json`
 lists every one under `composed_statements`, `scanner_exceptions.py validate`
 fails when the code and that list differ, and this file pins what each one
@@ -145,6 +145,17 @@ def test_validate_fails_closed_on_new_changed_or_missing_composed_statements(tmp
     assert _validate(tmp_path, monkeypatch, 'def f(v):\n    return "".join(("SELECT 1 FROM t WHERE a = ", v))\n\n\n'
                      'def g(v):\n    return f(v)\n', []) == 2
     assert "used outside a module-level constant" in capsys.readouterr().err
+
+
+def test_a_constant_derived_with_replace_is_found_and_other_replace_calls_are_not():
+    source = ('_A_SQL = "SELECT 1 FROM t /*X*/"\n_B_SQL = _A_SQL.replace("/*X*/", "WHERE a = :a")\n\n\n'
+              'def f(query):\n    return query.replace(";", "&")\n')
+    sites, problems = _sites(source)
+    assert problems == [] and list(sites) == ["_B_SQL"]
+    assert _sites(source.replace("a = :a", "a = :b"))[0]["_B_SQL"] != sites["_B_SQL"]
+    assert _sites(source.replace("FROM t", "FROM u"))[0]["_B_SQL"] != sites["_B_SQL"]
+    _, problems = _sites('_A_SQL = "SELECT 1 FROM t /*X*/"\n\n\ndef f(v):\n    return _A_SQL.replace("/*X*/", v)\n')
+    assert any("joined outside a module-level constant" in p or "nothing uses it" in p for p in problems)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--write"]:
