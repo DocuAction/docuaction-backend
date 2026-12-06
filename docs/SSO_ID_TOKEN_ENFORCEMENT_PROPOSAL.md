@@ -1,12 +1,12 @@
 # Proposal: switching Entra ID-token validation from `audit` to `enforce` (FOR REVIEW - nothing applied)
 
-> **SUPERSEDED IN CODE, 2026-12-06 (not yet deployed anywhere).** A later change removes audit mode
-> altogether: the callback signs a user in only on validated claims and `AZURE_AD_ID_TOKEN_VALIDATION`
-> no longer has any effect. Where that change is deployed, this document is wrong in three places:
-> the setting is not the switch (the deployment is); section 2.3's audit-mode log evidence can no
-> longer be gathered and is replaced by an offline check of the tenant's signing keys
-> (`scripts/entra_jwks_key_check.py`); and section 4's "set it back to `audit`" rollback does not
-> exist (rollback is reactivating the previous revision). Kept for the record of the original plan.
+> **SUPERSEDED IN CODE, 2026-12-06.** A later change removes audit mode: the callback signs a user in
+> only on validated claims and `AZURE_AD_ID_TOKEN_VALIDATION` no longer has any effect. For code that
+> includes that change, this document differs in three places: the setting is not the switch;
+> section 2.3's audit-mode log evidence applies only to code that still has audit mode, and an offline
+> check of the tenant's signing keys (`scripts/entra_jwks_key_check.py`) is added; and section 4's
+> "set it back to `audit`" rollback does not apply (rollback is the previous revision). Kept for the
+> record of the original plan.
 
 Status: proposal only. Nothing in this document has been run, deployed or configured. No environment value is set by PR #150, and the default stays `audit`.
 
