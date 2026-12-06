@@ -356,7 +356,12 @@ async def export_output(
     """Export an intelligence output as PDF, DOCX, or TXT. Never shows raw JSON."""
     from app.models.database import Output
 
-    result = await db.execute(select(Output).where(Output.id == output_id))
+    # Owner scope, as on the sibling output routes (/api/outputs/{id},
+    # /api/intelligence/outputs/{id}): an output that is not the caller's is
+    # answered exactly like one that does not exist.
+    result = await db.execute(
+        select(Output).where(Output.id == output_id, Output.user_id == user.id)
+    )
     output = result.scalar_one_or_none()
 
     if not output:

@@ -132,8 +132,11 @@ async def get_document_outputs(
     from app.models.database import Output, Document
     import json
 
-    # Get document info
-    doc_result = await db.execute(select(Document).where(Document.id == document_id))
+    # Get document info (owner scope: a document that is not the caller's is
+    # answered exactly like one that does not exist)
+    doc_result = await db.execute(
+        select(Document).where(Document.id == document_id, Document.user_id == user.id)
+    )
     doc = doc_result.scalar_one_or_none()
 
     # Get all outputs for this document
@@ -191,8 +194,10 @@ async def auto_process_document(
     from app.services.ai_engine import process_document
     import json
 
-    # Check document exists
-    doc_result = await db.execute(select(Document).where(Document.id == document_id))
+    # Check document exists and belongs to the caller
+    doc_result = await db.execute(
+        select(Document).where(Document.id == document_id, Document.user_id == user.id)
+    )
     doc = doc_result.scalar_one_or_none()
     if not doc:
         raise HTTPException(404, "Document not found")
