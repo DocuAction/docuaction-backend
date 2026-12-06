@@ -383,13 +383,25 @@ jobs:
   # priority review, supervisor operations, ONC review workbook, export jobs,
   # USPS shared quota, ...). This job removes the list from the question: it runs
   # the whole suite (scripts/ci/shard_test_files.py assigns every tests/**/test_*.py
-  # to one of four shards by a hash of its path) against the same disposable
+  # to one of six shards by a hash of its path) against the same disposable
   # database layout isolation-postgres uses, so a new test file is covered the
   # moment it exists.
   #
-  # scripts/ci/db_skip_guard.py then FAILS the shard if any test was skipped for
-  # want of a database (or for a reason nobody has classified) - here a database
-  # is configured, so such a skip means "did not run", never "green".
+  # A skip for want of a database (or for a reason nobody has classified) is a
+  # PROBLEM here, exactly like a failure - a database is configured, so such a
+  # skip means "did not run", never "green" (scripts/ci/db_skip_guard.py).
+  #
+  # ~75 files share one process and one database in a shard, so a test can fail
+  # for a reason that is not its subject (rows, caches or accounts another file
+  # left behind). scripts/ci/isolate_and_judge.py therefore runs every FILE that
+  # had a problem again, ALONE, in a fresh process on a freshly migrated
+  # database, and the clean result is the verdict: still failing -> the job is
+  # red; passing alone -> a visible "order- or state-dependent" warning. Nothing
+  # is deselected or skipped to get there.
+  #
+  # scripts/ci/pytest_outbound_recorder.py records (never blocks) every attempt
+  # to reach a non-loopback address, per test, so "did a test call a third party
+  # from the runner?" has an artifact to read.
   #
   # Never DEV, never PROD, never Government data: the service container below is
   # the only database, and it is destroyed with the job.
@@ -397,13 +409,13 @@ jobs:
   # A test that FAILS here once it finally runs is a finding to be read, not a
   # reason to skip it. isolation-postgres and journey-live stay as they are.
   db-full-suite:
-    name: db-full-suite (shard ${{ matrix.shard }} of 4)
+    name: db-full-suite (shard ${{ matrix.shard }} of 6)
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     services:
       postgres:
         # 16 = the deployed major version (infra/modules/postgresql.bicep
@@ -416,6 +428,21 @@ jobs:
         ports:
           - 5432:5432
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      # A SECOND, pristine cluster for the convergence / managed-migration
+      # fixtures. They drop and recreate the docuaction_owner / docuaction_app
+      # ROLES themselves, which cannot work on a cluster where a migrated
+      # database already depends on those roles (first run of this job: 16
+      # "role docuaction_app cannot be dropped" failures). Same layout as
+      # convergence-fixture.yml: a bare superuser postgres:16.
+      postgres-conv:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolationtest
+          POSTGRES_DB: postgres
+        ports:
+          - 5433:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       SECRET_KEY: isolationtestisolationtestisolationtestisolationtestisolationtest
       ALLOWED_HOSTS: '*'
@@ -423,11 +450,11 @@ jobs:
       DB_MIGRATION_ROLE: docuaction_owner
       DB_APP_ROLE: docuaction_app
       PGPASSWORD: isolationtest
-      # The convergence / managed-migration fixtures build and drop their own
-      # databases on this same disposable cluster.
-      CONV_SUPERUSER_URL: postgresql://postgres:isolationtest@127.0.0.1:5432/postgres
+      CONV_SUPERUSER_URL: postgresql://postgres:isolationtest@127.0.0.1:5433/postgres
       SHARD: ${{ matrix.shard }}
-      SHARD_TOTAL: '4'
+      SHARD_TOTAL: '6'
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-${{ matrix.shard }}.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -453,10 +480,19 @@ jobs:
       - name: Migrate to head (Alembic, owner role)
         run: python -m alembic upgrade head
       - name: Run this shard of the whole suite against the database
+        timeout-minutes: 45
+        # Exit 1 (some test failed) does not end the job here: the next step gives
+        # every problem a clean second hearing and decides. Any other non-zero exit
+        # (interrupted, internal error, usage error, nothing collected) fails now.
         run: |
           FILES=$(python scripts/ci/shard_test_files.py --shard "$SHARD" --total "$SHARD_TOTAL")
           echo "shard $SHARD of $SHARD_TOTAL: $(echo "$FILES" | wc -w) test file(s)"
-          python -m pytest $FILES -v --tb=short -rs --durations=25 -p no:cacheprovider --junitxml="db-full-suite-$SHARD.xml"
+          set +e
+          python -m pytest $FILES -v --tb=short -rs --durations=25 -p no:cacheprovider -p pytest_outbound_recorder -o faulthandler_timeout=900 --junitxml="db-full-suite-$SHARD.xml"
+          code=$?
+          set -e
+          echo "pytest exit code: $code"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then echo "::error::pytest did not complete (exit $code)"; exit "$code"; fi
       - name: Run the test files that live under app/ (own process)
         # Not under pytest.ini's testpaths, so no job collected them before. They
         # put their own package directory on sys.path, hence a separate process.
@@ -465,15 +501,32 @@ jobs:
           FILES=$(python scripts/ci/shard_test_files.py --app-tree)
           if [ -z "$FILES" ]; then echo "no test files under app/"; exit 0; fi
           python -m pytest $FILES -v --tb=short -rs -p no:cacheprovider --junitxml=db-app-tree.xml
-      - name: Fail if any test was skipped for want of a database
+      - name: Rerun every file that had a problem, alone on a fresh database, and judge
+        timeout-minutes: 30
+        run: python scripts/ci/isolate_and_judge.py db-full-suite-*.xml --pytest-args "-p pytest_outbound_recorder"
+      - name: Fail if an app-tree test was skipped for want of a database
+        if: always() && matrix.shard == 0
+        run: python scripts/ci/db_skip_guard.py db-app-tree.xml
+      - name: Report outbound network attempts (recorded, not blocked)
         if: always()
-        run: python scripts/ci/db_skip_guard.py db-*.xml
+        run: |
+          if [ -s "$OUTBOUND_RECORD_FILE" ]; then
+            echo "::warning::$(wc -l < "$OUTBOUND_RECORD_FILE") outbound attempt(s) to a non-loopback address were recorded in this shard"
+            cut -f2-4 "$OUTBOUND_RECORD_FILE" | sort | uniq -c | sort -rn | head -50
+            echo "--- by test (first 100)"; head -100 "$OUTBOUND_RECORD_FILE"
+          else
+            echo "no outbound attempt to a non-loopback address was recorded"
+          fi
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: db-full-suite-results-${{ matrix.shard }}-${{ github.sha }}
-          path: db-*.xml
+          path: |
+            db-*.xml
+            isolation-verdict.json
+            outbound-attempts-*.tsv
+          if-no-files-found: warn
           retention-days: 30
 
   # 2026-12-06: migration compatibility on a disposable database. Empty -> head,
@@ -578,7 +631,8 @@ jobs:
           for f in results/pr-test-results-*/test-results.xml; do ARGS="$ARGS --junit pytest=$f"; done
           for f in results/isolation-postgres-results-*/isolation-results.xml; do ARGS="$ARGS --junit isolation-postgres=$f"; done
           for f in results/journey-live-results-*/journey-results.xml; do ARGS="$ARGS --junit journey-live=$f"; done
-          for f in results/db-full-suite-results-*/db-*.xml; do ARGS="$ARGS --junit db-full-suite=$f"; done
+          for f in results/db-full-suite-results-*/db-full-suite-*.xml results/db-full-suite-results-*/db-app-tree.xml; do if [ -e "$f" ]; then ARGS="$ARGS --junit db-full-suite=$f"; fi; done
+          for f in results/db-full-suite-results-*/db-isolated-*.xml; do if [ -e "$f" ]; then ARGS="$ARGS --junit db-full-suite-isolated=$f"; fi; done
           python scripts/ci/test_inventory.py $ARGS --root . --csv test-inventory.csv --md test-inventory.md --require-executed
           cat test-inventory.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the inventory
