@@ -17,8 +17,9 @@ automatically.
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from app.tefca_registry import audit as reg_audit
 
@@ -29,44 +30,117 @@ RECORDED_AT_KEY = "snapshot_date_recorded_at"
 AUDIT_ACTION = "source_snapshot_date_recorded"
 MIN_BASIS_CHARS = 10
 
+#: How the date reached the intake, written ONLY when the caller says so: the
+#: registration path says "registration"; the operator route says nothing, so
+#: what it writes is what it always wrote.
+RECORDED_VIA_KEY = "snapshot_date_recorded_via"
+VIA_REGISTRATION = "registration"
+
+#: Where a snapshot date given AT REGISTRATION waits between the request and
+#: the worker: `rce_delivery_jobs.stage_detail[REGISTRATION_KEY]`, written in the
+#: job's own INSERT. It is operator-entered provenance, not a stage observation;
+#: it sits here because no column exists for it and the change was to need no
+#: migration (recorded as debt: a real column in a later migration window).
+REGISTRATION_KEY = "REGISTRATION_SNAPSHOT_DATE"
+#: Stage-detail key under which the worker reports what it did with it.
+APPLIED_KEY = "SNAPSHOT_DATE_AT_REGISTRATION"
+
+_ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
 
 class SnapshotDateRefused(ValueError):
     """The request does not establish an auditable snapshot date."""
 
 
-def record_snapshot_date(db, intake, *, snapshot_date: date, basis: str, user,
-                         ip_address: str | None = None) -> Dict[str, Any]:
-    """Record (or re-record, append-only in the audit log) the delivery's snapshot date.
+def parse_strict_iso_date(raw: Any) -> date:
+    """`YYYY-MM-DD` exactly, or SnapshotDateRefused. No time part, no truncation: a value
+    such as `2026-12-02T00:00:00` or `2026-12-021` is refused, never cut down to a date."""
+    text = str(raw or "").strip()
+    if not _ISO_DATE.match(text):
+        raise SnapshotDateRefused(f"snapshot_date {text!r} is not an ISO date (YYYY-MM-DD)")
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise SnapshotDateRefused(f"snapshot_date {text!r} is not a calendar date (YYYY-MM-DD)")
 
-    Refuses a future date, a date after the stated receipt date (a population cannot be
-    extracted after it was received), and a basis shorter than MIN_BASIS_CHARS. Never changes
-    `received_at`. The previous value, if any, is kept in the audit row.
+
+def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
+                           received: Optional[datetime], today: Optional[date] = None) -> str:
+    """THE checks a snapshot date must pass, for every path that records one. Pure.
+
+    Returns the trimmed basis. Refuses (SnapshotDateRefused), in this order: a basis shorter
+    than MIN_BASIS_CHARS; a date in the future (UTC); a date after the stated receipt date
+    (a population cannot be extracted after it was received). No lower bound is applied on
+    any path: none has a recorded basis, and a bound on one path only would let the two
+    paths accept different dates for the same field.
     """
     basis = (basis or "").strip()
     if len(basis) < MIN_BASIS_CHARS:
         raise SnapshotDateRefused(f"a basis of at least {MIN_BASIS_CHARS} characters is required "
                                   "(what document or communication establishes the snapshot date)")
-    today = datetime.now(timezone.utc).date()
+    today = today or datetime.now(timezone.utc).date()
     if snapshot_date > today:
         raise SnapshotDateRefused(f"snapshot date {snapshot_date.isoformat()} is in the future")
-    received = getattr(intake, "received_at", None)
     if received is not None and snapshot_date > received.date():
         raise SnapshotDateRefused(f"snapshot date {snapshot_date.isoformat()} is after the stated receipt "
                                   f"date {received.date().isoformat()}; a population cannot be extracted after "
                                   "it was received")
+    return basis
+
+
+def registration_carrier(*, snapshot_date: date, basis: str, recorded_by: Optional[str],
+                         actor_role: Optional[str]) -> Dict[str, Any]:
+    """What the registration request leaves on the job for the worker. Already validated."""
+    return {"snapshot_date": snapshot_date.isoformat(), "basis": basis,
+            "recorded_by": recorded_by, "actor_role": actor_role,
+            "recorded_at": datetime.now(timezone.utc).isoformat()}
+
+
+def same_registration_snapshot(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> bool:
+    """Do two registrations state the same snapshot date and basis (or both none)? Who and
+    when are NOT compared: a second click with the same values is the same registration."""
+    def key(value):
+        return (value.get("snapshot_date"), value.get("basis")) if value else None
+    return key(a) == key(b)
+
+
+def record_snapshot_date(db, intake, *, snapshot_date: date, basis: str, user,
+                         ip_address: str | None = None,
+                         recorded_via: Optional[str] = None,
+                         audit_extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Record (or re-record, append-only in the audit log) the delivery's snapshot date.
+
+    Refuses a future date, a date after the stated receipt date (a population cannot be
+    extracted after it was received), and a basis shorter than MIN_BASIS_CHARS. Never changes
+    `received_at`. The previous value, if any, is kept in the audit row.
+
+    THE ONLY WRITER of the four snapshot keys. `recorded_via` and `audit_extra` are for the
+    registration path (the worker applying a date the registrant gave); when they are not
+    given, the metadata and the audit row are exactly what they were before they existed.
+    """
+    received = getattr(intake, "received_at", None)
+    basis = validate_snapshot_date(snapshot_date, basis, received=received)
     actor_id, actor_email = reg_audit.actor_of(user)
     meta = dict(intake.source_metadata or {})
     previous = meta.get(SNAPSHOT_DATE_KEY)
     now = datetime.now(timezone.utc).isoformat()
     meta.update({SNAPSHOT_DATE_KEY: snapshot_date.isoformat(), BASIS_KEY: basis,
                  RECORDED_BY_KEY: actor_email or str(actor_id or "unknown"), RECORDED_AT_KEY: now})
+    if recorded_via:
+        meta[RECORDED_VIA_KEY] = recorded_via
+    else:
+        meta.pop(RECORDED_VIA_KEY, None)   # a later operator correction is not "via registration"
     intake.source_metadata = meta   # new dict: SQLAlchemy sees the JSONB change
+    audit_metadata = {"source_intake_id": str(intake.id), "snapshot_date": snapshot_date.isoformat(),
+                      "previous_snapshot_date": previous, "basis": basis,
+                      "received_at": received.isoformat() if received else None,
+                      "actor_role": getattr(user, "role", None)}
+    if recorded_via:
+        audit_metadata["recorded_via"] = recorded_via
+    if audit_extra:
+        audit_metadata.update(audit_extra)
     reg_audit.record(db, AUDIT_ACTION, None, actor_id=actor_id, actor_email=actor_email,
-                     ip_address=ip_address,
-                     metadata={"source_intake_id": str(intake.id), "snapshot_date": snapshot_date.isoformat(),
-                               "previous_snapshot_date": previous, "basis": basis,
-                               "received_at": received.isoformat() if received else None,
-                               "actor_role": getattr(user, "role", None)})
+                     ip_address=ip_address, metadata=audit_metadata)
     return {"intake_id": str(intake.id), SNAPSHOT_DATE_KEY: snapshot_date.isoformat(), BASIS_KEY: basis,
             "previous_snapshot_date": previous, "received_at": received.isoformat() if received else None,
             "recorded_by": meta[RECORDED_BY_KEY], "recorded_at": now,
