@@ -65,6 +65,10 @@ _LOG_ERROR_CLASSES = frozenset({
     "InternalError", "QueryCanceledError", "LockNotAvailableError", "UndefinedTableError",
     "PostgresError", "InterfaceWarning", "TooManyConnectionsError",
     "CannotConnectNowError", "ConnectionDoesNotExistError",
+    # permission, authentication, name resolution and TLS failures
+    "PermissionError", "InsufficientPrivilegeError", "InvalidPasswordError",
+    "InvalidAuthorizationSpecificationError", "ClientAuthenticationError",
+    "CredentialUnavailableError", "gaierror", "SSLError", "SSLCertVerificationError",
 })
 
 

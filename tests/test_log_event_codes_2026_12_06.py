@@ -113,5 +113,14 @@ def test_the_health_snapshot_still_reports_the_class_name():
     assert limiter.snapshot()["last_error"] == "RuntimeError"
 
 
+@pytest.mark.parametrize("name", ["PermissionError", "InsufficientPrivilegeError", "InvalidPasswordError",
+                                  "InvalidAuthorizationSpecificationError", "ClientAuthenticationError",
+                                  "gaierror", "SSLError", "SSLCertVerificationError"])
+def test_permission_authentication_dns_and_tls_classes_are_named_in_the_line(name):
+    exc = type(name, (Exception,), {})(SECRET)
+    assert uq._log_error_class(exc) == name
+    assert all(isinstance(n, str) and n.isidentifier() for n in uq._LOG_ERROR_CLASSES)
+
+
 def test_both_products_have_a_fixed_word():
     assert set(uq._LOG_PRODUCT) == {uq.PRODUCT_ADDRESSES, uq.PRODUCT_OAUTH}
