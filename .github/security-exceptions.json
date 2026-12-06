@@ -59,14 +59,15 @@
       ],
       "purpose": "Non-security grouping label. For a SAM exclusion identity that has no strong identifier, _stable_key returns 'name_location:' plus the first 16 hex characters of the SHA-1 of the classification, name, state and five-digit ZIP, so that the same identity carries the same label in every call and every run. It is compared for equality only. It is not a credential, a signature, an integrity check or a token, and nothing is authenticated or authorised with it.",
       "justification": "Owner direction of 2026-12-06 is to keep the existing label rather than change it. A different algorithm or digest length would give every name/location identity a different label, so labels produced before and after the change would no longer match. The digest is pinned by tests/test_bandit_remediation_2026_12_05.py. Stated limit: in this repository the label is consumed by scripts/sam_extract_dry_run.py and by tests; no stored column or other application consumer of it was found, so the cost of a change falls on labels held outside the repository (earlier dry-run output and evidence).",
-      "invalidated_by": "Any use of this label, or of SHA-1 in this function, for a security purpose (authentication, authorisation, integrity, signing, password or token handling, or resistance to deliberate collision). Any change to the function: the fingerprint then differs and the scan fails until it is re-reviewed. A new caller that relies on two different identities never sharing a label. The fingerprint cannot see callers, so reviewers check this at each renewal.",
+      "invalidated_by": "Void if any of these becomes true: the label (ExclusionIdentity.identity_key) is stored in a database, returned by an API or written to a report; it is used to join, deduplicate, look up or suppress records; it is compared across a trust boundary; the hashed fields or the truncation change; SHA-1 appears anywhere else in app/; or the label or SHA-1 in this function is put to any security use (authentication, authorisation, integrity, signing, password or token handling). Any change to the function changes the fingerprint and fails the scan until it is re-reviewed. The fingerprint cannot see callers or other files, so the reviewer checks the conditions above at each renewal.",
       "compensating_controls": "The call passes usedforsecurity=False. The label is truncated and prefixed, and is only ever compared with other labels built the same way. The whole function is fingerprint-bound to this entry and the entry expires, so the exception cannot outlive its review or follow the code to a different statement.",
       "owner": "CEO / to be assigned",
       "approval_status": "pending owner review",
       "approved_by": "",
       "approved_on": "",
       "recorded_on": "2026-12-06",
-      "expires": "2027-03-01"
+      "expires": "2027-03-01",
+      "scope": "One statement: the single return in _stable_key. One rule: the Semgrep SHA-1 rule named in `rule`. No file-wide or rule-wide exclusion. Review date 2027-03-01; a named approver is required."
     }
   ],
   "composed_statements": [
