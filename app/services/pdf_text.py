@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 logger = logging.getLogger("docuaction.pdf_text")
 
@@ -56,6 +56,8 @@ class PdfStatus(str, Enum):
     # document as failed.
     READER_BUSY = "reader_busy"
     SERVICE_UNAVAILABLE = "service_unavailable"
+    # This user already has the permitted number of documents being read.
+    USER_BUSY = "user_busy"
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,7 @@ USER_MESSAGES = {
     PdfStatus.SERVICE_UNAVAILABLE: (
         "The document reader is temporarily unavailable. Your file was not processed; try again later."
     ),
+    PdfStatus.USER_BUSY: "Another of your documents is still being read. Try again when it has finished.",
 }
 
 # HTTP status a route answers with. no_extractable_text keeps the 400 these
@@ -130,9 +133,10 @@ HTTP_STATUS = {
     PdfStatus.LIMIT_EXCEEDED: 413,
     PdfStatus.READER_BUSY: 503,
     PdfStatus.SERVICE_UNAVAILABLE: 503,
+    PdfStatus.USER_BUSY: 429,
 }
 # Seconds a client is told to wait before retrying a transient outcome.
-RETRY_AFTER = {PdfStatus.READER_BUSY: 5, PdfStatus.SERVICE_UNAVAILABLE: 60}
+RETRY_AFTER = {PdfStatus.READER_BUSY: 5, PdfStatus.SERVICE_UNAVAILABLE: 60, PdfStatus.USER_BUSY: 5}
 
 
 def user_message(status: PdfStatus, limit: Optional[str] = None) -> str:
@@ -148,9 +152,11 @@ class DocumentExtractionError(Exception):
     outcomes are never a 500.
     """
 
-    def __init__(self, status: PdfStatus, limit: Optional[str] = None):
+    def __init__(self, status: PdfStatus, limit: Optional[str] = None, *, group: Optional[str] = None):
         self.status = status
         self.limit = limit
+        # Which kind of file the limit belongs to: pdf | text | office | image | other.
+        self.group = group
         self.user_message = user_message(status, limit)
         self.code = "DOCUMENT_" + status.value.upper()
         self.http_status = HTTP_STATUS.get(status, 422)
@@ -159,6 +165,25 @@ class DocumentExtractionError(Exception):
         self.transient = status in RETRY_AFTER
         self.retry_after = RETRY_AFTER.get(status)
         super().__init__(f"document extraction: {status.value}")
+
+    def details(self) -> dict:
+        """Structured, non-sensitive fields for the error body: which limit
+        was exceeded and its configured value, so a client can say "over 25 MB"
+        without hard-coding it. Empty for every status but limit_exceeded."""
+        if self.status is not PdfStatus.LIMIT_EXCEEDED or not self.limit:
+            return {}
+        out: dict = {"limit": self.limit}
+        try:
+            if self.limit == "file_size":
+                group = self.group or "other"
+                out.update(limit_value=_GROUP_LIMIT[group](), limit_unit="bytes", file_type_group=group)
+            elif self.limit == "pages":
+                out.update(limit_value=current_limits().max_pages, limit_unit="pages")
+            elif self.limit == "time":
+                out.update(limit_value=current_limits().max_seconds, limit_unit="seconds")
+        except Exception:  # noqa: BLE001 - the answer is still correct without the number
+            pass
+        return out
 
 
 def external_ocr_enabled() -> bool:
@@ -207,11 +232,15 @@ def is_pdf_file(path: Union[str, os.PathLike]) -> bool:
             head = handle.read(_MAGIC_WINDOW)
     except OSError:
         return False
+    return _starts_as_pdf(head)
+
+
+def _starts_as_pdf(head: bytes) -> bool:
     for bom in (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"):
         if head.startswith(bom):
             head = head[len(bom):]
             break
-    return head.lstrip(b" \t\r\n\x0c\x00").startswith(_PDF_MAGIC)
+    return head[:_MAGIC_WINDOW].lstrip(b" \t\r\n\x0c\x00").startswith(_PDF_MAGIC)
 
 
 def _has_pdf_header(path: Union[str, os.PathLike]) -> bool:
@@ -255,15 +284,181 @@ def looks_like_pdf_source(text: object) -> bool:
     return any(token in text for token in _PDF_STRUCTURE)
 
 
-def decode_text_strict(data: bytes) -> str:
-    """Decode the bytes of a text upload, or raise DocumentExtractionError.
+# ── One source of truth for size limits, used at upload and at processing ───
 
-    The WHOLE content is checked, not a prefix. Accepted: UTF-8 (with or
-    without BOM) and UTF-16 with a BOM, containing no binary control
-    characters and no embedded PDF. Legacy single-byte text (cp1252) is
-    accepted only when TEXT_LEGACY_CP1252_ENABLED is on, under the same
-    checks. There is no decode that cannot fail: content that is not text is
-    refused as `unsupported_content`, never returned.
+_TYPE_GROUPS = {
+    "pdf": "pdf",
+    "txt": "text", "csv": "text",
+    "docx": "office", "doc": "office", "xlsx": "office", "xls": "office",
+    "png": "image", "jpg": "image", "jpeg": "image", "tiff": "image", "bmp": "image",
+}
+
+
+def _setting_bytes(name: str, default: int) -> int:
+    try:
+        from app.core.config import settings
+        value = int(getattr(settings, name, default))
+    except Exception:  # noqa: BLE001
+        value = default
+    return value if value > 0 else default
+
+
+def _upload_cap() -> int:
+    return _setting_bytes("DOCUMENT_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)
+
+
+def _pdf_max_bytes() -> int:
+    return min(_setting_bytes("PDF_MAX_FILE_BYTES", 25 * 1024 * 1024), _upload_cap())
+
+
+def _text_max_bytes() -> int:
+    return min(_setting_bytes("TEXT_MAX_FILE_BYTES", 25 * 1024 * 1024), _upload_cap())
+
+
+_GROUP_LIMIT = {
+    "pdf": _pdf_max_bytes,
+    "text": _text_max_bytes,
+    "office": _upload_cap,
+    "image": _upload_cap,
+    "other": _upload_cap,
+}
+
+
+def file_type_group(file_type: Optional[str], head: bytes = b"") -> str:
+    """pdf | text | office | image | other. Content that begins as a PDF is a
+    PDF whatever it is called, as everywhere else in this module."""
+    if _starts_as_pdf(head):
+        return "pdf"
+    return _TYPE_GROUPS.get((file_type or "").lower().lstrip("."), "other")
+
+
+def max_bytes_for(group: str) -> int:
+    return _GROUP_LIMIT.get(group, _upload_cap)()
+
+
+def check_upload_size(file_type: Optional[str], size: int, head: bytes = b"") -> str:
+    """Refuse at upload what processing would refuse for size. Returns the
+    type group; raises DocumentExtractionError(limit_exceeded, file_size)."""
+    group = file_type_group(file_type, head)
+    if size > max_bytes_for(group):
+        raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group=group)
+    return group
+
+
+# ── Text and CSV: strict decoding ───────────────────────────────────────────
+
+# Windows-1252 leaves these five byte values undefined.
+_CP1252_UNDEFINED = re.compile(rb"[\x81\x8d\x8f\x90\x9d]")
+# More than four high bytes in a row, unless it is one byte repeated (a rule
+# of dashes or bullets is ordinary; five different high bytes are not).
+_HIGH_RUN = re.compile(rb"[\x80-\xff]{5,}")
+# A UTF-8 multi-byte sequence. Bytes that are mostly these are damaged UTF-8,
+# not Windows-1252, and reading them as Windows-1252 would give mojibake.
+_UTF8_SEQUENCE = re.compile(rb"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
+# File signatures. Those made of printable ASCII are only meaningful at the
+# start of a file; the others cannot occur in text at all.
+_SIGNATURES_ANYWHERE = (b"%PDF-", b"\xff\xd8\xff", b"\x89PNG", b"PK\x03\x04", b"PK\x05\x06",
+                        b"\xd0\xcf\x11\xe0", b"7z\xbc\xaf", b"\x1f\x8b\x08", b"\xfd7zXZ", b"BZh9")
+_SIGNATURES_AT_START = (b"GIF87a", b"GIF89a", b"Rar!", b"RIFF", b"OggS", b"ID3", b"{\\rtf", b"%!PS",
+                        b"II*", b"MM", b"BM", b"MZ", b"\x7fELF", b"fLaC", b"\xff\xfb", b"\xff\xf3")
+# High characters that ordinary Western-European text uses besides letters:
+# curly quotes, dashes, ellipsis, euro and pound, copyright marks, degree,
+# section, guillemets, inverted marks, middle dot, bullet, no-break space,
+# fractions, plus-minus, multiply, micro, ordinals, superscripts 2 and 3.
+_CP1252_TEXT_SYMBOLS = frozenset(
+    "\u2018\u2019\u201c\u201d\u2013\u2014\u2026\u20ac\u00a3\u00a9\u00ae\u2122\u00b0\u00a7"
+    "\u00ab\u00bb\u00a1\u00bf\u00b7\u2022\u00a0\u00bd\u00bc\u00be\u00b1\u00d7\u00f7\u00b5\u00ba\u00aa\u00b2\u00b3"
+)
+CP1252_MAX_HIGH_RATIO = 0.30        # share of bytes >= 0x80
+CP1252_MIN_ASCII_TEXT_RATIO = 0.60  # share of bytes that are printable ASCII, tab, CR or LF
+CP1252_MIN_TEXTLIKE_HIGH = 0.90     # share of high characters that are letters or the symbols above
+CP1252_MIN_LETTERS_IN_WORDS = 0.80  # share of high letters that touch another letter
+CP1252_MAX_UTF8_SHAPED = 0.50       # share of high bytes inside valid UTF-8 sequences
+
+
+def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
+    """The text of `data` read as Windows-1252, or None when it does not pass
+    every check. Called only for bytes that are not valid UTF-8.
+
+    Why each check: Windows-1252 assigns a character to all but five byte
+    values, so decoding alone proves nothing. Real Western-European text is
+    mostly ASCII with single accented letters inside words and a few
+    typographic symbols; compressed or binary data is not. Measured on
+    ordinary French, German and Spanish prose the high-byte share is under
+    10 %, runs of high bytes are 1 or 2 long, and accented letters sit next to
+    other letters. The bounds below leave a wide margin on the text side.
+
+    Known limit: these checks cannot tell Windows-1252 from another
+    single-byte encoding (Windows-1250, Latin-9, Mac Roman). Such a file
+    can pass and read with some wrong letters. TEXT_LEGACY_CP1252_ENABLED
+    turns this path off.
+    """
+    # Control bytes were already refused by the caller (same rule as UTF-8:
+    # only tab, LF, VT, FF and CR are accepted below 0x20).
+    if not data or _BINARY_BYTES.search(data) or _CP1252_UNDEFINED.search(data):
+        return None
+    if any(sig in data for sig in _SIGNATURES_ANYWHERE) or data.startswith(_SIGNATURES_AT_START):
+        return None
+    high = sum(1 for b in data if b >= 0x80)
+    if high == 0 or high > len(data) * CP1252_MAX_HIGH_RATIO:
+        return None
+    if (len(data) - high) < len(data) * CP1252_MIN_ASCII_TEXT_RATIO:
+        return None
+    if any(len(set(run.group())) > 1 for run in _HIGH_RUN.finditer(data)):
+        return None
+    utf8_shaped = sum(len(m.group()) for m in _UTF8_SEQUENCE.finditer(data))
+    if utf8_shaped > high * CP1252_MAX_UTF8_SHAPED:
+        return None
+    try:
+        text = data.decode("cp1252")
+    except UnicodeError:
+        return None
+    textlike = letters = in_words = 0
+    last = len(text) - 1
+    for i, ch in enumerate(text):
+        if ch < "\x80":
+            continue
+        if ch in _CP1252_TEXT_SYMBOLS:
+            textlike += 1
+        elif ch.isalpha():
+            textlike += 1
+            letters += 1
+            if (i > 0 and text[i - 1].isalpha()) or (i < last and text[i + 1].isalpha()):
+                in_words += 1
+    if textlike < high * CP1252_MIN_TEXTLIKE_HIGH:
+        return None
+    if letters and in_words < letters * CP1252_MIN_LETTERS_IN_WORDS:
+        return None
+    if as_csv and not _csv_is_consistent(text):
+        return None
+    return text
+
+
+def _csv_is_consistent(text: str) -> bool:
+    """The text parses as CSV. (Equal column counts are not required: real
+    exports carry title and total rows, and the same file must not behave
+    differently only because of its encoding.)"""
+    import csv
+    import io
+
+    try:
+        rows = 0
+        for row in csv.reader(io.StringIO(text, newline="")):
+            rows += 1 if row else 0
+        return rows > 0
+    except csv.Error:
+        return False
+
+
+def decode_text_detailed(data: bytes, *, as_csv: bool = False) -> Tuple[str, str]:
+    """Decode the bytes of a text upload. Returns (text, decoding) where
+    decoding is "utf-8", "utf-16" or "cp1252"; raises DocumentExtractionError.
+
+    The WHOLE content is checked, not a prefix. Order: PDF syntax anywhere in
+    the raw bytes refuses; UTF-16 only with a byte-order mark; then strict
+    UTF-8; then, only if that fails, Windows-1252 under the checks in
+    _cp1252_text. There is no decode that cannot fail: content that is not
+    text is refused as `unsupported_content`, never returned.
     """
     refuse = DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
     if _bytes_contain_pdf(data):
@@ -275,29 +470,33 @@ def decode_text_strict(data: bytes) -> str:
             raise refuse
         if _BINARY_CHARS.search(text):
             raise refuse
+        decoding = "utf-16"
     else:
         if _BINARY_BYTES.search(data):
             raise refuse
         try:
             text = data.decode("utf-8-sig")
+            decoding = "utf-8"
         except UnicodeError:
-            if not _legacy_text_enabled():
+            text = _cp1252_text(data, as_csv) if _legacy_text_enabled() else None
+            if text is None:
                 raise refuse
-            try:
-                text = data.decode("cp1252")
-            except UnicodeError:
-                raise refuse
+            decoding = "cp1252"
     if looks_like_pdf_source(text):
         raise refuse
-    return text
+    return text, decoding
 
 
-def read_text_strict(path: Union[str, os.PathLike]) -> str:
-    """Read a text upload from disk through decode_text_strict, size-bounded."""
+def decode_text_strict(data: bytes, *, as_csv: bool = False) -> str:
+    return decode_text_detailed(data, as_csv=as_csv)[0]
+
+
+def read_text_detailed(path: Union[str, os.PathLike], *, as_csv: bool = False) -> Tuple[str, str]:
+    """Read a text upload from disk through decode_text_detailed, size-bounded."""
     cap = _text_max_bytes()
     try:
         if os.path.getsize(path) > cap:
-            raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size")
+            raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group="text")
         chunks, total = [], 0
         with open(path, "rb") as handle:
             while True:
@@ -306,28 +505,28 @@ def read_text_strict(path: Union[str, os.PathLike]) -> str:
                     break
                 total += len(chunk)
                 if total > cap:
-                    raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size")
+                    raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group="text")
                 chunks.append(chunk)
     except OSError:
         raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
-    return decode_text_strict(b"".join(chunks))
+    text, decoding = decode_text_detailed(b"".join(chunks), as_csv=as_csv)
+    # The decoding used is recorded; the content never is.
+    logger.info("text decoded as %s (chars=%s)", decoding, len(text))
+    return text, decoding
+
+
+def read_text_strict(path: Union[str, os.PathLike], *, as_csv: bool = False) -> str:
+    return read_text_detailed(path, as_csv=as_csv)[0]
 
 
 def _legacy_text_enabled() -> bool:
+    """Kill switch for Windows-1252 reading: on unless set to exactly False.
+    If settings cannot be read it is off (UTF-8 / UTF-16 only)."""
     try:
         from app.core.config import settings
-        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", False) is True
+        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True) is True
     except Exception:  # noqa: BLE001
         return False
-
-
-def _text_max_bytes() -> int:
-    try:
-        from app.core.config import settings
-        value = int(getattr(settings, "TEXT_MAX_FILE_BYTES", 25 * 1024 * 1024))
-    except Exception:  # noqa: BLE001
-        value = 25 * 1024 * 1024
-    return value if value > 0 else 25 * 1024 * 1024
 
 
 _slots_lock = threading.Lock()
@@ -562,8 +761,55 @@ def worker_ready() -> bool:
         return False
 
 
-def extract_pdf_text(path: Union[str, os.PathLike], limits: Optional[PdfLimits] = None) -> PdfResult:
-    """Extract the text layer of a local PDF. Blocking; never raises."""
+# Per-user cap on parses in flight. In-process state: it holds per worker
+# process, so a deployment with N worker processes allows up to N times the
+# configured number per user. It is never the only control: the global slot
+# limit and the time limit still apply.
+_user_lock = threading.Lock()
+_user_inflight: dict = {}
+
+
+def _per_user_cap() -> int:
+    try:
+        from app.core.config import settings
+        value = int(getattr(settings, "PDF_MAX_CONCURRENT_PER_USER", 1))
+    except Exception:  # noqa: BLE001
+        value = 1
+    return value if value > 0 else 1
+
+
+UNATTRIBUTED_USER = "unattributed"
+
+
+def _user_enter(user_key: Optional[str]) -> bool:
+    user_key = user_key or UNATTRIBUTED_USER
+    with _user_lock:
+        current = _user_inflight.get(user_key, 0)
+        if current >= _per_user_cap():
+            return False
+        _user_inflight[user_key] = current + 1
+        return True
+
+
+def _user_leave(user_key: Optional[str]) -> None:
+    user_key = user_key or UNATTRIBUTED_USER
+    with _user_lock:
+        current = _user_inflight.get(user_key, 0) - 1
+        if current > 0:
+            _user_inflight[user_key] = current
+        else:
+            _user_inflight.pop(user_key, None)
+
+
+def extract_pdf_text(path: Union[str, os.PathLike], limits: Optional[PdfLimits] = None, *,
+                     user_key: Optional[str] = None) -> PdfResult:
+    """Extract the text layer of a local PDF. Blocking; never raises.
+
+    `user_key` identifies whose request this is, for the per-user cap: a user
+    at the cap is answered `user_busy` at once, without waiting for a slot.
+    A caller that passes no key is not exempt: all such calls share one key
+    (UNATTRIBUTED_USER), so together they are capped like a single user.
+    """
     try:
         limits = limits or current_limits()
         path = os.fspath(path)
@@ -571,14 +817,19 @@ def extract_pdf_text(path: Union[str, os.PathLike], limits: Optional[PdfLimits] 
             size = os.path.getsize(path)
         except OSError:
             return PdfResult(PdfStatus.MALFORMED, reason="unreadable")
-        if size > limits.max_file_bytes:
+        if size > min(limits.max_file_bytes, _upload_cap()):
             result = PdfResult(PdfStatus.LIMIT_EXCEEDED, limit="file_size")
         elif size == 0 or not _has_pdf_header(path):
             result = PdfResult(PdfStatus.MALFORMED, reason="not_a_pdf")
         elif not worker_ready():
             result = PdfResult(PdfStatus.SERVICE_UNAVAILABLE, reason="worker_self_test")
+        elif not _user_enter(user_key):
+            result = PdfResult(PdfStatus.USER_BUSY)
         else:
-            result = _run_worker(path, limits)
+            try:
+                result = _run_worker(path, limits)
+            finally:
+                _user_leave(user_key)
     except Exception:  # noqa: BLE001 - contract: never raises
         logger.exception("pdf text extraction failed unexpectedly")
         result = PdfResult(PdfStatus.MALFORMED, reason="internal_error")

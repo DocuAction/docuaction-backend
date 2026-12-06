@@ -173,13 +173,20 @@ class Settings(BaseSettings):
     PDF_MAX_STREAM_BYTES: int = 25 * 1024 * 1024
     # Fewer extracted characters than this counts as "no extractable text".
     PDF_MIN_TEXT_CHARS: int = 20
-    # Text and CSV uploads: the whole file is checked and decoded strictly
-    # (UTF-8, or UTF-16 with a BOM). Anything else is refused, not guessed at.
+    # Text and CSV uploads: the whole file is checked and decoded strictly:
+    # UTF-8, UTF-16 with a BOM, or Windows-1252 text that passes the content
+    # and plausibility checks in pdf_text.decode_text_strict.
     TEXT_MAX_FILE_BYTES: int = 25 * 1024 * 1024
-    # OFF by default: also accept legacy single-byte (Windows-1252) text files,
-    # under the same whole-file binary and embedded-PDF checks. While off, such
-    # files are answered "unsupported_content" and must be re-saved as UTF-8.
-    TEXT_LEGACY_CP1252_ENABLED: bool = False
+    # Kill switch for the Windows-1252 reading above. ON by default; turn OFF
+    # to accept UTF-8 / UTF-16 only (such files are then answered
+    # "unsupported_content").
+    TEXT_LEGACY_CP1252_ENABLED: bool = True
+    # Largest upload of any document type. A type with a lower processing
+    # limit (PDF_MAX_FILE_BYTES, TEXT_MAX_FILE_BYTES) is refused at upload at
+    # that lower limit, so nothing is accepted that processing always refuses.
+    DOCUMENT_MAX_UPLOAD_BYTES: int = 50 * 1024 * 1024
+    # PDF parses one user may have in flight at once (per worker process).
+    PDF_MAX_CONCURRENT_PER_USER: int = 1
 
     class Config:
         env_file = ".env"
