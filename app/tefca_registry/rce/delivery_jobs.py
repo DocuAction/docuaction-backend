@@ -106,8 +106,13 @@ async def request_job(db, *, identity: str, original_filename: str,
                       received_date: Optional[datetime] = None,
                       government_reference: Optional[str] = None,
                       notes: Optional[str] = None,
-                      source_name: Optional[str] = None) -> Any:
+                      source_name: Optional[str] = None,
+                      initial_stage_detail: Optional[Dict[str, Any]] = None) -> Any:
     """Return the job for this identity, creating one only if none is active.
+
+    `initial_stage_detail` is committed in the job's own INSERT (never a later
+    update), so what registration left for the worker cannot be lost between
+    the two. Every later stage report MERGES into `stage_detail`.
 
     THE THREE OUTCOMES, AND WHY EACH IS RIGHT
 
@@ -146,7 +151,7 @@ async def request_job(db, *, identity: str, original_filename: str,
         created_at=now,
         heartbeat_at=now,
         attempt_count=0,
-        stage_detail={},
+        stage_detail=dict(initial_stage_detail or {}),
     )
     db.add(job)
     try:
