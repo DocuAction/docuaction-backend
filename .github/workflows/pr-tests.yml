@@ -46,7 +46,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pytest-asyncio httpx
+          pip install pytest pytest-asyncio httpx bandit==1.9.4
 
       # 2026-10-26 (DEF-2026-10-26-05's root cause): static, no database, no network --
       # catches a rolled_back_db-based test file silently wired into neither CI database
@@ -541,7 +541,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pytest-asyncio httpx psycopg2-binary
+          pip install pytest pytest-asyncio httpx psycopg2-binary bandit==1.9.4
       - name: Create the disposable databases and roles (owner / app split, UTC)
         # `test` is the migrated application database. `docuaction` is the empty
         # sandbox the two-committing-session concurrency tests create their own
