@@ -46,6 +46,7 @@ jobs:
           # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
           PYTHONPATH: scripts/ci
           PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_REFUSE_NON_LOOPBACK: '1'
           OUTBOUND_RECORD_FILE: outbound-attempts-zap-import-verify.tsv
       - name: Report outbound network attempts (recorded; project hosts refused)
         if: always()

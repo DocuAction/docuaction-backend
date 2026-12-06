@@ -21,10 +21,15 @@ def main(argv: list[str]) -> int:
     refused_all = [r for r in rows if r[1] == "REFUSED"]
     names = collections.Counter(r[2].strip("b'") for r in rows if r[1] == "resolve")
     connects = sum(1 for r in rows if r[1] == "connect")
+    service = sum(1 for r in rows if r[1] == "service")
+    literal = sum(1 for r in rows if r[1] == "literal")
     print(f"OUTBOUND SUMMARY file={path} project_host_attempts_refused={len(blocked)} "
           f"other_names_resolved={sum(names.values())} connects={connects} "
           f"test_files={len({r[0].split('::')[0] for r in rows})} "
-          f"non_loopback_refused={len(refused_all)}")
+          f"non_loopback_refused={len(refused_all)} "
+          f"own_service_container_connects={service} literal_ip_parses={literal}")
+    for r in refused_all:
+        print(f"  REFUSED {r[2]}:{r[3]} in {r[0]}")
     for r in blocked:
         print(f"::warning::refused project host {r[2]}:{r[3]} in {r[0]}")
     for name, n in names.most_common(40):

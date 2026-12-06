@@ -58,6 +58,7 @@ jobs:
           # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
           PYTHONPATH: scripts/ci
           PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_REFUSE_NON_LOOPBACK: '1'
           OUTBOUND_RECORD_FILE: outbound-attempts-convergence-fixture.tsv
         run: |
           python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short

@@ -23,12 +23,11 @@ permissions:
   contents: read
 
 env:
-  # ONE switch for the whole workflow. '0' (today): the outbound recorder records every
-  # non-loopback attempt and refuses only the project's own deployed hosts. '1': it
-  # refuses ALL non-loopback name resolution and connects. Leave at '0' until the tests
-  # that still call the public federal sources (NPPES, OIG, SAM) run from fixtures;
-  # turning it on before that fails those tests.
-  OUTBOUND_REFUSE_NON_LOOPBACK: '0'
+  # ONE switch for the whole workflow. '1': the outbound recorder refuses ALL non-loopback
+  # DNS resolution and connects in every test process and in the live server the journey
+  # job starts; each refusal is listed in the job's outbound report. '0' would only record
+  # them (and still refuse the project's own deployed hosts).
+  OUTBOUND_REFUSE_NON_LOOPBACK: '1'
 
 jobs:
   pytest:
@@ -398,7 +397,7 @@ jobs:
           OUTBOUND_RECORD_FILE: outbound-attempts-journey-server.tsv
           OUTBOUND_RECORD_LABEL: (uvicorn server process)
         run: |
-          nohup python scripts/ci/uvicorn_recorded.py app.main:app --host 127.0.0.1 --port 8103 > journey-server.log 2>&1 &
+          nohup python scripts/ci/uvicorn_recorded.py app.main:app --host 127.0.0.1 --port 8103 --loop asyncio > journey-server.log 2>&1 &
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8103/health > /dev/null; then echo "server is up"; exit 0; fi
             sleep 1
