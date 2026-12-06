@@ -134,6 +134,11 @@ def encode_hs256(claims: Mapping[str, Any], secret: Any) -> str:
         return _JWT.encode(dict(claims), key, algorithm=HS256)
     except _exc.PyJWTError as exc:
         raise _translate(exc) from None
+    except TypeError:
+        # A claim value the JSON encoder cannot serialise (a raw UUID, a set, ...).
+        # Callers handle this module's JWTError, so say so in that type. The
+        # message names no claim and no value.
+        raise JWTError("claims are not JSON serialisable") from None
 
 
 def decode_hs256(token: Any, secret: Any) -> dict:

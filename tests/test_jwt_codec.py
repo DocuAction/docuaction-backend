@@ -1128,3 +1128,20 @@ def test_requirements_pin_pyjwt_past_the_known_advisories_and_drop_python_jose()
 
 def test_installed_pyjwt_is_not_in_a_known_affected_range():
     assert tuple(int(p) for p in pyjwt.__version__.split(".")[:3]) >= (2, 15, 0)
+
+
+# ── encode: a claim that cannot be serialised is this module's error, not a bare TypeError ──
+
+@pytest.mark.parametrize("value", [uuid.UUID("0f8fad5b-d9cb-469f-a165-70867728950e"), {1, 2}, object(), b"raw"])
+def test_encode_reports_an_unserialisable_claim_as_jwt_error(value):
+    with pytest.raises(JWTError) as caught:
+        codec.encode_hs256({"sub": "s", "exp": 4102444800, "extra": value}, VECTOR_KEY)
+    assert type(caught.value) is JWTError
+    assert str(caught.value) == "claims are not JSON serialisable"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+def test_encode_of_serialisable_claims_is_unchanged_by_that_handling():
+    claims = {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "exp": 4102444800, "type": "access"}
+    token = codec.encode_hs256(claims, VECTOR_KEY)
+    assert codec.decode_hs256(token, VECTOR_KEY) == claims
