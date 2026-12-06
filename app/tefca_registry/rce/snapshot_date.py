@@ -70,13 +70,29 @@ def parse_strict_iso_date(raw: Any) -> date:
         raise SnapshotDateRefused(f"snapshot_date {shown!r} is not a calendar date (YYYY-MM-DD)")
 
 
+def receipt_calendar_date(received: Optional[datetime]) -> Optional[date]:
+    """THE calendar date of a receipt timestamp, for every snapshot-date check.
+
+    A naive timestamp is this codebase's stored form (UTC by construction): its own date.
+    A timestamp carrying an offset is converted to UTC first, so the request (which may hold
+    the value as submitted) and the worker (which holds what was stored) cannot land on
+    different days for the same instant.
+    """
+    if received is None:
+        return None
+    if received.tzinfo is not None:
+        received = received.astimezone(timezone.utc)
+    return received.date()
+
+
 def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
                            received: Optional[datetime], today: Optional[date] = None) -> str:
     """THE checks a snapshot date must pass, for every path that records one. Pure.
 
     Returns the trimmed basis. Refuses (SnapshotDateRefused), in this order: a basis shorter
     than MIN_BASIS_CHARS or longer than MAX_BASIS_CHARS; a date in the future (UTC); a date
-    after the stated receipt date (a population cannot be extracted after it was received). No lower bound is applied on
+    after the stated receipt date (a population cannot be extracted after it was received;
+    the receipt's calendar date is `receipt_calendar_date`). No lower bound is applied on
     any path: none has a recorded basis, and a bound on one path only would let the two
     paths accept different dates for the same field.
     """
@@ -89,9 +105,10 @@ def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
     today = today or datetime.now(timezone.utc).date()
     if snapshot_date > today:
         raise SnapshotDateRefused(f"snapshot date {snapshot_date.isoformat()} is in the future")
-    if received is not None and snapshot_date > received.date():
+    received_on = receipt_calendar_date(received)
+    if received_on is not None and snapshot_date > received_on:
         raise SnapshotDateRefused(f"snapshot date {snapshot_date.isoformat()} is after the stated receipt "
-                                  f"date {received.date().isoformat()}; a population cannot be extracted after "
+                                  f"date {received_on.isoformat()}; a population cannot be extracted after "
                                   "it was received")
     return basis
 

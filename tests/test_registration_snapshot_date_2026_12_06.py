@@ -438,3 +438,40 @@ def test_a_refused_date_is_quoted_back_bounded():
     # the worker's stored refusal text is bounded too
     result = _apply(_Db(_intake()), _carrier(snapshot=huge))
     assert result["reason"] == "refused" and len(result["refusal"]) < 100
+
+
+# ── one calendar date for the receipt timestamp (review finding 10) ──────────
+
+def test_a_naive_receipt_timestamp_is_its_own_date_as_before():
+    assert sd.receipt_calendar_date(None) is None
+    assert sd.receipt_calendar_date(datetime(2026, 12, 3, 23, 59)) == date(2026, 12, 3)
+    assert sd.receipt_calendar_date(datetime(2026, 12, 3)) == date(2026, 12, 3)
+
+
+@pytest.mark.parametrize("submitted,utc_day", [
+    ("2026-12-03T23:30:00-05:00", date(2026, 12, 4)),   # evening in -05:00, next day in UTC
+    ("2026-12-04T00:30:00+05:00", date(2026, 12, 3)),   # after midnight in +05:00, previous day in UTC
+    ("2026-12-03T12:00:00+00:00", date(2026, 12, 3)),
+])
+def test_the_request_and_the_worker_agree_across_midnight(submitted, utc_day):
+    """The request may hold the receipt timestamp with the offset as submitted; the worker
+    holds the stored form (naive, UTC). Both must put the receipt on the same calendar day,
+    so a date the request accepts is never refused at ingest for this reason."""
+    as_submitted = datetime.fromisoformat(submitted)
+    as_stored = as_submitted.astimezone(timezone.utc).replace(tzinfo=None)
+    assert sd.receipt_calendar_date(as_submitted) == utc_day
+    assert sd.receipt_calendar_date(as_stored) == utc_day
+    today = date(2026, 12, 20)
+    for received in (as_submitted, as_stored):
+        sd.validate_snapshot_date(utc_day, BASIS, received=received, today=today)
+        with pytest.raises(sd.SnapshotDateRefused, match="after the stated receipt") as refused:
+            sd.validate_snapshot_date(utc_day + timedelta(days=1), BASIS, received=received,
+                                      today=today)
+        assert utc_day.isoformat() in str(refused.value)
+    # the request and the worker, end to end on the two forms
+    carrier = routes._parse_registration_snapshot(utc_day.isoformat(), BASIS, as_submitted, PM)
+    assert _apply(_Db(_intake(received=as_stored)), carrier)["applied"] is True
+    with pytest.raises(HTTPException) as http:
+        routes._parse_registration_snapshot((utc_day + timedelta(days=1)).isoformat(), BASIS,
+                                            as_submitted, PM)
+    assert http.value.status_code == 422
