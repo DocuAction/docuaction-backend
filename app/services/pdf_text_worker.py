@@ -1,6 +1,7 @@
 """Child-process PDF text extractor. Run as a script, never imported by the app.
 
     python -I pdf_text_worker.py <pdf path> <limits json>
+    python -I pdf_text_worker.py --self-test [<limits json>]
 
 It imports only the standard library and pypdf, reads one local file, and
 writes one JSON object to stdout. It opens no network connection and writes no
@@ -63,13 +64,16 @@ def _apply_process_limits(megabytes, seconds):
         pass
 
 
-def _configure_pypdf(stream_bytes, max_pages):
-    import pypdf
+class LimitsUnavailable(Exception):
+    """The installed parser cannot take one of the limits this service sets."""
 
-    overwrite = getattr(pypdf, "overwrite_configuration", None)
-    if overwrite is None:
-        return
-    wanted = {
+    def __init__(self, missing):
+        super().__init__("parser limits unavailable")
+        self.missing = list(missing)
+
+
+def wanted_limits(stream_bytes, max_pages):
+    return {
         "maximum_declared_stream_length": stream_bytes,
         "array_based_stream_maximum_output_length": stream_bytes,
         "lzw_maximum_output_length": stream_bytes,
@@ -89,8 +93,67 @@ def _configure_pypdf(stream_bytes, max_pages):
         # Never shell out to an external decoder for an uploaded file.
         "jbig2dec_binary": None,
     }
-    known = set(getattr(pypdf.Configuration, "__dataclass_fields__", {}))
-    overwrite(**{k: v for k, v in wanted.items() if k in known})
+
+
+def _configure_pypdf(stream_bytes, max_pages):
+    """Apply every limit, or refuse to parse at all.
+
+    Fail closed: if the installed pypdf has no configuration API, or does not
+    know one of the keys (renamed or removed in another version), nothing is
+    parsed. A silently dropped limit is worse than no service.
+    """
+    import pypdf
+
+    wanted = wanted_limits(stream_bytes, max_pages)
+    overwrite = getattr(pypdf, "overwrite_configuration", None)
+    reader = getattr(pypdf, "get_configuration", None)
+    known = set(getattr(getattr(pypdf, "Configuration", None), "__dataclass_fields__", {}))
+    if overwrite is None or reader is None:
+        raise LimitsUnavailable(sorted(wanted))
+    missing = sorted(k for k in wanted if k not in known)
+    if missing:
+        raise LimitsUnavailable(missing)
+    overwrite(**wanted)
+    active = reader()
+    wrong = sorted(k for k, v in wanted.items() if getattr(active, k, object()) != v)
+    if wrong:
+        raise LimitsUnavailable(wrong)
+    return wanted
+
+
+def self_test(spec=None):
+    """Prove this process can import the parser, apply every limit and read a
+    document, without any upload and under the same process limits a real
+    parse runs with. Prints one JSON object."""
+    import io
+
+    spec = spec or {}
+    _apply_process_limits(int(spec.get("max_memory_mb") or 0), float(spec.get("max_seconds") or 30))
+
+    import pypdf
+
+    try:
+        applied = _configure_pypdf(int(spec.get("max_stream_bytes") or 25 * 1024 * 1024),
+                                   int(spec.get("max_pages") or 500))
+    except LimitsUnavailable as exc:
+        return _raw_emit({"status": "service_fault", "missing": exc.missing})
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    buffer.seek(0)
+    pages = len(pypdf.PdfReader(buffer, strict=False).pages)
+    _raw_emit({
+        "status": "self_test_ok" if pages == 1 else "self_test_failed",
+        "pypdf": getattr(pypdf, "__version__", "unknown"),
+        "applied": {k: applied[k] for k in sorted(applied)},
+        "missing": [],
+    })
+
+
+def _raw_emit(obj):
+    sys.stdout.buffer.write(json.dumps(obj, ensure_ascii=True).encode("ascii"))
+    sys.stdout.buffer.flush()
 
 
 def main(argv):
@@ -112,7 +175,10 @@ def main(argv):
     not_decrypted = getattr(pdf_errors, "FileNotDecryptedError", ())
     dependency_error = getattr(pdf_errors, "DependencyError", ())
     encrypted = False
-    _configure_pypdf(stream_bytes, max_pages)
+    try:
+        _configure_pypdf(stream_bytes, max_pages)
+    except LimitsUnavailable as exc:
+        return _raw_emit({"status": "service_fault", "missing": exc.missing})
 
     pages = 0
     pages_read = 0
@@ -179,8 +245,17 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--self-test":
+        try:
+            self_test(json.loads(sys.argv[2]) if len(sys.argv) == 3 else None)
+        except BaseException:  # noqa: BLE001 - any failure is "not usable"
+            _raw_emit({"status": "self_test_failed", "missing": None})
+        sys.exit(0)
     try:
         main(sys.argv)
+    except ImportError:
+        # The parser is not importable here: a fault of this service.
+        _raw_emit({"status": "service_fault", "missing": None})
     except (MemoryError, RecursionError):
         _emit(STATUS_LIMIT, limit="memory")
     except Exception:  # noqa: BLE001

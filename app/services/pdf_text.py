@@ -24,10 +24,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess  # nosec B404 - fixed argv, no shell; see _run_worker
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -36,6 +38,7 @@ from typing import Optional, Union
 logger = logging.getLogger("docuaction.pdf_text")
 
 _WORKER = Path(__file__).with_name("pdf_text_worker.py")
+_CHILD_ENV = ("SYSTEMROOT", "PATH", "LANG", "LC_ALL", "TEMP", "TMP")
 _PDF_MAGIC = b"%PDF-"
 _MAGIC_WINDOW = 1024
 
@@ -48,6 +51,11 @@ class PdfStatus(str, Enum):
     LIMIT_EXCEEDED = "limit_exceeded"
     OCR_DISABLED = "ocr_disabled"
     UNSUPPORTED_CONTENT = "unsupported_content"
+    # Not about the document: the reader has no free slot right now, or the
+    # reader itself is not working. Both are retryable and never mark a
+    # document as failed.
+    READER_BUSY = "reader_busy"
+    SERVICE_UNAVAILABLE = "service_unavailable"
 
 
 @dataclass(frozen=True)
@@ -68,7 +76,7 @@ class PdfResult:
     pages: int = 0
     pages_read: int = 0
     truncated: bool = False
-    limit: Optional[str] = None     # file_size | pages | chars | time | memory | parser | busy
+    limit: Optional[str] = None     # file_size | pages | chars | time | memory | parser
     reason: Optional[str] = None    # short machine reason; never a path, never file content
 
     @property
@@ -103,10 +111,13 @@ USER_MESSAGES = {
     ),
     PdfStatus.UNSUPPORTED_CONTENT: (
         "This file's content does not match a readable document of its type, so it was not processed. "
-        "Upload a text-based PDF, a DOCX file or a plain-text file."
+        "Upload a text-based PDF, a DOCX file or a plain-text file. Text and CSV files must be saved as UTF-8."
+    ),
+    PdfStatus.READER_BUSY: "The document reader is busy with other files. Try again in a moment.",
+    PdfStatus.SERVICE_UNAVAILABLE: (
+        "The document reader is temporarily unavailable. Your file was not processed; try again later."
     ),
 }
-BUSY_MESSAGE = "The document reader is busy with other files. Try again in a moment."
 
 # HTTP status a route answers with. no_extractable_text keeps the 400 these
 # routes already returned for "could not extract readable text".
@@ -117,12 +128,14 @@ HTTP_STATUS = {
     PdfStatus.OCR_DISABLED: 422,
     PdfStatus.UNSUPPORTED_CONTENT: 422,
     PdfStatus.LIMIT_EXCEEDED: 413,
+    PdfStatus.READER_BUSY: 503,
+    PdfStatus.SERVICE_UNAVAILABLE: 503,
 }
+# Seconds a client is told to wait before retrying a transient outcome.
+RETRY_AFTER = {PdfStatus.READER_BUSY: 5, PdfStatus.SERVICE_UNAVAILABLE: 60}
 
 
 def user_message(status: PdfStatus, limit: Optional[str] = None) -> str:
-    if status is PdfStatus.LIMIT_EXCEEDED and limit == "busy":
-        return BUSY_MESSAGE
     return USER_MESSAGES.get(status, "")
 
 
@@ -140,7 +153,11 @@ class DocumentExtractionError(Exception):
         self.limit = limit
         self.user_message = user_message(status, limit)
         self.code = "DOCUMENT_" + status.value.upper()
-        self.http_status = 503 if limit == "busy" else HTTP_STATUS.get(status, 422)
+        self.http_status = HTTP_STATUS.get(status, 422)
+        # Transient: says nothing about the document, so the caller must not
+        # record the document as failed.
+        self.transient = status in RETRY_AFTER
+        self.retry_after = RETRY_AFTER.get(status)
         super().__init__(f"document extraction: {status.value}")
 
 
@@ -178,7 +195,28 @@ def current_limits() -> PdfLimits:
 
 
 def is_pdf_file(path: Union[str, os.PathLike]) -> bool:
-    """True when the file's own bytes say it is a PDF, whatever it is named."""
+    """True when the file BEGINS as a PDF (after an optional byte-order mark
+    and white space), whatever it is named. Such a file is parsed as a PDF.
+
+    A file that merely contains the marker further in is not "a PDF" here:
+    it is either text that mentions the format, which the text readers accept,
+    or a PDF behind a text preamble, which they refuse (decode_text_strict).
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(_MAGIC_WINDOW)
+    except OSError:
+        return False
+    for bom in (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"):
+        if head.startswith(bom):
+            head = head[len(bom):]
+            break
+    return head.lstrip(b" \t\r\n\x0c\x00").startswith(_PDF_MAGIC)
+
+
+def _has_pdf_header(path: Union[str, os.PathLike]) -> bool:
+    """A file declared as a PDF is handed to the parser when the marker is in
+    its first bytes (parsers tolerate a little leading junk)."""
     try:
         with open(path, "rb") as handle:
             return _PDF_MAGIC in handle.read(_MAGIC_WINDOW)
@@ -186,14 +224,110 @@ def is_pdf_file(path: Union[str, os.PathLike]) -> bool:
         return False
 
 
-def looks_like_pdf_source(text: object) -> bool:
-    """True when a string is PDF file syntax rather than document text."""
-    if not isinstance(text, str):
+_PDF_STRUCTURE = ("endobj", "startxref", "%%EOF")
+_PDF_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+# C0 controls other than tab, LF, VT, FF, CR, plus DEL. Text files do not
+# contain them; compressed or binary data almost always does.
+_BINARY_BYTES = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+_BINARY_CHARS = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
+_PDF_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+
+
+def _bytes_contain_pdf(data: bytes) -> bool:
+    """The same test as looks_like_pdf_source, on the raw bytes, so that no
+    choice of text encoding can hide file syntax from it."""
+    if _PDF_MAGIC not in data or not _PDF_OBJECT_BYTES.search(data):
         return False
-    if "%PDF-" in text[:_MAGIC_WINDOW]:
-        return True
-    head = text[:200_000]
-    return "endobj" in head and "endstream" in head and "startxref" in text[-4096:]
+    return any(token.encode("ascii") in data for token in _PDF_STRUCTURE)
+
+
+def looks_like_pdf_source(text: object) -> bool:
+    """True when a string contains PDF file syntax rather than document text.
+
+    The whole string is examined. The header marker on its own is not enough
+    (ordinary text may mention it); an object definition and a structural
+    keyword must be present too.
+    """
+    if not isinstance(text, str) or "%PDF-" not in text:
+        return False
+    if not _PDF_OBJECT.search(text):
+        return False
+    return any(token in text for token in _PDF_STRUCTURE)
+
+
+def decode_text_strict(data: bytes) -> str:
+    """Decode the bytes of a text upload, or raise DocumentExtractionError.
+
+    The WHOLE content is checked, not a prefix. Accepted: UTF-8 (with or
+    without BOM) and UTF-16 with a BOM, containing no binary control
+    characters and no embedded PDF. Legacy single-byte text (cp1252) is
+    accepted only when TEXT_LEGACY_CP1252_ENABLED is on, under the same
+    checks. There is no decode that cannot fail: content that is not text is
+    refused as `unsupported_content`, never returned.
+    """
+    refuse = DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+    if _bytes_contain_pdf(data):
+        raise refuse
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            text = data.decode("utf-16")
+        except UnicodeError:
+            raise refuse
+        if _BINARY_CHARS.search(text):
+            raise refuse
+    else:
+        if _BINARY_BYTES.search(data):
+            raise refuse
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeError:
+            if not _legacy_text_enabled():
+                raise refuse
+            try:
+                text = data.decode("cp1252")
+            except UnicodeError:
+                raise refuse
+    if looks_like_pdf_source(text):
+        raise refuse
+    return text
+
+
+def read_text_strict(path: Union[str, os.PathLike]) -> str:
+    """Read a text upload from disk through decode_text_strict, size-bounded."""
+    cap = _text_max_bytes()
+    try:
+        if os.path.getsize(path) > cap:
+            raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size")
+        chunks, total = [], 0
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size")
+                chunks.append(chunk)
+    except OSError:
+        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+    return decode_text_strict(b"".join(chunks))
+
+
+def _legacy_text_enabled() -> bool:
+    try:
+        from app.core.config import settings
+        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", False) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _text_max_bytes() -> int:
+    try:
+        from app.core.config import settings
+        value = int(getattr(settings, "TEXT_MAX_FILE_BYTES", 25 * 1024 * 1024))
+    except Exception:  # noqa: BLE001
+        value = 25 * 1024 * 1024
+    return value if value > 0 else 25 * 1024 * 1024
 
 
 _slots_lock = threading.Lock()
@@ -237,13 +371,13 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
     argv = [sys.executable, "-I", str(_WORKER), os.path.abspath(path), payload]
     # The child gets no application secret: only what an interpreter needs to
     # start. No API key, database URL or signing key is inherited.
-    env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH", "LANG", "LC_ALL", "TEMP", "TMP")}
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}
     # JSON with ensure_ascii is at most 6 bytes per character, plus the envelope.
     cap = limits.max_chars * 6 + 4096
 
     slots = _worker_slots()
     if not slots.acquire(timeout=limits.max_seconds):
-        return PdfResult(PdfStatus.LIMIT_EXCEEDED, limit="busy")
+        return PdfResult(PdfStatus.READER_BUSY)
     try:
         try:
             proc = subprocess.Popen(  # nosec B603
@@ -256,7 +390,7 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
             )
         except OSError:
             logger.error("pdf text worker could not be started")
-            return PdfResult(PdfStatus.MALFORMED, reason="worker_unavailable")
+            return PdfResult(PdfStatus.SERVICE_UNAVAILABLE, reason="worker_unavailable")
 
         sink: list = []
         reader = threading.Thread(target=_read_bounded, args=(proc.stdout, cap, sink), daemon=True)
@@ -287,6 +421,12 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
         return PdfResult(PdfStatus.MALFORMED, reason="worker_output_rejected")
     try:
         out = json.loads(raw.decode("utf-8"))
+        if out["status"] == "service_fault":
+            # The child could not apply its limits: a fault of this service,
+            # not of the document. Parsing was not attempted.
+            logger.error("pdf text worker cannot apply parser limits: %s", _key_names(out.get("missing")))
+            _mark_worker_unready("parser_limits_unavailable")
+            return PdfResult(PdfStatus.SERVICE_UNAVAILABLE, reason="parser_limits_unavailable")
         status = PdfStatus(out["status"])
     except (ValueError, KeyError, TypeError, UnicodeDecodeError):
         # No well-formed answer: the child died (memory or CPU limit, or a
@@ -329,6 +469,98 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
 _LIMIT_TOKENS = ("pages", "chars", "time", "memory", "parser")
 _REASON_TOKENS = ("password_required", "no_pages", "no_text_layer")
 
+# Worker self-test: worker script path -> (ok, checked_at, reason).
+_ready: dict = {}
+_ready_lock = threading.Lock()
+_READY_RETRY_SECONDS = 60.0
+_SELF_TEST_SECONDS = 30.0
+
+
+def _mark_worker_unready(reason: str) -> None:
+    with _ready_lock:
+        previous = _ready.get(str(_WORKER))
+        _ready[str(_WORKER)] = (False, time.monotonic(), reason)
+    if not previous or previous[0]:
+        # Once per change of state, not once per upload.
+        logger.error("pdf text worker is NOT usable (%s): PDF uploads are answered "
+                     "'service_unavailable' until it passes its self-test", reason)
+
+
+_KEY_NAME = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def _key_names(value: object) -> str:
+    """Limit-key names reported by the child, for the operator log. Only
+    plain identifiers are kept, so nothing else can be written through here."""
+    if not isinstance(value, list):
+        return "unknown"
+    names = [v for v in value[:32] if isinstance(v, str) and _KEY_NAME.match(v)]
+    return ",".join(names) or "unknown"
+
+
+def _worker_self_test() -> Optional[str]:
+    """Run the child once without a document, under the same process limits
+    a real parse gets. Returns None when it works, otherwise a short reason."""
+    try:
+        limits = current_limits()
+        spec = json.dumps({"max_memory_mb": limits.max_memory_mb, "max_seconds": _SELF_TEST_SECONDS,
+                           "max_stream_bytes": limits.max_stream_bytes, "max_pages": limits.max_pages})
+    except Exception:  # noqa: BLE001
+        return "settings_unavailable"
+    argv = [sys.executable, "-I", str(_WORKER), "--self-test", spec]
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}
+    try:
+        done = subprocess.run(  # nosec B603
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=env, cwd=tempfile.gettempdir(), timeout=_SELF_TEST_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "self_test_timeout"
+    except OSError:
+        return "worker_unavailable"
+    try:
+        out = json.loads(done.stdout[:65536].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return "self_test_no_answer"
+    if not isinstance(out, dict):
+        return "self_test_no_answer"
+    if out.get("status") == "service_fault":
+        logger.error("pdf text worker cannot apply parser limits: %s", _key_names(out.get("missing")))
+        return "parser_limits_unavailable"
+    if out.get("status") != "self_test_ok" or out.get("missing") != []:
+        return "self_test_failed"
+    return None
+
+
+_self_test_lock = threading.Lock()
+
+
+def worker_ready() -> bool:
+    """True when the parser child starts, imports its parser, applies every
+    limit and reads a document. Checked on first use and cached; a failure is
+    re-checked after a minute. A broken child is a fault of this service and
+    is reported as such, not as a damaged document."""
+    key = str(_WORKER)
+    with _ready_lock:
+        state = _ready.get(key)
+        if state and (state[0] or time.monotonic() - state[1] < _READY_RETRY_SECONDS):
+            return state[0]
+    # One self-test at a time; requests that arrive meanwhile wait for its
+    # answer instead of each starting a child of their own.
+    with _self_test_lock:
+        with _ready_lock:
+            state = _ready.get(key)
+            if state and (state[0] or time.monotonic() - state[1] < _READY_RETRY_SECONDS):
+                return state[0]
+        reason = _worker_self_test()
+        if reason is None:
+            with _ready_lock:
+                _ready[key] = (True, time.monotonic(), None)
+            logger.info("pdf text worker self-test passed")
+            return True
+        _mark_worker_unready(reason)
+        return False
+
 
 def extract_pdf_text(path: Union[str, os.PathLike], limits: Optional[PdfLimits] = None) -> PdfResult:
     """Extract the text layer of a local PDF. Blocking; never raises."""
@@ -341,8 +573,10 @@ def extract_pdf_text(path: Union[str, os.PathLike], limits: Optional[PdfLimits] 
             return PdfResult(PdfStatus.MALFORMED, reason="unreadable")
         if size > limits.max_file_bytes:
             result = PdfResult(PdfStatus.LIMIT_EXCEEDED, limit="file_size")
-        elif size == 0 or not is_pdf_file(path):
+        elif size == 0 or not _has_pdf_header(path):
             result = PdfResult(PdfStatus.MALFORMED, reason="not_a_pdf")
+        elif not worker_ready():
+            result = PdfResult(PdfStatus.SERVICE_UNAVAILABLE, reason="worker_self_test")
         else:
             result = _run_worker(path, limits)
     except Exception:  # noqa: BLE001 - contract: never raises

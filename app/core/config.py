@@ -173,6 +173,13 @@ class Settings(BaseSettings):
     PDF_MAX_STREAM_BYTES: int = 25 * 1024 * 1024
     # Fewer extracted characters than this counts as "no extractable text".
     PDF_MIN_TEXT_CHARS: int = 20
+    # Text and CSV uploads: the whole file is checked and decoded strictly
+    # (UTF-8, or UTF-16 with a BOM). Anything else is refused, not guessed at.
+    TEXT_MAX_FILE_BYTES: int = 25 * 1024 * 1024
+    # OFF by default: also accept legacy single-byte (Windows-1252) text files,
+    # under the same whole-file binary and embedded-PDF checks. While off, such
+    # files are answered "unsupported_content" and must be re-saved as UTF-8.
+    TEXT_LEGACY_CP1252_ENABLED: bool = False
 
     class Config:
         env_file = ".env"
