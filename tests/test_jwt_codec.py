@@ -41,37 +41,67 @@ from app.main import app
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 
-# A labelled test constant, not a secret. It is the key the vectors below were
-# minted with (raw/gen_jose_vectors.py in the evidence folder).
+# A labelled test constant, not a secret. It is the key the compatibility vectors
+# were minted with (raw/gen_jose_vectors.py in the evidence folder).
 VECTOR_KEY = "compat-vector-test-key-NOT-A-SECRET-0123456789abcdef0123456789abcdef"
 OTHER_KEY = "another-test-key-NOT-A-SECRET-" + "f" * 40
 
-# name -> (claims, token). Minted with python-jose 3.5.0, HS256, on 2026-12-06.
-JOSE_VECTORS = {
+# name -> (claims, SHA-256 of the compact serialization python-jose 3.5.0 minted
+# for those claims with VECTOR_KEY, HS256, on 2026-12-06).
+#
+# No minted serialization is stored in this file. Each one is rebuilt when the
+# tests are collected, from the claims above it, with the standard library only
+# (json + base64 + hmac; `_jose_vector`), and the rebuilt text must hash to the
+# recorded digest. So the string every compatibility test uses is proven to be,
+# byte for byte, what the old library produced, without a JWT library taking
+# part in building it and without that string living in the repository.
+JOSE_VECTOR_CLAIMS = {
     "access": (
         {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "role": "reviewer", "exp": 4102444800, "iat": 1796428800, "type": "access", "jti": "11111111-1111-4111-8111-111111111111"},
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwZjhmYWQ1Yi1kOWNiLTQ2OWYtYTE2NS03MDg2NzcyODk1MGUiLCJyb2xlIjoicmV2aWV3ZXIiLCJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTc5NjQyODgwMCwidHlwZSI6ImFjY2VzcyIsImp0aSI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9.4XuEWDl2kegEE11YXrl1Jaz-n7I1l6UCfkqnAyGPmoE",
+        "580ada7a391322e6177f879c35adab800e6c597cbc1ef92a0d775809cf6b6c3d",
     ),
     "refresh": (
         {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "role": "reviewer", "exp": 4102444800, "iat": 1796428800, "type": "refresh", "jti": "22222222-2222-4222-8222-222222222222"},
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwZjhmYWQ1Yi1kOWNiLTQ2OWYtYTE2NS03MDg2NzcyODk1MGUiLCJyb2xlIjoicmV2aWV3ZXIiLCJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTc5NjQyODgwMCwidHlwZSI6InJlZnJlc2giLCJqdGkiOiIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIifQ.PyXS6RMxa1rXkxCWdLBaTbrcAsWpeQM1WpqKd0s8nyw",
+        "90b9e47602493b855b60a1f6799ca625ff9366b0200f3e1491ba99d3ead99672",
     ),
     "password_reset": (
         {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "email": "user@example.com", "type": "password_reset", "jti": "33333333-3333-4333-8333-333333333333", "pwf": "abcdef0123456789", "exp": 4102444800},
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwZjhmYWQ1Yi1kOWNiLTQ2OWYtYTE2NS03MDg2NzcyODk1MGUiLCJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJ0eXBlIjoicGFzc3dvcmRfcmVzZXQiLCJqdGkiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJwd2YiOiJhYmNkZWYwMTIzNDU2Nzg5IiwiZXhwIjo0MTAyNDQ0ODAwfQ.hw3Br2S04sYyNafPEtZBigUUDqu8IjazAxNTGPtB8nk",
+        "8b417759d94ae95a9d6840deaa2f74e16c97e6aeb5b3f4e0951bee081b76c7b8",
     ),
     "email_verification": (
         {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "email": "user@example.com", "type": "email_verification", "jti": "44444444-4444-4444-8444-444444444444", "vfp": "0123456789abcdef", "exp": 4102444800},
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwZjhmYWQ1Yi1kOWNiLTQ2OWYtYTE2NS03MDg2NzcyODk1MGUiLCJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJ0eXBlIjoiZW1haWxfdmVyaWZpY2F0aW9uIiwianRpIjoiNDQ0NDQ0NDQtNDQ0NC00NDQ0LTg0NDQtNDQ0NDQ0NDQ0NDQ0IiwidmZwIjoiMDEyMzQ1Njc4OWFiY2RlZiIsImV4cCI6NDEwMjQ0NDgwMH0.tEGsiLflLkrZT4AMegUI_RRTHUoAzzKrJmLXXEEOaYM",
+        "4b4c65d52d1a73e4cdd5581479f1290435707956c278a76709f5b2b528552351",
     ),
     "oauth_state": (
         {"typ": "oauth_state", "nonce": "N-compat", "ru": "https://api.example.test/api/auth/callback/azure", "exp": 4102444800},
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0eXAiOiJvYXV0aF9zdGF0ZSIsIm5vbmNlIjoiTi1jb21wYXQiLCJydSI6Imh0dHBzOi8vYXBpLmV4YW1wbGUudGVzdC9hcGkvYXV0aC9jYWxsYmFjay9henVyZSIsImV4cCI6NDEwMjQ0NDgwMH0.0o2770m3ck4EmVK82MbKyrw8TTeduPBwg6WL0AWkHCA",
+        "8ae2657942a5460d1cf69eff19bb30952e484bd3c320e3d692bdcd91370fb938",
     ),
 }
-JOSE_EXPIRED_ACCESS = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwZjhmYWQ1Yi1kOWNiLTQ2OWYtYTE2NS03MDg2NzcyODk1MGUiLCJyb2xlIjoicmV2aWV3ZXIiLCJleHAiOjE1Nzc4MzY4MDAsImlhdCI6MTU3NzgzMzIwMCwidHlwZSI6ImFjY2VzcyIsImp0aSI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSJ9.ylvTANyLpFZFpZVnus5udx87Z-VGHsrJTEgycc1fheY"
+JOSE_EXPIRED_CLAIMS = (
+    {"sub": "0f8fad5b-d9cb-469f-a165-70867728950e", "role": "reviewer", "exp": 1577836800, "iat": 1577833200, "type": "access", "jti": "55555555-5555-4555-8555-555555555555"},
+    "500ff1066a36c388b22a68e377a7495b2e82977daa4957d75d7508d399105972",
 )
+
+
+def _jose_vector(claims, digest):
+    """The compact serialization for `claims`, rebuilt with the standard library
+    and checked against the digest of what python-jose minted."""
+    def b64(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    def seg(obj):
+        return b64(json.dumps(obj, separators=(",", ":")).encode())
+
+    signing_input = f"{seg({'alg': 'HS256', 'typ': 'JWT'})}.{seg(claims)}"
+    mac = hmac.new(VECTOR_KEY.encode(), signing_input.encode(), hashlib.sha256).digest()
+    rebuilt = f"{signing_input}.{b64(mac)}"
+    assert hashlib.sha256(rebuilt.encode()).hexdigest() == digest, "rebuilt vector differs from the python-jose original"
+    return rebuilt
+
+
+JOSE_VECTORS = {name: (claims, _jose_vector(claims, digest))
+                for name, (claims, digest) in JOSE_VECTOR_CLAIMS.items()}
+JOSE_EXPIRED_ACCESS = _jose_vector(*JOSE_EXPIRED_CLAIMS)
 
 
 # -- hand-rolled minting ---------------------------------------------------------
@@ -770,8 +800,7 @@ ISS = f"https://login.microsoftonline.com/{TID}/v2.0"
 KID = "codec-kid-1"
 
 
-def _rsa(bits=2048):
-    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+def _key_material(key):
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                             serialization.NoEncryption()).decode()
     jwk = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
@@ -779,11 +808,46 @@ def _rsa(bits=2048):
     return key, pem, jwk
 
 
+def _rsa():
+    return _key_material(rsa.generate_private_key(public_exponent=65537, key_size=2048))
+
+
 RSA_KEY, RSA_PEM, RSA_JWK = _rsa()
 _, OTHER_RSA_PEM, _ = _rsa()
-# A genuine 1024-bit pair: tokens for the "key too small" cases are signed with
-# THIS private key, so the only thing wrong with them is the key size.
-_, SMALL_RSA_PEM, SMALL_RSA_JWK = _rsa(1024)
+
+# The deliberately WEAK key for the "key too small" cases. Nothing generates a
+# weak key at run time: this is one fixed, published, throwaway 1024-bit RSA
+# pair written out as its two primes. It protects nothing, was created for this
+# file and must never be used outside it. It has to be a genuine pair, because
+# the tokens for those cases are signed with it, so that the ONLY thing wrong
+# with them is the size of the key (see the control test below).
+_WEAK_TEST_ONLY_P = int(
+    "f0d76f4b2634b04c0f326f0e57a9f8f2e855d8583521e1bc19c54462dbc269ba"
+    "fa077eb85c2161caaed493e2ff6293cb948397cdbb151a4794a0629df2419f77", 16)
+_WEAK_TEST_ONLY_Q = int(
+    "cabe9941cbcd47a011c07a9b52b49665d416c8bbdc67c78a7d1e36dacf2b7c6a"
+    "e5fc0d81dda4a37324a499a533204834e75a93fd6d91f9bf7635f9d784b732bb", 16)
+
+
+def _weak_test_only_pair():
+    p, q, e = _WEAK_TEST_ONLY_P, _WEAK_TEST_ONLY_Q, 65537
+    d = pow(e, -1, (p - 1) * (q - 1))
+    numbers = rsa.RSAPrivateNumbers(
+        p=p, q=q, d=d, dmp1=rsa.rsa_crt_dmp1(d, p), dmq1=rsa.rsa_crt_dmq1(d, q),
+        iqmp=rsa.rsa_crt_iqmp(p, q), public_numbers=rsa.RSAPublicNumbers(e=e, n=p * q))
+    return _key_material(numbers.private_key())
+
+
+SMALL_RSA_KEY, SMALL_RSA_PEM, SMALL_RSA_JWK = _weak_test_only_pair()
+
+
+def test_the_weak_fixture_really_is_a_1024_bit_key():
+    """The negative cases below mean nothing unless this key is what it claims."""
+    assert SMALL_RSA_KEY.key_size == 1024 < codec.MIN_RSA_KEY_BITS
+    assert RSA_KEY.key_size >= codec.MIN_RSA_KEY_BITS
+    with pytest.raises(JWTError, match="adequate size"):
+        codec._rsa_public_key(SMALL_RSA_JWK)
+    assert codec._rsa_public_key(RSA_JWK).key_size == 2048
 
 
 def _idc(**over):
