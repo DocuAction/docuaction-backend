@@ -1,4 +1,4 @@
-"""Regression tests for the backend defect review of 2026-12-06 (D-02).
+"""Regression tests for the backend defect review of 2026-12-06 (D-02, D-08).
 
 Every USPS response is CONTROLLED (httpx.MockTransport). No test calls USPS.
 """
@@ -11,6 +11,7 @@ import pytest
 
 from app.tefca_registry import usps_client as uc
 from app.tefca_registry.usps_client import USPSClient
+from app.tefca_registry.usps_quota import PostgresQuotaLimiter, QuotaDecision
 
 ADDRESS_OK = {"address": {"streetAddress": "123 N MAIN ST", "city": "SPRINGFIELD", "state": "VA",
                           "ZIPCode": "22150", "ZIPPlus4": "1234"},
@@ -94,3 +95,34 @@ def test_a_cancelled_call_on_a_closed_circuit_changes_nothing():
     asyncio.run(run())
     assert client.circuit.status == "closed" and client.circuit.consecutive_failures == 0
     assert client.circuit._half_open is False
+
+
+# -- D-08: `granted` that is not a boolean is no answer ---------------------------------------
+
+@pytest.mark.parametrize("value", [1, "true", "yes", [True], {"ok": True}, 0, "", None, 2.0])
+def test_a_granted_value_that_is_not_a_boolean_is_limiter_unavailable(value):
+    """Before the fix a truthy non-boolean was reported as `budget_used`: a
+    refusal either way, but the wrong reason, and it hid a broken store."""
+    class Store:
+        async def acquire(self, product, limit, window_s):
+            return {"granted": value, "used": 3, "blocked_s": 0.0, "oldest_leaves_s": 50.0}
+
+        async def block(self, product, seconds):
+            return None
+
+    limiter = PostgresQuotaLimiter("addresses", 60, store=Store(), clock=FakeClock())
+    decision = asyncio.run(limiter.acquire())
+    assert decision == QuotaDecision(False, "limiter_unavailable", 0.0)
+    snap = limiter.snapshot()
+    assert snap["decisions"]["budget_used"] == 0 and snap["decisions"]["granted"] == 0
+    assert snap["unavailable_reasons"]["other"] == 1 and snap["last_error"] == "TypeError"
+
+
+@pytest.mark.parametrize("value,state", [(True, "granted"), (False, "budget_used")])
+def test_a_boolean_granted_value_still_means_what_it_says(value, state):
+    class Store:
+        async def acquire(self, product, limit, window_s):
+            return {"granted": value, "used": 3, "blocked_s": 0.0, "oldest_leaves_s": 50.0}
+
+    limiter = PostgresQuotaLimiter("addresses", 60, store=Store(), clock=FakeClock())
+    assert asyncio.run(limiter.acquire()).state == state
