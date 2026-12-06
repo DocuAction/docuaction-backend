@@ -28,9 +28,13 @@ from app.main import app
 
 pytestmark = [pytest.mark.e2e, pytest.mark.regression]
 
-LIVE = bool(os.getenv("DEMO_EMAIL") and os.getenv("DEMO_PASSWORD"))
+# No default host: the live run needs an explicit DEMO_BASE_URL as well as the
+# credentials, so a stray DEMO_EMAIL can never point this test at a deployed
+# environment by accident.
+LIVE = bool(os.getenv("DEMO_EMAIL") and os.getenv("DEMO_PASSWORD")
+            and os.getenv("DEMO_BASE_URL"))
 needs_live = pytest.mark.skipif(
-    not LIVE, reason="live run needs DEMO_EMAIL and DEMO_PASSWORD")
+    not LIVE, reason="live run needs DEMO_EMAIL and DEMO_PASSWORD and an explicit DEMO_BASE_URL")
 
 # The same five NPIs the demo uses — the CORRECTED set. The originally supplied
 # identifiers did not belong to the hospitals named (three absent from NPPES and
@@ -285,7 +289,7 @@ class TestMondayWorkflow:
         from scripts.run_full_demo import BLOCKED, DemoRunner, FAIL
 
         runner = DemoRunner(
-            os.getenv("DEMO_BASE_URL", "https://docuaction-dev.azurewebsites.net"),
+            os.environ["DEMO_BASE_URL"],
             os.environ["DEMO_EMAIL"], os.environ["DEMO_PASSWORD"], 120.0)
         runner.run()
         counts = runner.counts()

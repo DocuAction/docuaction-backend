@@ -42,6 +42,14 @@ jobs:
         env:
           SECRET_KEY: ${{ github.sha }}${{ github.sha }}
           ALLOWED_HOSTS: '*'
+          # Network isolation (2026-12-06): record every non-loopback attempt these tests
+          # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
+          PYTHONPATH: scripts/ci
+          PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_RECORD_FILE: outbound-attempts-zap-import-verify.tsv
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-zap-import-verify.tsv
       - name: Generate the application's own spec offline (no DB, no network)
         run: |
           python - <<'PY'

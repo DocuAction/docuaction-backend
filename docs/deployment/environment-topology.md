@@ -177,7 +177,7 @@ all secret-bearing settings.
 | `TEFCA_ALERT_RECIPIENTS` | Comma-separated TEFCA alert recipients. | `security@agtbi.com` |
 | `ENABLE_QA_MONITOR` | Enables the TEFCA QA monitor job. | `true` |
 | `QA_MONITOR_INTERVAL_MIN` | QA monitor interval in minutes. | `60` |
-| `QA_BASE_URL` | Base URL the QA monitor probes. | `https://api-prod.docuaction.io` |
+| `QA_BASE_URL` | Base URL the QA readiness self-probe requests. Must be this environment's own API base URL. No default: when it and `API_PUBLIC_URL` are both empty the probe makes no request and is listed as not run. | this environment's own API host |
 
 ### 5.6 Bulletin & External Data
 
@@ -198,7 +198,7 @@ all secret-bearing settings.
 |----------|---------|-------------|
 | `APP_URL` | Primary application URL (frontend). | `https://app.docuaction.io` |
 | `APP_BASE_URL` | Base URL used for building app links. | `https://app.docuaction.io` |
-| `API_PUBLIC_URL` | Public base URL of the backend API. | `https://api-prod.docuaction.io` |
+| `API_PUBLIC_URL` | Public base URL of the backend API (this environment's own). | this environment's own API host |
 | `PUBLIC_BASE_URL` | Public base URL for generated/shared links. | `https://api-prod.docuaction.io` |
 
 ---
