@@ -1802,3 +1802,29 @@ def test_large_legacy_text_read_leaves_the_loop_responsive(tmp_path):
     assert len(gaps) >= 3
     # On the loop this read would be one gap as long as the whole read.
     assert max(gaps) < max(0.25, took * 0.5), (max(gaps), took)
+
+
+def test_docx_bytes_are_read_by_doc_extract(tmp_path):
+    docx = pytest.importorskip("docx")
+
+    document = docx.Document()
+    document.add_paragraph("First paragraph of the synthetic document.")
+    document.add_paragraph("")
+    table = document.add_table(rows=1, cols=2)
+    table.rows[0].cells[0].text = "left cell"
+    table.rows[0].cells[1].text = "right cell"
+    buffer = io.BytesIO()
+    document.save(buffer)
+    text = doc_extract.extract_text(buffer.getvalue(), "Report.DOCX")
+    assert text == "First paragraph of the synthetic document.\nleft cell | right cell"
+    assert doc_extract.extract_text_from_docx(buffer.getvalue()) == text
+
+
+def test_doc_extract_refers_to_no_undefined_name():
+    """Every function doc_extract.extract_text dispatches to exists in the module."""
+    tree = ast.parse((ROOT / "app" / "services" / "doc_extract.py").read_text(encoding="utf-8"))
+    defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    dispatcher = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "extract_text")
+    called = {n.func.id for n in ast.walk(dispatcher) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    module_level = {name for name in called if name.startswith(("extract_", "_decode"))}
+    assert module_level and module_level <= defined, module_level - defined

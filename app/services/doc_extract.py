@@ -29,6 +29,23 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
     return result.text
 
 
+def extract_text_from_docx(file_bytes: bytes) -> str:
+    """Extract text from a Word document (paragraphs, then table rows)."""
+    from docx import Document
+
+    doc = Document(io.BytesIO(file_bytes))
+    text_parts = []
+    for para in doc.paragraphs:
+        if para.text.strip():
+            text_parts.append(para.text)
+    for table in doc.tables:
+        for row in table.rows:
+            row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+            if row_text:
+                text_parts.append(row_text)
+    return "\n".join(text_parts)
+
+
 def _decode_text(file_bytes: bytes, as_csv: bool = False) -> str:
     """Decode a plain-text upload strictly. Content that is not text is refused."""
     from app.services.pdf_text import decode_text_strict
