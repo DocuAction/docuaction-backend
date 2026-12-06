@@ -23,7 +23,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from jose import jwt, JWTError
+from app.core.jwt_codec import JWTError
+from app.core.token_purpose import (
+    PASSWORD_RESET, TokenPurposeError, decode_for_purpose, mint,
+)
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -95,12 +98,12 @@ def _create_reset_token(user_id: str, email: str, password_hash: str = "",
     payload = {
         "sub": user_id,
         "email": email,
-        "type": "password_reset",
+        "type": PASSWORD_RESET,
         "jti": str(uuid.uuid4()),
         "pwf": _pw_fingerprint(password_hash),
         "exp": datetime.utcnow() + (expires or RESET_TOKEN_EXPIRE),
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return mint(payload, settings.SECRET_KEY, PASSWORD_RESET)
 
 
 def _validate_password(password: str) -> str:
@@ -222,14 +225,16 @@ async def reset_password(
 
     # Decode and validate token
     try:
-        payload = jwt.decode(data.token, settings.SECRET_KEY, algorithms=[ALGORITHM])
-
-        if payload.get("type") != "password_reset":
-            raise HTTPException(400, "Invalid reset token")
+        payload = decode_for_purpose(data.token, settings.SECRET_KEY, PASSWORD_RESET)
 
         user_id = payload.get("sub")
         email = payload.get("email")
 
+    except TokenPurposeError:
+        # A genuine token issued for another purpose. Same response as before;
+        # the attempt is now recorded like every other refused token.
+        await _log_reset_event(db, "unknown", ip, "invalid_token", "token purpose mismatch")
+        raise HTTPException(400, "Invalid reset token")
     except JWTError:
         await _log_reset_event(db, "unknown", ip, "invalid_token", "Token decode failed")
         raise HTTPException(400, "Invalid or expired reset token")

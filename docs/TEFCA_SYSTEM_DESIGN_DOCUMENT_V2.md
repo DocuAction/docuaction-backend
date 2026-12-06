@@ -175,7 +175,7 @@ Section 2 states design assumptions and methodology. Section 3 presents the arch
 | Key elements | `ROLE_HIERARCHY`, `create_token_pair`, `get_current_user`, `require_role`, `_enforce_account_state`, `_token_revoked` |
 | Endpoints | 9 authentication endpoints |
 | Tables | `users` |
-| Dependencies | `python-jose` (JWT), `bcrypt`, SQLAlchemy |
+| Dependencies | `PyJWT` (JWT, through `app/core/jwt_codec.py`; replaced `python-jose` on 2026-12-05), `bcrypt`, SQLAlchemy |
 | Configuration | `SECRET_KEY`, `AZURE_AD_*` |
 
 `require_role(minimum)` returns a dependency that compares numeric levels, admitting any role at or above the floor. It exposes `role_checker.minimum_role` so a route's effective gate can be asserted by tests without minting a token per role.
@@ -327,7 +327,7 @@ Isolation is non-negotiable and forms part of the control baseline: separate App
 | ORM | SQLAlchemy (async) |
 | Database driver | asyncpg |
 | Frontend | Next.js App Router, React, static export |
-| Authentication | JWT via `python-jose`; bcrypt password hashing |
+| Authentication | JWT via `PyJWT` (replaced `python-jose` on 2026-12-05); bcrypt password hashing |
 | Document generation | `python-docx`, `openpyxl` |
 | Name matching | Jaro-Winkler / Levenshtein similarity |
 | XML parsing | `defusedxml` for untrusted remote feeds |

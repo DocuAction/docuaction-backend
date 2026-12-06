@@ -357,7 +357,8 @@ async def test_each_jobs_link_returns_its_own_artifact_not_another_jobs_or_anoth
 # ── authorization and the not-there cases are unchanged ───────────────────────
 
 async def test_role_gates_ownership_and_expired_sessions_are_enforced_on_every_step(rolled_back_db, store):
-    from app.core.security import create_token
+    from app.core.config import settings
+    from app.core.token_purpose import ACCESS, mint
 
     db = rolled_back_db
     owner, owner_h = await _user(db, "qalead")
@@ -365,8 +366,9 @@ async def test_role_gates_ownership_and_expired_sessions_are_enforced_on_every_s
     _rev, reviewer_h = await _user(db, "reviewer")
     _con, contributor_h = await _user(db, "contributor")
     _pm, pm_h = await _user(db, "program_manager")
-    expired_h = {"Authorization": "Bearer " + create_token(
-        {"sub": str(owner.id), "role": "qalead", "type": "access"}, expires=timedelta(seconds=-60))}
+    expired_h = {"Authorization": "Bearer " + mint(
+        {"sub": str(owner.id), "role": "qalead",
+         "exp": datetime.utcnow() + timedelta(seconds=-60)}, settings.SECRET_KEY, ACCESS)}
     intake_id, _recs = await _seed(db, tag="A")
     body = {"intake_id": str(intake_id), "evidence_cutoff": CUTOFF_ISO, "format": "csv"}
     async with _client(db) as client:

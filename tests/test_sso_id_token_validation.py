@@ -14,7 +14,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwk, jwt
+import jwt  # PyJWT: raw minting of test tokens, deliberately not via the app codec
+from jwt.algorithms import RSAAlgorithm
 
 from app.api import azure_auth_routes as sso
 from app.core.database import get_db
@@ -30,9 +31,7 @@ def _keypair():
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption()).decode()
-    pub_pem = key.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-    pub = jwk.construct(pub_pem, "RS256").to_dict()
+    pub = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
     pub["kid"] = KID
     return pem, pub
 

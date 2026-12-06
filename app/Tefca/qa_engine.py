@@ -297,9 +297,13 @@ class PlatformReadinessCheck:
 
     def check_auth(self) -> Dict[str, Any]:
         try:
-            from app.core.security import create_token, decode_token
-            tok = create_token({"sub": "qa-selftest", "role": "viewer"})
-            payload = decode_token(tok)
+            from datetime import datetime, timedelta
+            from app.core.config import settings
+            from app.core.token_purpose import SELF_TEST, decode_for_purpose, mint
+            tok = mint({"sub": "qa-selftest", "role": "viewer",
+                        "exp": datetime.utcnow() + timedelta(minutes=1)},
+                       settings.SECRET_KEY, SELF_TEST)
+            payload = decode_for_purpose(tok, settings.SECRET_KEY, SELF_TEST)
             return {"name": "auth", "passed": payload.get("sub") == "qa-selftest", "detail": "JWT round-trip OK"}
         except Exception as e:
             return {"name": "auth", "passed": False, "detail": str(e)[:120]}
