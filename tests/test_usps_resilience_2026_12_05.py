@@ -123,7 +123,8 @@ def test_a_long_retry_after_is_not_waited_out_and_blocks_later_calls():
     assert client.slept == [] and calls["address"] == 1, "slept through a long Retry-After"
 
     second = _check(client)                                  # inside the hour USPS asked for
-    assert second.failure_kind == uc.FAILURE_QUOTA_DEFERRED
+    # S-11: a block USPS imposed is not our own budget being spent.
+    assert second.failure_kind == uc.FAILURE_RETRY_AFTER_BLOCK
     assert second.available is False and second.method == "usps_error"
     assert calls["address"] == 1, "called USPS again before its Retry-After"
 
@@ -241,7 +242,7 @@ def test_a_deferred_half_open_probe_frees_the_slot():
     client = _client(lambda r: _token_ok(), clock=clock, calls_per_hour=1)
     client.address_quota.block_for(10_000)
     client.circuit.opened_at = clock() - uc.CIRCUIT_COOLDOWN_S - 1   # cooldown over
-    assert _check(client).failure_kind == uc.FAILURE_QUOTA_DEFERRED
+    assert _check(client).failure_kind == uc.FAILURE_RETRY_AFTER_BLOCK      # S-11
     assert client.circuit._half_open is False, "the probe slot was left taken"
 
 
