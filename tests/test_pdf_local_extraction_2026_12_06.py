@@ -1828,3 +1828,92 @@ def test_doc_extract_refers_to_no_undefined_name():
     called = {n.func.id for n in ast.walk(dispatcher) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     module_level = {name for name in called if name.startswith(("extract_", "_decode"))}
     assert module_level and module_level <= defined, module_level - defined
+
+
+def test_ai_engine_extraction_runs_off_the_loop_and_carries_the_user(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    seen = {}
+
+    def _slow_extract(file_path, user_key=None):
+        seen.update(thread=threading.get_ident(), user_key=user_key, path=file_path)
+        time.sleep(0.6)
+        return {"text": " ".join(WORDS), "method": "text_extraction", "pages": 1, "word_count": len(WORDS)}
+
+    monkeypatch.setattr(document_processor, "extract_text", _slow_extract)
+
+    def _mask(text):
+        seen["masked"] = text
+        raise RuntimeError("stop after extraction")
+
+    monkeypatch.setattr(ai_engine, "mask_pii", _mask)
+
+    async def _main():
+        seen["loop"] = threading.get_ident()
+
+        async def _call():
+            try:
+                return await ai_engine.process_document(document_text="", action_type="summary",
+                                                        user_id="user-42", file_path=str(pdf))
+            except Exception:  # noqa: BLE001 - only the extraction step matters here
+                return None
+
+        return await _ticks_while(_call)
+
+    _, ticks = _run(_main())
+    assert seen["path"] == str(pdf) and seen["user_key"] == "user-42"
+    assert seen["thread"] != seen["loop"] and ticks >= 10
+    assert WORDS[0] in seen["masked"]
+
+
+def test_ai_engine_and_processor_pass_the_user_key_down_to_the_reader(tmp_path, monkeypatch):
+    keys = []
+    real = pdf_text.extract_pdf_text
+
+    def _spy(path, limits=None, *, user_key=None):
+        keys.append(user_key)
+        return real(path, limits, user_key=user_key)
+
+    monkeypatch.setattr(document_processor, "extract_pdf_text", _spy)
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    assert WORDS[0] in ai_engine._try_extract_text(str(pdf), "user-7")
+    disguised = tmp_path / "d.txt"
+    disguised.write_bytes(pdf.read_bytes())
+    assert document_processor.extract_text(str(disguised), "user-8")["status"] == "text_extracted"
+    assert document_processor.extract_text(str(pdf))["status"] == "text_extracted"
+    assert keys == ["user-7", "user-8", None]                     # None shares the capped "unattributed" key
+
+
+def test_ensure_document_text_runs_off_the_loop_with_the_document_owner(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    seen = {}
+
+    def _slow_extract(file_path, user_key=None):
+        seen.update(thread=threading.get_ident(), user_key=user_key)
+        time.sleep(0.6)
+        return {"text": " ".join(WORDS), "method": "text_extraction", "pages": 1, "word_count": len(WORDS)}
+
+    monkeypatch.setattr(document_processor, "extract_text", _slow_extract)
+    document = types.SimpleNamespace(id="doc-1", user_id="owner-9", file_path=str(pdf), content="")
+
+    async def _main():
+        seen["loop"] = threading.get_ident()
+        return await _ticks_while(lambda: document_processor.ensure_document_text(document))
+
+    text, ticks = _run(_main())
+    assert WORDS[0] in text
+    assert seen["user_key"] == "owner-9" and seen["thread"] != seen["loop"] and ticks >= 10
+
+
+def test_no_direct_blocking_extraction_call_remains_in_async_functions():
+    for name, blocking in (("ai_engine.py", "_try_extract_text"), ("document_processor.py", "extract_text")):
+        tree = ast.parse((ROOT / "app" / "services" / name).read_text(encoding="utf-8"))
+        for func in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)):
+            direct = [c for c in ast.walk(func) if isinstance(c, ast.Call)
+                      and isinstance(c.func, ast.Name) and c.func.id == blocking]
+            assert direct == [], f"{name}:{func.name} calls {blocking} on the event loop"

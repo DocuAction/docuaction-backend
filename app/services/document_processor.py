@@ -7,8 +7,10 @@ Document Text Extraction Service
 - TXT/CSV → direct read
 """
 import os
+import asyncio
 import logging
 from pathlib import Path
+from typing import Optional
 
 from app.services.pdf_text import (
     DocumentExtractionError, PdfStatus, extract_pdf_text, is_pdf_file, read_text_detailed, user_message,
@@ -19,20 +21,24 @@ logger = logging.getLogger("docuaction.document_processor")
 _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
 
 
-def extract_text(file_path: str) -> dict:
+def extract_text(file_path: str, user_key: Optional[str] = None) -> dict:
     """
     Extract text from any document type.
     Returns: {"text": str, "method": str, "pages": int, "word_count": int}
+
+    Blocking (a PDF is parsed in a child process; text is checked and decoded
+    in Python): from async code call it through asyncio.to_thread. `user_key`
+    is whose request this is, for the per-user parse cap.
     """
     ext = Path(file_path).suffix.lower()
 
     # A PDF by content is handled as a PDF whatever the file is called.
     if ext == ".pdf" or is_pdf_file(file_path):
-        return _extract_pdf(file_path)
+        return _extract_pdf(file_path, user_key)
     elif ext in (".docx", ".doc"):
         return _extract_docx(file_path)
     elif ext in _TEXT_SUFFIXES:
-        return _extract_text_file(file_path)
+        return _extract_text_file(file_path, user_key)
     elif ext in (".xlsx", ".xls"):
         return _extract_excel(file_path)
     elif ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp"):
@@ -41,13 +47,13 @@ def extract_text(file_path: str) -> dict:
         return {"text": "", "method": "unsupported", "pages": 0, "word_count": 0, "error": f"Unsupported format: {ext}"}
 
 
-def _extract_pdf(file_path: str) -> dict:
+def _extract_pdf(file_path: str, user_key: Optional[str] = None) -> dict:
     """Extract a PDF's text layer locally. Never sends the file anywhere.
 
     `status` is the PdfStatus value; `method` keeps the names callers knew
     (text_extraction, partial_extraction, failed).
     """
-    result = extract_pdf_text(file_path)
+    result = extract_pdf_text(file_path, user_key=user_key)
     pages = result.pages
 
     if result.ok:
@@ -89,11 +95,11 @@ def _extract_docx(file_path: str) -> dict:
         return {"text": "", "method": "failed", "pages": 0, "word_count": 0, "error": str(e)}
 
 
-def _extract_text_file(file_path: str) -> dict:
+def _extract_text_file(file_path: str, user_key: Optional[str] = None) -> dict:
     """Extract text from plain text files."""
     try:
         if is_pdf_file(file_path):
-            return _extract_pdf(file_path)
+            return _extract_pdf(file_path, user_key)
         text, decoding = read_text_detailed(file_path, as_csv=str(file_path).lower().endswith(".csv"))
         return {"text": text, "method": "direct_read", "pages": 1, "word_count": len(text.split()),
                 "encoding": decoding}
@@ -153,8 +159,9 @@ async def ensure_document_text(document, upload_dir: str = "./uploads") -> str:
         logger.warning(f"Document file not found for ID: {getattr(document, 'id', 'unknown')}")
         return existing_text or ""
 
-    # Extract text
-    result = extract_text(file_path)
+    # Extract text. Blocking work: off the event loop.
+    owner = getattr(document, "user_id", None)
+    result = await asyncio.to_thread(extract_text, file_path, str(owner) if owner else None)
 
     if result["text"]:
         logger.info(f"Extracted {result['word_count']} words via {result['method']} from {Path(file_path).name}")

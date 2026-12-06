@@ -127,9 +127,10 @@ Return ONLY valid JSON:
 # ═══════════════════════════════════════════════════════
 # OCR / TEXT EXTRACTION
 # ═══════════════════════════════════════════════════════
-def _try_extract_text(file_path: str) -> str:
+def _try_extract_text(file_path: str, user_key: Optional[str] = None) -> str:
     """
-    Extract text from a document file, locally.
+    Extract text from a document file, locally. Blocking: from async code
+    call it through asyncio.to_thread.
 
     PDFs are read only through the limited local extractor (via
     document_processor). A PDF, or any file that is not plain text, is never
@@ -139,7 +140,7 @@ def _try_extract_text(file_path: str) -> str:
 
     try:
         from app.services.document_processor import extract_text
-        result = extract_text(file_path)
+        result = extract_text(file_path, user_key)
         if result.get("text") and len(result["text"].split()) > 20:
             logger.info(f"Text extraction: {result['word_count']} words via {result['method']}")
             return result["text"]
@@ -223,7 +224,7 @@ async def process_document(
             # Try using provided file_path first
             extracted = ""
             if file_path:
-                extracted = _try_extract_text(file_path)
+                extracted = await asyncio.to_thread(_try_extract_text, file_path, user_id)
                 if extracted:
                     ocr_method = "file_path"
 
@@ -231,7 +232,7 @@ async def process_document(
             if not extracted and document_id:
                 found_path = _find_document_file(document_id)
                 if found_path:
-                    extracted = _try_extract_text(found_path)
+                    extracted = await asyncio.to_thread(_try_extract_text, found_path, user_id)
                     if extracted:
                         ocr_method = "document_search"
 
