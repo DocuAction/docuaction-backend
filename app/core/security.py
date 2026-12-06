@@ -2,6 +2,7 @@
 Enterprise IAM — Admin accounts get 24h tokens, unlimited access
 Admin emails: admin@docuaction.io, imran@docuaction.io, imran@agtbi.com
 """
+import re
 import uuid
 import bcrypt
 import logging
@@ -171,16 +172,35 @@ def create_token_pair(user_id, role, email=""):
         "expires_in": int((ACCESS_EXPIRE_ADMIN if is_admin else ACCESS_EXPIRE_NORMAL).total_seconds()),
     }
 
+#: Event code for a correctly signed bearer presented for the wrong purpose.
+PURPOSE_REJECTION_EVENT = "AUTH-PURPOSE-MISMATCH"
+_CORRELATION_ID_SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def _fixed_word(value, allowed):
+    """`value` if it is one of the fixed names in `allowed`, else 'unlisted'.
+    The returned word is the member of `allowed`, not the caller's object."""
+    for name in allowed:
+        if name == value:
+            return name
+    return "unlisted"
+
+
 def _log_purpose_rejection(exc):
-    """One line per rejected request. Fixed category names and the request's
-    correlation id only: never the token, its claims or the subject."""
+    """One line per rejected request: an event code, two fixed category names
+    and the request's correlation id. Never the bearer, its claims or the
+    subject. The category names are re-checked against the closed sets here, so
+    this line cannot carry a claim value even if a caller built the error from
+    one; the correlation id is cut to 64 characters of a safe alphabet."""
+    from app.core.token_purpose import PRESENTED_CATEGORIES, PURPOSES
     try:
         from app.core import request_context
-        cid = request_context.correlation_id()[:64]
+        cid = _CORRELATION_ID_SAFE.sub("", request_context.correlation_id())[:64]
     except Exception:  # noqa: BLE001 - logging must not change the outcome
         cid = ""
-    logger.warning("token rejected: purpose mismatch expected=%s presented=%s correlation_id=%s",
-                   exc.expected, exc.presented, cid)
+    logger.warning("%s expected=%s presented=%s correlation_id=%s", PURPOSE_REJECTION_EVENT,
+                   _fixed_word(getattr(exc, "expected", None), PURPOSES),
+                   _fixed_word(getattr(exc, "presented", None), sorted(PRESENTED_CATEGORIES)), cid)
 
 
 def decode_token(token):

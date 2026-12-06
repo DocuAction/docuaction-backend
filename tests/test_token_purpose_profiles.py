@@ -918,7 +918,7 @@ def iam_log(caplog):
     return caplog
 
 
-_REJECTION = re.compile(r"token rejected: purpose mismatch expected=(?P<expected>[a-z_]+) "
+_REJECTION = re.compile(r"AUTH-PURPOSE-MISMATCH expected=(?P<expected>[a-z_]+) "
                         r"presented=(?P<presented>[a-z_]+) correlation_id=(?P<cid>[A-Za-z0-9._:-]*)")
 
 

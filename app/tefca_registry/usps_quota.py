@@ -54,6 +54,35 @@ QUOTA_WINDOW_S = 3600.0
 PRODUCT_ADDRESSES = "addresses"
 PRODUCT_OAUTH = "oauth"
 
+#: What a log line may say about the product and about a failure. Both are fixed
+#: words chosen HERE: the value that reaches the logger is a literal from one of
+#: these tables, never the caller's string and never text from an exception.
+_LOG_PRODUCT = {PRODUCT_ADDRESSES: "addresses", PRODUCT_OAUTH: "oauth"}
+_LOG_ERROR_CLASSES = frozenset({
+    "TimeoutError", "CancelledError", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionResetError", "OSError", "RuntimeError", "KeyError", "TypeError", "ValueError",
+    "DBAPIError", "OperationalError", "InterfaceError", "ProgrammingError", "IntegrityError",
+    "InternalError", "QueryCanceledError", "LockNotAvailableError", "UndefinedTableError",
+    "PostgresError", "InterfaceWarning", "TooManyConnectionsError",
+    "CannotConnectNowError", "ConnectionDoesNotExistError",
+})
+
+
+def _log_product(product: Any) -> str:
+    """A fixed word for the product, or 'unlisted'."""
+    return _LOG_PRODUCT.get(product, "unlisted") if isinstance(product, str) else "unlisted"
+
+
+def _log_error_class(exc: BaseException) -> str:
+    """The exception's class name when it is on the list above, else 'unlisted'.
+    Returned from the table, so the logged word is one written in this file."""
+    name = type(exc).__name__
+    for known in _LOG_ERROR_CLASSES:
+        if known == name:
+            return known
+    return "unlisted"
+
+
 #: Decision states. Counts and states are all this module ever reports.
 STATE_GRANTED = "granted"
 STATE_BUDGET_USED = "budget_used"              # our own approved limit is spent
@@ -366,8 +395,12 @@ class PostgresQuotaLimiter:
         self._last_retry_in_s = 0.0
         reason = _unavailable_reason(exc)
         self._unavailable_reasons[reason] += 1
-        logger.warning("USPS shared quota unavailable — no USPS call will be made "
-                       "product=%s reason=%s error=%s", self.product, reason, self._last_error)
+        # Event USPS-QUOTA-UNAVAILABLE. Every argument is a fixed word: the
+        # product from _LOG_PRODUCT, the reason from _unavailable_reason's three
+        # values, the error class from _LOG_ERROR_CLASSES.
+        logger.warning("USPS-QUOTA-UNAVAILABLE no USPS call will be made "
+                       "product=%s reason=%s error_class=%s",
+                       _log_product(self.product), reason, _log_error_class(exc))
         return self._counters.note(QuotaDecision(False, STATE_UNAVAILABLE))
 
     async def acquire(self) -> QuotaDecision:
@@ -413,8 +446,9 @@ class PostgresQuotaLimiter:
             # This worker still honours the block (above). The others learn of
             # it from USPS, or fail closed if the limiter is still down.
             self._last_error = type(exc).__name__
-            logger.warning("USPS shared quota: Retry-After block not stored "
-                           "product=%s error=%s", self.product, self._last_error)
+            # Event USPS-QUOTA-BLOCK-NOT-STORED; fixed words only, as above.
+            logger.warning("USPS-QUOTA-BLOCK-NOT-STORED product=%s error_class=%s",
+                           _log_product(self.product), _log_error_class(exc))
 
     def snapshot(self) -> Dict[str, Any]:
         """As this worker last saw it. No database call: /health must stay a
