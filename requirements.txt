@@ -29,6 +29,13 @@ python-multipart==0.0.31
 # transitively and UNPINNED via azure-identity -> msal; this pin makes the version
 # that verifies every bearer token explicit. Only app/core/jwt_codec.py imports it.
 PyJWT[crypto]==2.15.1
+# Pinned explicitly, not left transitive (same reasoning as starlette above):
+# RS256 verification of the Entra ID token runs on this package through PyJWT's
+# `crypto` extra, which only asks for cryptography>=3.4.0. 50.0.2 is the version
+# a clean install of this file already resolved on 2026-12-05, so this makes the
+# existing install explicit and moves nothing. msal 1.39.0 (via azure-identity)
+# caps it below 51. No advisory against 50.0.2 in pip-audit or OSV on that date.
+cryptography==50.0.2
 passlib[bcrypt]==1.7.4
 httpx==0.27.2
 bcrypt==4.0.1
