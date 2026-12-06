@@ -46,7 +46,15 @@ Two further rules make the register fail closed (2026-12-06):
                change to the statement, or to a fragment it interpolates, makes
                the fingerprint differ and FAILS `validate` (exit 2) until the
                statement is re-reviewed and the register updated. Names imported
-               from other modules are outside the fingerprint.
+               from other modules are outside the fingerprint. A marker is
+               accepted only on a module-level assignment.
+
+  LIMITS       This script cannot tell who edited the register. A change that
+               alters a statement, its fingerprint and nothing else while the
+               entry still says "approved" passes; the control for that is
+               review of every change to the register and to this script.
+               pip_audit entries are not yet under the approval rule (the list
+               is empty), and a missing register file means "no exceptions".
 
 Usage:
   python scripts/ci/scanner_exceptions.py validate [--file F] [--today YYYY-MM-DD]
@@ -90,7 +98,10 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _UNASSIGNED = re.compile(r"to be assigned|tbd|unassigned|pending", re.I)
 EXIT_INVALID, EXIT_NOT_APPROVED = 2, 3
 _BANDIT_ID = re.compile(r"^BEX-(B\d{3})-\d{2,}$")
-_NOSEC = re.compile(r"#\s*nosec\b", re.I)
+#: At least as wide as Bandit's own pattern (`#\s*nosec:?\s*...`, no word
+#: boundary, any case): Bandit treats `# nosecx` or `#nosec_ok` as a blanket
+#: suppression, so the validator must see them too and reject them.
+_NOSEC = re.compile(r"#\s*nosec", re.I)
 #: The only accepted spelling: one rule, then the register id and a reason.
 _NOSEC_MARKER = re.compile(r"#\s*nosec (B\d{3})\s+# (BEX-B\d{3}-\d{2,}): \S.{9,}$")
 
@@ -261,7 +272,9 @@ def find_nosec_markers(root: Path) -> Tuple[List[Tuple[str, int, str, str]], Lis
 
 def _normalised(source: str, first: int, last: int) -> str:
     """Lines first..last of `source` without comments, blank lines or trailing
-    whitespace. String contents are untouched: whitespace inside SQL counts."""
+    whitespace. Text inside a string is otherwise kept as written (leading and
+    interior whitespace counts); a blank line or trailing spaces inside a
+    multi-line string are dropped like any other."""
     comments = collections.defaultdict(list)
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT:
@@ -323,7 +336,10 @@ def site_fingerprint(source: str, line: int) -> Tuple[str, str]:
     if targets and definitions.get(targets[0]) is best:
         symbol = targets[0]
     else:
-        symbol = f"{owner.name if owner is not None and owner is not best else '<module>'}:{type(best).__name__}"
+        # Only a module-level assignment can be an excepted site. Inside a
+        # function a fragment built on an earlier line would be outside the
+        # fingerprint, so such a marker is refused rather than half-covered.
+        raise ValueError("marker is not on a module-level assignment")
 
     parts = [("", _normalised(source, *_span(best)))]
     seen, queue = set(), [best]
@@ -355,7 +371,8 @@ def current_sites(root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
         try:
             symbol, fingerprint = site_fingerprint(sources[rel], line)
         except (SyntaxError, ValueError) as exc:
-            problems.append(f"{rel}:{line}: cannot fingerprint the marked statement ({type(exc).__name__})")
+            problems.append(f"{rel}:{line}: cannot fingerprint the marked statement ({exc}); only a "
+                            f"module-level assignment can carry a governed nosec marker")
             continue
         out.append({"path": rel, "line": line, "rule": rule, "id": ex_id,
                     "symbol": symbol, "fingerprint": fingerprint})

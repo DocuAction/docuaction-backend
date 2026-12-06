@@ -325,12 +325,20 @@ BUILT_IN_PLACE_ALLOWED = {
 }
 
 
+#: Already on the base commit and not touched by this change: a module template
+#: `.format`-ed with two module constants (no request value). Listed, not hidden;
+#: a whole-tree Semgrep run still reports it.
+ASSEMBLED_IN_FUNCTION_BEFORE_THIS_CHANGE = {
+    ("app/tefca_registry/rce/verification_coverage.py", "list_not_attempted"),
+}
+
+
 def _built_in_place(tree) -> int:
     def dynamic(node) -> bool:
         if isinstance(node, (ast.JoinedStr, ast.BinOp)):
             return True
         return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "format")
+                and node.func.attr in ("format", "join", "replace"))
     return sum(1 for n in ast.walk(tree)
                if isinstance(n, ast.Call) and n.args
                and getattr(n.func, "id", getattr(n.func, "attr", "")) == "text" and dynamic(n.args[0]))
@@ -343,12 +351,19 @@ def test_no_statement_is_built_in_place_in_the_restructured_modules(rel):
     assert _built_in_place(tree) <= BUILT_IN_PLACE_ALLOWED[rel]
     # and nothing inside a function assigns SQL by concatenation to a name later passed to text()
     for func in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        def assembled(value) -> bool:
+            # f-string, + / %, or a .join / .replace / .format call: text put together here
+            return isinstance(value, (ast.JoinedStr, ast.BinOp)) or (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr in ("join", "replace", "format"))
         built = {t.id for n in ast.walk(func) if isinstance(n, (ast.Assign, ast.AugAssign))
                  for t in (n.targets if isinstance(n, ast.Assign) else [n.target])
-                 if isinstance(t, ast.Name) and isinstance(n.value, (ast.JoinedStr, ast.BinOp))}
+                 if isinstance(t, ast.Name) and assembled(n.value)}
         passed = {n.args[0].id for n in ast.walk(func)
                   if isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Name)
                   and getattr(n.func, "id", getattr(n.func, "attr", "")) == "text"}
+        if (rel, func.name) in ASSEMBLED_IN_FUNCTION_BEFORE_THIS_CHANGE:
+            continue
         assert not (built & passed), f"{rel}:{func.name} builds {sorted(built & passed)} in place"
 
 

@@ -151,9 +151,16 @@ def _validate(reg, root):
     return se.main(["validate", "--file", str(reg), "--today", "2026-12-05", "--source-root", str(root)])
 
 
+def _recorded_day(reg):
+    """The day the committed entries were recorded: a fixed date, so these tests
+    do not turn red by themselves when an entry expires (the scan job owns that)."""
+    days = [e["recorded_on"] for e in json.loads(reg.read_text(encoding="utf-8")).get("bandit", [])]
+    return dt.date.fromisoformat(max(days)) if days else TODAY
+
+
 def test_committed_bandit_entries_match_the_inline_markers_exactly():
     reg = REPO / ".github/security-exceptions.json"
-    entries = se.load_bandit(reg, dt.datetime.now(dt.timezone.utc).date())
+    entries = se.load_bandit(reg, _recorded_day(reg))
     se.check_bandit_markers(entries, REPO / "app")          # raises on any drift, fingerprints included
     found, problems = se.find_nosec_markers(REPO / "app")
     assert problems == []
@@ -223,9 +230,10 @@ def test_the_validator_has_no_way_to_write_an_approval():
 def test_the_committed_register_passes_only_when_every_entry_is_approved(capsys):
     """Whatever the register's state, the exit code tells the truth about it."""
     reg = REPO / ".github/security-exceptions.json"
-    today = dt.datetime.now(dt.timezone.utc).date()
+    today = _recorded_day(reg)
     pending = se.unapproved(se.load_bandit(reg, today), today)
-    code = se.main(["validate", "--file", str(reg), "--source-root", str(REPO / "app")])
+    code = se.main(["validate", "--file", str(reg), "--today", today.isoformat(),
+                    "--source-root", str(REPO / "app")])
     assert code == (3 if pending else 0)
     capsys.readouterr()
 
@@ -308,7 +316,8 @@ def test_fingerprint_ignores_line_endings_and_trailing_whitespace():
 def test_fingerprints_command_lists_every_committed_site(capsys):
     assert se.main(["fingerprints", "--source-root", str(REPO / "app")]) == 0
     out = capsys.readouterr().out.splitlines()
-    entries = se.load_bandit(REPO / ".github/security-exceptions.json", dt.datetime.now(dt.timezone.utc).date())
+    reg = REPO / ".github/security-exceptions.json"
+    entries = se.load_bandit(reg, _recorded_day(reg))
     recorded = {(e["id"], s["symbol"], s["fingerprint"]) for e in entries for s in e["sites"]}
     printed = {(line.split()[0], line.split("symbol=")[1].split()[0], line.split("fingerprint=")[1]) for line in out}
     assert printed == recorded
@@ -317,6 +326,12 @@ def test_fingerprints_command_lists_every_committed_site(capsys):
 @pytest.mark.parametrize("body,needle", [
     ('Q = f"SELECT 1 FROM {T}"  # nosec\n', "nosec marker must read"),                       # bare: every rule
     ('Q = f"SELECT 1 FROM {T}"  # nosec B608\n', "nosec marker must read"),                  # no register id
+    ('Q = f"SELECT 1 FROM {T}"  # nosecx\n', "nosec marker must read"),                      # Bandit honours these
+    ('Q = f"SELECT 1 FROM {T}"  #nosec_ok\n', "nosec marker must read"),
+    ('Q = f"SELECT 1 FROM {T}"  # nosecB608\n', "nosec marker must read"),
+    ('Q = f"SELECT 1 FROM {T}"  # NoSec: B608\n', "nosec marker must read"),
+    ('def f(v):\n    q = f"SELECT 1 FROM {T} WHERE a={v}"  # nosec B608  # BEX-B608-01: constant table name only\n    return q\n',
+     "only a module-level assignment"),
     ('Q = f"SELECT 1 FROM {T}"  # nosec B608,B324  # BEX-B608-01: two rules at once\n', "nosec marker must read"),
     ('Q = f"SELECT 1 FROM {T}"  # nosec B608  # BEX-B608-09: constant table name only\n', "not in the register"),
     ('Q = f"SELECT 1 FROM {T}"  # nosec B324  # BEX-B608-01: constant table name only\n', "which covers B608"),
