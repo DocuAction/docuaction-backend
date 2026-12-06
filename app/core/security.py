@@ -6,7 +6,10 @@ import uuid
 import bcrypt
 import logging
 from datetime import datetime, timedelta
-from app.core.jwt_codec import JWTError, decode_hs256, encode_hs256
+from app.core.jwt_codec import JWTError
+from app.core.token_purpose import (
+    ACCESS, REFRESH, TokenPurposeError, decode_for_purpose, mint,
+)
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -124,17 +127,17 @@ def create_access_token(data, is_admin=False):
     expire = ACCESS_EXPIRE_ADMIN if is_admin else ACCESS_EXPIRE_NORMAL
     payload["exp"] = datetime.utcnow() + expire
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
-    payload["type"] = "access"
+    payload["type"] = ACCESS             # kept here for claim order; mint() stamps it again
     payload["jti"] = str(uuid.uuid4())
-    return encode_hs256(payload, settings.SECRET_KEY)
+    return mint(payload, settings.SECRET_KEY, ACCESS)
 
 def create_refresh_token(data):
     payload = data.copy()
     payload["exp"] = datetime.utcnow() + REFRESH_EXPIRE
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
-    payload["type"] = "refresh"
+    payload["type"] = REFRESH            # kept here for claim order; mint() stamps it again
     payload["jti"] = str(uuid.uuid4())
-    return encode_hs256(payload, settings.SECRET_KEY)
+    return mint(payload, settings.SECRET_KEY, REFRESH)
 
 
 def _token_revoked(user, payload) -> bool:
@@ -168,14 +171,26 @@ def create_token_pair(user_id, role, email=""):
         "expires_in": int((ACCESS_EXPIRE_ADMIN if is_admin else ACCESS_EXPIRE_NORMAL).total_seconds()),
     }
 
-def create_token(data, expires=None):
-    payload = data.copy()
-    payload["exp"] = datetime.utcnow() + (expires or ACCESS_EXPIRE_NORMAL)
-    return encode_hs256(payload, settings.SECRET_KEY)
+def _log_purpose_rejection(exc):
+    """One line per rejected request. Fixed category names and the request's
+    correlation id only: never the token, its claims or the subject."""
+    try:
+        from app.core import request_context
+        cid = request_context.correlation_id()[:64]
+    except Exception:  # noqa: BLE001 - logging must not change the outcome
+        cid = ""
+    logger.warning("token rejected: purpose mismatch expected=%s presented=%s correlation_id=%s",
+                   exc.expected, exc.presented, cid)
+
 
 def decode_token(token):
+    """Verify a bearer token. Only the access profile is accepted here; every
+    other purpose has its own verifier (see app/core/token_purpose.py)."""
     try:
-        return decode_hs256(token, settings.SECRET_KEY)
+        return decode_for_purpose(token, settings.SECRET_KEY, ACCESS)
+    except TokenPurposeError as exc:
+        _log_purpose_rejection(exc)
+        raise HTTPException(401, "Invalid or expired token")
     except JWTError:
         raise HTTPException(401, "Invalid or expired token")
 
@@ -333,9 +348,13 @@ async def _record_denied_access(db, request, exc, creds, *, resource_type: str,
 
 
 async def refresh_access_token(refresh_token, db):
-    payload = decode_token(refresh_token)
-    if payload.get("type") != "refresh":
+    try:
+        payload = decode_for_purpose(refresh_token, settings.SECRET_KEY, REFRESH)
+    except TokenPurposeError as exc:
+        _log_purpose_rejection(exc)
         raise HTTPException(400, "Not a refresh token")
+    except JWTError:
+        raise HTTPException(401, "Invalid or expired token")
     user_id = payload.get("sub")
     from app.models.database import User
     result = await db.execute(select(User).where(User.id == user_id))

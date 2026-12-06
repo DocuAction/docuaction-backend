@@ -44,9 +44,10 @@ import httpx
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from app.core.jwt_codec import (
-    JWTError, decode_hs256, decode_rs256_jwk, encode_hs256, unverified_claims,
+    JWTError, decode_rs256_jwk, unverified_claims,
     unverified_header,
 )
+from app.core.token_purpose import OAUTH_STATE, TokenPurposeError, decode_for_purpose, mint
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,22 +165,21 @@ def _make_state(redirect_uri: str, nonce: str = None) -> str:
     state's nonce is also sent to Microsoft as the OIDC nonce so the returned
     ID token can be tied to this sign-in attempt."""
     payload = {
-        "typ": "oauth_state",
+        "typ": OAUTH_STATE,
         "nonce": nonce or _secrets.token_urlsafe(16),
         "ru": redirect_uri,
         "exp": datetime.utcnow() + STATE_TTL,
     }
-    return encode_hs256(payload, settings.SECRET_KEY)
+    return mint(payload, settings.SECRET_KEY, OAUTH_STATE)
 
 
 def _check_state(state: str) -> dict:
     try:
-        payload = decode_hs256(state, settings.SECRET_KEY)
+        return decode_for_purpose(state, settings.SECRET_KEY, OAUTH_STATE)
+    except TokenPurposeError:
+        raise HTTPException(400, "Invalid SSO state.")
     except JWTError:
         raise HTTPException(400, "Invalid or expired SSO state.")
-    if payload.get("typ") != "oauth_state":
-        raise HTTPException(400, "Invalid SSO state.")
-    return payload
 
 
 class IdTokenError(Exception):
