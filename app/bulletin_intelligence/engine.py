@@ -4279,7 +4279,14 @@ async def approve_and_deliver(briefing_id: str) -> Dict[str, Any]:
     result = await deliver_briefing(agency, briefing.html_content, briefing.briefing_date)
     briefing.status = "delivered" if result.get("status") in ("delivered", "dry_run") else "error"
     briefing.approved_at = _now()
-    briefing.delivered_at = _now()
+    # A delivery time is recorded only when the e-mail went out. It used to be
+    # stamped whatever the send did, so a failed send was stored and shown as
+    # delivered (B-1, 2026-12-06). A dry run (no mail key) sends nothing, so it
+    # leaves the time unset too, as send_briefing_email does; the status stays
+    # "delivered", which here means live and viewable, not e-mailed. A time
+    # already there from an earlier send that did go out is kept.
+    if result.get("status") == "delivered":
+        briefing.delivered_at = _now()
 
     # Persist the updated status (best-effort)
     try:
