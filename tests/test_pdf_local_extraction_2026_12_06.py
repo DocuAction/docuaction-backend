@@ -1917,3 +1917,382 @@ def test_no_direct_blocking_extraction_call_remains_in_async_functions():
             direct = [c for c in ast.walk(func) if isinstance(c, ast.Call)
                       and isinstance(c.func, ast.Name) and c.func.id == blocking]
             assert direct == [], f"{name}:{func.name} calls {blocking} on the event loop"
+
+
+# ── the binary-control character classes ────────────────────────────────────
+
+def test_binary_control_classes_match_exactly_the_documented_code_points():
+    """Every one of the 256 byte values, and the same code points as characters."""
+    expected = set(range(0x00, 0x09)) | set(range(0x0E, 0x20)) | {0x7F}
+    assert set(pdf_text.BINARY_CODE_POINTS) == expected and len(expected) == 28
+    as_bytes = {v for v in range(256) if pdf_text._BINARY_BYTES.search(bytes([v]))}
+    as_chars = {v for v in range(256) if pdf_text._BINARY_CHARS.search(chr(v))}
+    assert as_bytes == expected
+    assert as_chars == expected
+    # The same code points, written out one by one, with no pattern involved.
+    listed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127}
+    assert listed == as_chars == as_bytes
+    # Tab, LF, VT, FF, CR and everything printable stay acceptable.
+    for allowed in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x41, 0x7E, 0x80, 0xA0, 0xFF):
+        assert allowed not in as_bytes
+    assert not pdf_text._BINARY_CHARS.search("caf\u00e9 \u20ac \u2013 line\n\ttab\x0c")
+    for pattern in (pdf_text._BINARY_BYTES.pattern, pdf_text._BINARY_CHARS.pattern):
+        text = pattern.decode("ascii") if isinstance(pattern, bytes) else pattern
+        assert text == r"[\x00-\x08\x0e-\x1f\x7f]"             # escapes, not raw control characters
+
+
+# ── the PDF-object test: same answers as before, linear time ────────────────
+
+# The pattern this replaced, kept here only to prove the answers did not change.
+_PREVIOUS_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+_PREVIOUS_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+
+OBJECT_SAMPLES = [
+    # positives
+    "1 0 obj", "12 0 obj\n<< >>", "x\n1 0 obj", "(3 0 obj)", "1\t0\r\nobj", "1   0   obj", "0000000001 00000 obj",
+    "%PDF-1.4\n1 0 obj\n<< >>\nendobj", "text. 7 0 obj<<", "1 0 obj1", "9 9 obj.", "a 1 0 obj", "é1 0 obj",
+    "1 0 obj",                                            # Unicode white space counts in text
+    # negatives
+    "", "obj", "0 obj", "1 0 object", "1 0 objx", "a1 0 obj", "x1 0 obj", "Z9 3 obj", "1 0obj", "10obj", "1 obj",
+    "1 0  ob j", "one 0 obj", "1 a obj", "1 0\nendobj", "Section 3 lists 4 objects.", "1 0 OBJ", "1.0 obj",
+    "the 3 obj", "1 0 objective", "12 34 56", "0 0 0 0 0", "   ", "0" * 50, "1 0 ob",
+]
+
+
+def test_object_test_gives_the_same_answer_as_the_pattern_it_replaced(tmp_path):
+    samples = list(OBJECT_SAMPLES)
+    samples.append(_text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes().decode("latin-1"))
+    samples.append(_ascii_pdf_source().decode("ascii"))
+    samples.extend(CP1252_SAMPLES.values())
+    samples.extend(blob.decode("latin-1") for blob in CP1252_NEGATIVES.values())
+    samples.extend("ordinary words. " * 50 + s for s in OBJECT_SAMPLES)
+    samples.extend(s + " trailing words" for s in OBJECT_SAMPLES)
+    positives = 0
+    for sample in samples:
+        expected = bool(_PREVIOUS_OBJECT.search(sample))
+        assert pdf_text._has_pdf_object(sample) is expected, sample[:60]
+        positives += expected
+        try:
+            data = sample.encode("ascii")
+        except UnicodeEncodeError:
+            data = sample.encode("latin-1", "ignore")
+        assert pdf_text._has_pdf_object(data) is bool(_PREVIOUS_OBJECT_BYTES.search(data)), sample[:60]
+    assert positives >= 30 and positives < len(samples) - 30       # both answers are exercised
+
+
+def test_object_test_answers_on_the_existing_positive_and_negative_files(tmp_path):
+    source = _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes()
+    assert pdf_text._bytes_contain_pdf(source) and pdf_text.looks_like_pdf_source(source.decode("latin-1"))
+    assert pdf_text._bytes_contain_pdf(_ascii_pdf_source())
+    assert pdf_text._bytes_contain_pdf(b"An ordinary line of text.\n" * 4000 + _ascii_pdf_source())
+    for text in ("Files in this format begin with the marker %PDF- followed by a version number. " * 5,
+                 "Section 3 lists 4 objects. The %PDF- prefix is described in the annex. " * 5):
+        assert not pdf_text.looks_like_pdf_source(text) and not pdf_text._bytes_contain_pdf(text.encode("ascii"))
+    for sample in CP1252_SAMPLES.values():
+        assert not pdf_text._bytes_contain_pdf(sample.encode("cp1252"))
+
+
+PATHOLOGICAL = {
+    "digits": lambda n: "0" * n,
+    "space_then_digits": lambda n: " " + "0" * n,
+    "digit_space_pairs": lambda n: "0 " * (n // 2),
+    "digit_then_long_space_runs": lambda n: ("0" + " " * 999) * (n // 1000),
+    "number_number_number": lambda n: ("12 34 56\n") * (n // 9),
+    "number_space_number_space": lambda n: "1 2 " * (n // 4) + "ob",
+    "almost_objects": lambda n: "a1 0 obj" * (n // 8),
+    "half_objects": lambda n: "0 obj " * (n // 6),
+    "obj_only": lambda n: "obj" * (n // 3),
+    "white_space": lambda n: " \t\r\n" * (n // 4),
+    "digits_tabs": lambda n: "0\t" * (n // 2) + "x",
+    "punctuated_digits": lambda n: "-0" * (n // 2),
+    "separators_before_digit_runs": lambda n: (" " + "7" * 4095) * (n // 4096),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
+def test_object_test_is_linear_on_pathological_input(name):
+    """Four megabytes built to make a backtracking matcher work hard must be
+    answered in well under a second, as text and as bytes, and four times the
+    input must not cost anything like sixteen times the time."""
+    import time
+
+    def _timed(size):
+        body = PATHOLOGICAL[name](size)
+        # Marker, keyword and trailer are all present, so the object test
+        # itself has to go over the input; the keyword sits after the runs.
+        text = "%PDF- " + body + " x obj %%EOF"
+        data = text.encode("ascii")
+        best = None
+        for _ in range(3):
+            started = time.perf_counter()
+            a = pdf_text.looks_like_pdf_source(text)
+            b = pdf_text._bytes_contain_pdf(data)
+            elapsed = time.perf_counter() - started
+            best = elapsed if best is None else min(best, elapsed)
+        assert a is False and b is False
+        return best
+
+    small = _timed(1_000_000)
+    large = _timed(4_000_000)
+    assert large < 1.0, (name, large)
+    assert large < max(small, 0.005) * 10, (name, small, large)     # linear would be about 4x
+
+
+def test_whole_text_reader_is_fast_on_pathological_digit_and_space_runs(tmp_path):
+    import time
+
+    f = tmp_path / "runs.txt"
+    f.write_bytes(b"notes on %PDF- " + b"0 " * 1_500_000 + b"0" * 1_000_000 + b" " * 1_000_000 + b"x obj %%EOF")
+    started = time.perf_counter()
+    text = _run(document_extractor.extract_text(str(f), "txt"))
+    assert time.perf_counter() - started < 1.0
+    assert text.startswith("notes on %PDF- 0 0 ")                  # odd, but text: read, not refused
+    # The same runs ending in a real object definition are PDF syntax, and are refused as quickly.
+    f.write_bytes(b"notes on %PDF- " + b"0 " * 1_500_000 + b"0" * 1_000_000 + b" " * 1_000_000 + b"obj %%EOF")
+    started = time.perf_counter()
+    assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("build", [
+    lambda n: "1 " + " " * n + "obj",                              # one number, then a huge white-space run
+    lambda n: "7" * n + " 0 obj",                                  # a huge number: a real match, found at once
+    lambda n: "1 " + "9" * n + "  obj",
+    lambda n: "a" + "5" * n + " 0 obj",                            # huge number glued to a letter: no match
+    lambda n: ("a1 0 obj " * (n // 9)),                            # many near-misses
+    lambda n: ("1 0 object " * (n // 11)),
+])
+def test_object_test_handles_long_runs_next_to_the_keyword_quickly(build):
+    import time
+
+    text = "%PDF- " + build(3_000_000) + " %%EOF"
+    started = time.perf_counter()
+    as_text = pdf_text.looks_like_pdf_source(text)
+    as_bytes = pdf_text._bytes_contain_pdf(text.encode("ascii"))
+    assert time.perf_counter() - started < 2.0
+    assert as_text is as_bytes is bool(_PREVIOUS_OBJECT.search(text[:200] + text[-200:]) or
+                                       _PREVIOUS_OBJECT.search(text))
+
+
+def test_object_pattern_is_not_run_without_the_keyword(monkeypatch):
+    class _Never:
+        def search(self, value):
+            raise AssertionError("pattern run on content that cannot contain an object definition")
+
+    monkeypatch.setattr(pdf_text, "_PDF_OBJECT_REVERSED", _Never())
+    monkeypatch.setattr(pdf_text, "_PDF_OBJECT_REVERSED_BYTES", _Never())
+    assert pdf_text.looks_like_pdf_source("%PDF- " + "0 " * 1000 + "%%EOF") is False
+    assert pdf_text._bytes_contain_pdf(b"%PDF- " + b"0 " * 1000 + b"%%EOF") is False
+
+
+def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
+    """Every compiled pattern in pdf_text, pinned so that adding or changing
+    one is a deliberate act. The only patterns with open-ended repeats are
+    the reversed object pattern (keyword-anchored, see its comment) and one
+    run of a single class with nothing after it."""
+    src = (ROOT / "app" / "services" / "pdf_text.py").read_text(encoding="utf-8")
+    patterns = sorted(re.findall(r're\.compile\(rb?"((?:[^"\\]|\\.)*)"\)', src))
+    assert len(patterns) == src.count("re.compile(")
+    assert patterns == sorted([
+        r"[\x00-\x08\x0e-\x1f\x7f]", r"[\x00-\x08\x0e-\x1f\x7f]",
+        r"[\x81\x8d\x8f\x90\x9d]",
+        r"[\x80-\xff]{5,}",
+        r"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}",
+        r"^[a-z0-9_]{1,64}$",
+        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2",   # fixed-length alternatives
+        r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
+        r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
+    ])
+    open_ended = [p for p in patterns if re.search(r"(?<!\\)[+*]", p)]
+    assert all(p.startswith("(?<![A-Za-z])jbo") for p in open_ended) and len(open_ended) == 2
+    assert "_PDF_OBJECT = " not in src and "_PDF_OBJECT_BYTES" not in src
+
+
+# ── mixed or damaged UTF-8 is not Windows-1252 ──────────────────────────────
+
+_ASCII_BODY = ("plain ascii words here " * 40).encode("ascii")
+_FR = "résumé département été reçu à Noël "
+
+MIXED_OR_DAMAGED_UTF8 = {
+    "lone_lead_byte_after_a_lower_case_letter": _ASCII_BODY + b"caf\xc3 " + _ASCII_BODY,
+    "lone_lead_byte_then_punctuation": _ASCII_BODY + b"caf\xc3( " + _ASCII_BODY,
+    "half_utf8_half_cp1252": _FR.encode("utf-8") * 20 + _FR.encode("cp1252") * 20,
+    "quarter_utf8": _FR.encode("utf-8") * 10 + _FR.encode("cp1252") * 30,
+    "tenth_utf8": _FR.encode("utf-8") * 4 + _FR.encode("cp1252") * 36,
+    "one_utf8_character_in_cp1252_text": _FR.encode("cp1252") * 30 + "café".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_curly_quote_in_cp1252_text": _FR.encode("cp1252") * 30 + "it’s".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_euro_in_cp1252_text": _FR.encode("cp1252") * 30 + "12 €".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_with_one_byte_cut_out": (_FR * 30).encode("utf-8").replace(b"\xc3\xa9", b"\xc3", 1),
+    "utf8_cut_off_mid_character_then_more_text": (_FR * 5).encode("utf-8")[:2] + b" " + _ASCII_BODY,
+}
+
+GENUINE_CP1252_EDGE_CASES = {
+    # shapes that look most like UTF-8 and are nevertheless genuine Windows-1252
+    "accent_then_ascii": "café au lait, déjà vu, naïve, façade. " * 10,
+    "french_quotes_with_no_break_space": "Il a dit « c’est cité » puis « ARRÊTÉ ». " * 10,
+    "german_quotes_after_sharp_s": "Sie sagte: “Viel Spaß” und Übung macht den Meister. Größe.\n" * 10,
+    "portuguese_capitals": "Banco de SÃO PAULO, CÂMARA municipal, Ângulo e Água. " * 10,
+    "all_capitals": "RÉSUMÉ DU DÉPARTEMENT – À NOËL, FAÇADE, ÜBER STRASSE.\n" * 10,
+}
+
+
+@pytest.mark.parametrize("name", sorted(MIXED_OR_DAMAGED_UTF8))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, declared):
+    data = MIXED_OR_DAMAGED_UTF8[name]
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")
+    f = tmp_path / f"mixed.{declared}"
+    f.write_bytes(data)
+    assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
+    with pytest.raises(DocumentExtractionError):
+        doc_extract.extract_text(data, f"mixed.{declared}")
+
+
+@pytest.mark.parametrize("name", sorted(GENUINE_CP1252_EDGE_CASES))
+def test_genuine_windows_1252_that_resembles_utf8_is_still_read(name):
+    text = GENUINE_CP1252_EDGE_CASES[name]
+    assert pdf_text.decode_text_detailed(text.encode("cp1252")) == (text, "cp1252")
+
+
+def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is_not_the_rule():
+    """Every accented Windows-1252 letter from 0xC2 to 0xF4 is also a UTF-8
+    lead byte, and in real text it is followed by ASCII. "A lead byte followed
+    by a non-continuation byte" therefore describes genuine text, and as a
+    rule it would refuse every sample here; the count is asserted so the
+    trade-off stays visible."""
+    lead_then_other = re.compile(rb"[\xc2-\xf4](?![\x80-\xbf])")
+    refused_by_literal_rule = 0
+    for name, text in CP1252_SAMPLES.items():
+        data = text.encode("cp1252")
+        assert pdf_text.decode_text_detailed(data) == (text, "cp1252"), name
+        refused_by_literal_rule += bool(lead_then_other.search(data))
+    assert refused_by_literal_rule == len(CP1252_SAMPLES) == 6
+
+
+def test_known_limit_a_cut_off_character_at_the_start_of_a_word_cannot_be_told_from_real_text():
+    """0xC3 followed by ASCII at the start of a word is, byte for byte, the
+    Portuguese capital A-tilde. It is read; this test records that on purpose."""
+    genuine = "Ângulo reto em SÃO PAULO. ".encode("cp1252") * 5
+    cut_off = _ASCII_BODY + b" \xc3gua fresca " + _ASCII_BODY      # "Agua" with A-acute, second byte lost
+    assert pdf_text.decode_text_detailed(genuine)[1] == "cp1252"
+    assert pdf_text.decode_text_detailed(cut_off)[1] == "cp1252"
+
+
+# ── Word and Excel files: off the loop, and bounded when expanded ───────────
+
+def _zip_with(path, entries, compress=True):
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED) as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+    return path
+
+
+@pytest.mark.parametrize("declared", ["docx", "xlsx"])
+def test_office_archive_that_expands_past_the_limit_is_refused_before_reading(tmp_path, monkeypatch, declared):
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1_000_000, raising=False)
+    assert pdf_text.office_max_expanded_bytes() == 4_000_000
+    # A few kilobytes on disk, five megabytes when expanded, spread over entries.
+    bomb = _zip_with(tmp_path / f"big.{declared}", [(f"word/part{i}.xml", b"\0" * 1_000_000) for i in range(5)])
+    assert bomb.stat().st_size < 50_000
+
+    def _reader(path):
+        raise AssertionError("the reader must not open an archive that is over the limit")
+
+    monkeypatch.setattr(document_extractor, "_read_docx", _reader)
+    monkeypatch.setattr(document_extractor, "_read_xlsx", _reader)
+    error = _refused(bomb, declared)
+    assert (error.status, error.limit, error.http_status, error.code) == (
+        PdfStatus.LIMIT_EXCEEDED, "expanded_size", 413, "DOCUMENT_LIMIT_EXCEEDED")
+    assert error.details() == {"limit": "expanded_size", "limit_value": 4_000_000, "limit_unit": "bytes",
+                               "file_type_group": "office"}
+
+
+def test_office_archive_within_the_limit_is_read(tmp_path):
+    docx = pytest.importorskip("docx")
+
+    document = docx.Document()
+    document.add_paragraph("A synthetic paragraph for the reader, long enough to count as text.")
+    path = tmp_path / "ok.docx"
+    document.save(str(path))
+    pdf_text.check_office_archive(path)                            # no error
+    assert "synthetic paragraph" in _run(document_extractor.extract_text(str(path), "docx"))
+
+
+def test_office_check_limit_is_the_upload_setting_times_a_named_factor(tmp_path, monkeypatch):
+    assert pdf_text.OFFICE_MAX_EXPANSION_FACTOR == 4
+    assert pdf_text.office_max_expanded_bytes() == 4 * pdf_text.max_bytes_for("office")
+    archive = _zip_with(tmp_path / "a.docx", [("a.xml", b"x" * 3000)])
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1000, raising=False)
+    pdf_text.check_office_archive(archive)                         # 3000 <= 4000
+    archive = _zip_with(tmp_path / "b.docx", [("a.xml", b"x" * 2500), ("b.xml", b"x" * 2500)])
+    with pytest.raises(DocumentExtractionError) as exc:
+        pdf_text.check_office_archive(archive)
+    assert exc.value.limit == "expanded_size"
+    not_a_zip = tmp_path / "legacy.doc"
+    not_a_zip.write_bytes(b"\xd0\xcf\x11\xe0 legacy")
+    pdf_text.check_office_archive(not_a_zip)                       # left to the reader, as before
+
+
+@pytest.mark.parametrize("declared, reader", [("docx", "_read_docx"), ("xlsx", "_read_xlsx")])
+def test_word_and_excel_reads_do_not_block_the_event_loop(tmp_path, monkeypatch, declared, reader):
+    import threading
+    import time
+
+    f = _zip_with(tmp_path / f"a.{declared}", [("content.xml", b"<x/>")])
+    where = {}
+
+    def _slow(path):
+        where["thread"] = threading.get_ident()
+        time.sleep(0.6)
+        return "text from the stand-in reader, long enough to be returned"
+
+    monkeypatch.setattr(document_extractor, reader, _slow)
+
+    async def _main():
+        where["loop"] = threading.get_ident()
+        return await _ticks_while(lambda: document_extractor.extract_text(str(f), declared))
+
+    text, ticks = _run(_main())
+    assert text.startswith("text from the stand-in reader")
+    assert where["thread"] != where["loop"] and ticks >= 10
+
+
+def test_http_expanded_size_refusal_carries_the_limit(http2, tmp_path, monkeypatch):
+    data = _zip_with(tmp_path / "big.docx", [(f"word/p{i}.xml", b"\0" * 300_000) for i in range(5)]).read_bytes()
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 200_000, raising=False)
+    assert len(data) < 200_000
+    response = _post(http2, "big.docx", data)
+    body = response.json()
+    assert response.status_code == 413, response.text
+    assert (body["code"], body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
+        "DOCUMENT_LIMIT_EXCEEDED", "expanded_size", 800_000, "bytes", "office")
+    assert http2.model_calls == []
+
+
+# ── a busy reader is never passed off silently as "no text" ─────────────────
+
+@pytest.mark.parametrize("status", ["user_busy", "reader_busy", "service_unavailable"])
+def test_callers_that_return_empty_text_say_so_when_the_reader_was_not_available(tmp_path, monkeypatch, caplog, status):
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    monkeypatch.setattr(document_processor, "extract_pdf_text",
+                        lambda path, limits=None, *, user_key=None: pdf_text.PdfResult(PdfStatus(status)))
+    with caplog.at_level("WARNING"):
+        assert ai_engine._try_extract_text(str(pdf), "user-1") == ""
+        document = types.SimpleNamespace(id="d", user_id="user-1", file_path=str(pdf), content="")
+        assert _run(document_processor.ensure_document_text(document)) == ""
+    warnings = [r.getMessage() for r in caplog.records if "NOT ATTEMPTED" in r.getMessage()]
+    assert len(warnings) == 2 and all(status in message for message in warnings)
+    # The processor's own result is not silent: it carries the status and the fixed sentence.
+    result = document_processor.extract_text(str(pdf), "user-1")
+    assert result["status"] == status and result["text"] == "" and result["error"] == pdf_text.USER_MESSAGES[PdfStatus(status)]
+
+
+def test_routes_answer_user_busy_as_a_typed_error_not_as_empty_text():
+    for relative in ("app/api/routes.py", "app/api/wow_routes.py", "app/api/healthcare_claims_routes.py"):
+        src = (ROOT / relative).read_text(encoding="utf-8")
+        for block in re.findall(r"await extract_text\(.*?except Exception as e:", src, flags=re.S):
+            assert "except DocumentExtractionError as e:" in block
+            assert "return extraction_error_response(e, document_id=doc.id)" in block

@@ -144,7 +144,11 @@ def _try_extract_text(file_path: str, user_key: Optional[str] = None) -> str:
         if result.get("text") and len(result["text"].split()) > 20:
             logger.info(f"Text extraction: {result['word_count']} words via {result['method']}")
             return result["text"]
-        if result.get("status"):
+        if result.get("status") in ("user_busy", "reader_busy", "service_unavailable"):
+            # Not a statement about the document: the reader could not take
+            # it now. Said loudly, because the caller only receives "".
+            logger.warning(f"Text extraction NOT ATTEMPTED (reader not available): {result['status']}")
+        elif result.get("status"):
             logger.info(f"Text extraction outcome: {result['status']}")
     except ImportError:
         logger.warning("document_processor not available, using basic extraction")

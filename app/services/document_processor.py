@@ -166,5 +166,9 @@ async def ensure_document_text(document, upload_dir: str = "./uploads") -> str:
     if result["text"]:
         logger.info(f"Extracted {result['word_count']} words via {result['method']} from {Path(file_path).name}")
         return result["text"]
+    if result.get("status") in ("user_busy", "reader_busy", "service_unavailable"):
+        # Not a statement about the document: the reader could not take it
+        # now. Said loudly, because the caller only receives the old text.
+        logger.warning(f"Text extraction NOT ATTEMPTED (reader not available): {result['status']}")
 
     return existing_text or ""

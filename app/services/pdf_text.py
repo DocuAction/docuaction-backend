@@ -177,6 +177,9 @@ class DocumentExtractionError(Exception):
             if self.limit == "file_size":
                 group = self.group or "other"
                 out.update(limit_value=_GROUP_LIMIT[group](), limit_unit="bytes", file_type_group=group)
+            elif self.limit == "expanded_size":
+                out.update(limit_value=office_max_expanded_bytes(), limit_unit="bytes",
+                           file_type_group=self.group or "office")
             elif self.limit == "pages":
                 out.update(limit_value=current_limits().max_pages, limit_unit="pages")
             elif self.limit == "time":
@@ -254,18 +257,49 @@ def _has_pdf_header(path: Union[str, os.PathLike]) -> bool:
 
 
 _PDF_STRUCTURE = ("endobj", "startxref", "%%EOF")
-_PDF_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
 # C0 controls other than tab, LF, VT, FF, CR, plus DEL. Text files do not
 # contain them; compressed or binary data almost always does.
+# Both classes are written as raw strings with explicit escapes, so the
+# pattern text itself says which code points are meant: 0x00-0x08, 0x0E-0x1F
+# and 0x7F. BINARY_CODE_POINTS is the same set, spelled out, for the tests.
+BINARY_CODE_POINTS = frozenset(range(0x00, 0x09)) | frozenset(range(0x0E, 0x20)) | frozenset({0x7F})
 _BINARY_BYTES = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
-_BINARY_CHARS = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
-_PDF_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+_BINARY_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+
+
+# An object definition is "<number> <white space> <number> <white space> obj",
+# the first number not glued to a letter or digit before it and "obj" not
+# followed by a letter. It is looked for in the REVERSED content, where the
+# pattern begins with the literal keyword:
+#
+#   * a match attempt can only begin where "jbo" occurs, so runs of digits or
+#     white space elsewhere in the input are never examined at all;
+#   * from there the four classes (white space, digits, white space, digits)
+#     alternate and never overlap, so each attempt reads forward once;
+#   * attempts begin at different keywords and stop at the first character
+#     that fits no class, so no part of the input is read by more than a
+#     constant number of attempts.
+#
+# Time is therefore linear in the length of the input, whatever it contains.
+_PDF_OBJECT_REVERSED = re.compile(r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])")
+_PDF_OBJECT_REVERSED_BYTES = re.compile(rb"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])")
+
+
+def _has_pdf_object(value) -> bool:
+    """True when `value` (str or bytes) contains an object definition."""
+    if isinstance(value, str):
+        if "obj" not in value:
+            return False
+        return _PDF_OBJECT_REVERSED.search(value[::-1]) is not None
+    if b"obj" not in value:
+        return False
+    return _PDF_OBJECT_REVERSED_BYTES.search(value[::-1]) is not None
 
 
 def _bytes_contain_pdf(data: bytes) -> bool:
     """The same test as looks_like_pdf_source, on the raw bytes, so that no
     choice of text encoding can hide file syntax from it."""
-    if _PDF_MAGIC not in data or not _PDF_OBJECT_BYTES.search(data):
+    if _PDF_MAGIC not in data or not _has_pdf_object(data):
         return False
     return any(token.encode("ascii") in data for token in _PDF_STRUCTURE)
 
@@ -279,7 +313,7 @@ def looks_like_pdf_source(text: object) -> bool:
     """
     if not isinstance(text, str) or "%PDF-" not in text:
         return False
-    if not _PDF_OBJECT.search(text):
+    if not _has_pdf_object(text):
         return False
     return any(token in text for token in _PDF_STRUCTURE)
 
@@ -322,6 +356,39 @@ _GROUP_LIMIT = {
     "image": _upload_cap,
     "other": _upload_cap,
 }
+
+
+# DOCX and XLSX are zip archives. The sum of the sizes their entries expand
+# to is checked before anything is read, so a small upload cannot expand
+# without bound. The ceiling is this multiple of the upload limit.
+OFFICE_MAX_EXPANSION_FACTOR = 4
+
+
+def office_max_expanded_bytes() -> int:
+    return _upload_cap() * OFFICE_MAX_EXPANSION_FACTOR
+
+
+def check_office_archive(path: Union[str, os.PathLike]) -> None:
+    """Raise DocumentExtractionError(limit_exceeded, expanded_size) when the
+    entries of a DOCX/XLSX archive declare more uncompressed data than
+    allowed. A file that is not a zip archive (legacy .doc/.xls, or damaged)
+    is left to the reader, as before."""
+    import zipfile
+
+    try:
+        if os.path.getsize(path) > _upload_cap():
+            raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group="office")
+        if not zipfile.is_zipfile(path):
+            return
+        with zipfile.ZipFile(path) as archive:
+            total = 0
+            limit = office_max_expanded_bytes()
+            for info in archive.infolist():
+                total += max(int(info.file_size), 0)
+                if total > limit:
+                    raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "expanded_size", group="office")
+    except (OSError, zipfile.BadZipFile):
+        return
 
 
 def file_type_group(file_type: Optional[str], head: bytes = b"") -> str:
@@ -374,6 +441,14 @@ CP1252_MIN_ASCII_TEXT_RATIO = 0.60  # share of bytes that are printable ASCII, t
 CP1252_MIN_TEXTLIKE_HIGH = 0.90     # share of high characters that are letters or the symbols above
 CP1252_MIN_LETTERS_IN_WORDS = 0.80  # share of high letters that touch another letter
 CP1252_MAX_UTF8_SHAPED = 0.50       # share of high bytes inside valid UTF-8 sequences
+# UTF-8 encodings of the characters Western-European text actually uses:
+# U+00A0-U+00FF (accented letters, symbols), general punctuation U+2010-U+203A
+# (curly quotes, dashes, ellipsis, bullet), the euro sign and the trade mark
+# sign. Read as Windows-1252 these byte pairs and triples are "A-tilde" or
+# "A-circumflex" followed by a symbol, or "a-circumflex, euro, symbol":
+# combinations genuine Windows-1252 text does not contain. One occurrence
+# means the content is UTF-8 (whole, mixed or damaged), not Windows-1252.
+_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2")
 
 
 def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
@@ -406,6 +481,12 @@ def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
         return None
     if any(len(set(run.group())) > 1 for run in _HIGH_RUN.finditer(data)):
         return None
+    # Mixed or damaged UTF-8 is not Windows-1252: reading it as such would
+    # return wrong characters. (A lone UTF-8 lead byte cannot be used as the
+    # test by itself: every accented Windows-1252 letter IS a UTF-8 lead byte
+    # followed by ASCII, so that rule would refuse all genuine text.)
+    if _UTF8_WESTERN.search(data):
+        return None
     utf8_shaped = sum(len(m.group()) for m in _UTF8_SEQUENCE.finditer(data))
     if utf8_shaped > high * CP1252_MAX_UTF8_SHAPED:
         return None
@@ -421,6 +502,11 @@ def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
         if ch in _CP1252_TEXT_SYMBOLS:
             textlike += 1
         elif ch.isalpha():
+            # An accented CAPITAL directly after a lower-case letter is the
+            # shape a cut-off UTF-8 character takes ("caf" + 0xC3), not a
+            # shape words have.
+            if ch.isupper() and i > 0 and text[i - 1].islower():
+                return None
             textlike += 1
             letters += 1
             if (i > 0 and text[i - 1].isalpha()) or (i < last and text[i + 1].isalpha()):
