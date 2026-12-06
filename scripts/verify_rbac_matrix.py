@@ -24,7 +24,9 @@ import sys
 import urllib.error
 import urllib.request
 
-DEFAULT_BASE = "https://docuaction-dev.azurewebsites.net"
+# No default host: the target must be named with --base-url or DOCUACTION_BASE_URL.
+# A default would let a run with no arguments reach a deployed environment.
+DEFAULT_BASE = None
 
 ACCOUNTS = [
     ("viewer",   "viewer@docuaction.io",   "DOCUACTION_PW_VIEWER"),
@@ -99,6 +101,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default=os.environ.get("DOCUACTION_BASE_URL", DEFAULT_BASE))
     args = ap.parse_args()
+    if not args.base_url:
+        ap.error("--base-url (or DOCUACTION_BASE_URL) is required: this script has no default host")
     base = args.base_url.rstrip("/")
 
     print("Environment: %s\n" % base)

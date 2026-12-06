@@ -34,7 +34,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DEFAULT_BASE_URL = "https://docuaction-dev.azurewebsites.net"
+# No default host: the target must be named with --base-url or DOCUACTION_BASE_URL.
+# A default would let a run with no arguments reach a deployed environment.
+DEFAULT_BASE_URL = None
 
 # admin@ is reset LAST — see the module docstring (session termination).
 ACCOUNTS = [
@@ -165,7 +167,7 @@ def write_credentials_file(path: str, base_url: str, rows: list, shared: bool = 
 def main() -> int:
     p = argparse.ArgumentParser(description="Reset QA test-account passwords to unique random values.")
     p.add_argument("--base-url", default=os.environ.get("DOCUACTION_BASE_URL", DEFAULT_BASE_URL),
-                   help="API base URL (default: %s)" % DEFAULT_BASE_URL)
+                   help="API base URL (required; or set DOCUACTION_BASE_URL; no default host)")
     p.add_argument("--output", default=OUTPUT_FILE, help="Credential file path (default: docs/QA_CREDENTIALS.md)")
     p.add_argument("--dry-run", action="store_true", help="Show what would happen; change nothing.")
     p.add_argument("--yes", action="store_true", help="Skip the confirmation prompt.")
@@ -179,6 +181,8 @@ def main() -> int:
                    help="Same as --shared-password, but read the value from this environment "
                         "variable so it stays out of argv and shell history.")
     args = p.parse_args()
+    if not args.base_url:
+        p.error("--base-url (or DOCUACTION_BASE_URL) is required: this script has no default host")
 
     shared = args.shared_password
     if args.shared_password_env:

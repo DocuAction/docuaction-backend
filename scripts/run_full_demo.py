@@ -741,12 +741,15 @@ class DemoRunner:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url",
-                        default=os.getenv("DEMO_BASE_URL",
-                                          "https://docuaction-dev.azurewebsites.net"))
+                        default=os.getenv("DEMO_BASE_URL"),
+                        help="Target environment (required; or set DEMO_BASE_URL). "
+                             "There is no default host.")
     parser.add_argument("--environment", default="Development")
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--out", default="docs/DEMO_VERIFICATION_REPORT.md")
     args = parser.parse_args()
+    if not args.base_url:
+        parser.error("--base-url (or DEMO_BASE_URL) is required: this script has no default host")
 
     runner = DemoRunner(args.base_url,
                         os.getenv("DEMO_EMAIL", ""),

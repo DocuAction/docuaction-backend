@@ -1,8 +1,11 @@
 """pytest plugin: RECORD every attempt to reach a non-loopback address; REFUSE the
 project's own deployed environments.
 
-Loaded only by the db-full-suite job (`-p pytest_outbound_recorder` with scripts/ci on
-PYTHONPATH). Once the whole suite runs against a real database, code paths that used to
+Loaded by every CI job that runs tests (`-p pytest_outbound_recorder`, or PYTEST_ADDOPTS,
+with scripts/ci on PYTHONPATH), and imported by scripts/ci/uvicorn_recorded.py so the
+live server process the journey job starts is measured too (the module needs only the
+standard library; the two pytest hooks at the bottom are inert outside pytest).
+Once the whole suite runs against a real database, code paths that used to
 be skipped execute, and some of them may call a third-party service (NPPES, OIG, SAM,
 USPS, news feeds) from the CI runner. This plugin answers "did any test try?" with
 evidence rather than by reading logs: it wraps socket.getaddrinfo and
@@ -17,7 +20,16 @@ host names under OUTBOUND_BLOCK_SUFFIXES - the project's own deployed environmen
 test job must never reach DEV or Production, whatever a default in application code
 says: run 47615120308 recorded tests/test_rbac_roles.py::test_qalead_can_access_qa_endpoints
 resolving and connecting to api-prod.docuaction.io:443 through the QA readiness probe,
-whose base URL defaults to Production when QA_BASE_URL is unset.
+whose base URL defaulted to Production when QA_BASE_URL was unset.
+
+Second mode, DEFAULT OFF: OUTBOUND_REFUSE_NON_LOOPBACK=1 refuses EVERY non-loopback
+target - name resolution raises socket.gaierror and a connect to a non-loopback address
+raises ConnectionRefusedError - recorded as "REFUSED". It is for the day the tests that
+still call the public federal sources (NPPES, OIG, SAM) run from fixtures instead; until
+then turning it on would fail those tests, so no workflow sets it.
+
+OUTBOUND_RECORD_LABEL names the process in the first column when no test is running
+(the live server uses "(uvicorn server process)").
 """
 from __future__ import annotations
 
@@ -38,7 +50,10 @@ def _blocked(host) -> bool:
         host = host.decode("ascii", "replace")
     name = str(host or "").lower().rstrip(".")
     return any(name == s or name.endswith("." + s) for s in _BLOCK_SUFFIXES)
-_current = {"nodeid": "(outside a test)"}
+
+
+_REFUSE_ALL = os.environ.get("OUTBOUND_REFUSE_NON_LOOPBACK", "").strip().lower() in ("1", "true", "yes", "on")
+_current = {"nodeid": os.environ.get("OUTBOUND_RECORD_LABEL", "(outside a test)")}
 _seen: set = set()
 
 
@@ -80,18 +95,29 @@ def _getaddrinfo(host, port, *args, **kwargs):
     if _blocked(host):
         _record("BLOCKED", host, port)
         raise socket.gaierror(socket.EAI_NONAME, "refused by pytest_outbound_recorder: project environment host")
+    if _REFUSE_ALL and not _is_local(host):
+        _record("REFUSED", host, port)
+        raise socket.gaierror(socket.EAI_NONAME, "refused by pytest_outbound_recorder: non-loopback name (OUTBOUND_REFUSE_NON_LOOPBACK)")
     _record("resolve", host, port)
     return _real_getaddrinfo(host, port, *args, **kwargs)
 
 
+def _refuse_connect(address) -> None:
+    if _REFUSE_ALL and not _is_local(address[0]):
+        _record("REFUSED", address[0], address[1])
+        raise ConnectionRefusedError("refused by pytest_outbound_recorder: non-loopback address (OUTBOUND_REFUSE_NON_LOOPBACK)")
+
+
 def _connect(self, address, *args, **kwargs):
     if isinstance(address, tuple) and len(address) >= 2:
+        _refuse_connect(address)
         _record("connect", address[0], address[1])
     return _real_connect(self, address, *args, **kwargs)
 
 
 def _connect_ex(self, address, *args, **kwargs):
     if isinstance(address, tuple) and len(address) >= 2:
+        _refuse_connect(address)
         _record("connect", address[0], address[1])
     return _real_connect_ex(self, address, *args, **kwargs)
 
