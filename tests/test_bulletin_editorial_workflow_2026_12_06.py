@@ -370,9 +370,8 @@ def test_approve_records_error_when_the_mail_provider_refuses(
 
 
 @needs_open_routes
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT B-1 (2026-12-06): approve_and_deliver stamps delivered_at even when "
-    "the send failed and status is 'error'. Reported, not fixed here."))
+# DEFECT B-1 (2026-12-06), fixed the same day: approve_and_deliver stamped
+# delivered_at even when the send failed and the status was 'error'.
 def test_a_failed_approve_does_not_claim_a_delivery_time(client, bulletin_state, monkeypatch):
     engine = bulletin_state
     monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")

@@ -258,6 +258,8 @@ jobs:
             tests/test_iqvia_flg07_db_2026_11_30.py \
             tests/test_api_contract_fixes_2026_11_13.py \
             tests/test_disposition_save_verification_2026_12_05.py \
+            tests/test_bulletin_store_db_2026_12_06.py \
+            tests/test_bulletin_scheduler_single_run_2026_12_06.py \
             -v --tb=short -rs --junitxml=isolation-results.xml
       - name: Fail if any isolation test skip is not explicitly permitted
         # Replaces a case-sensitive `grep 'No database reachable'` that let

@@ -31,9 +31,10 @@ APScheduler skip the whole day):
      one per day per reason so a persistent failure doesn't spam the inbox.
 """
 import os
+import hashlib
 import logging
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -67,6 +68,167 @@ ALERT_FROM = os.getenv("BULLETIN_ALERT_FROM", "intelligence@docuaction.io")
 
 # De-dupe alerts: at most one email per (date, reason) so a stuck day doesn't spam.
 _alerted = set()
+
+
+# ── One delivery per agency per Eastern date (2026-12-06) ────────────────────
+# Everything that asks "which day is this delivery for?" or "has today's been
+# done?" goes through the helpers below. The day is always the America/New_York
+# date. The container's own clock is not used: on a UTC container the local date
+# is already tomorrow from 19:00/20:00 ET, and the old check, which compared a
+# local-date prefix, then found no briefing for "today" every evening.
+
+def et_date(value):
+    """The Eastern date of an instant, or None if `value` is not a time.
+
+    Accepts an aware datetime, a naive one (taken as UTC, which is how the
+    engine stamps `generated_at`), or an ISO-8601 string.
+    """
+    if value is None or value == "":
+        return None
+    if not hasattr(value, "astimezone"):
+        try:
+            value = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ET).date()
+
+
+def et_day_bounds_utc(day):
+    """[start, end) of an Eastern calendar day, in UTC. 23 or 25 hours long on
+    the two days the clocks change."""
+    start = datetime(day.year, day.month, day.day, tzinfo=ET)
+    nxt = day + timedelta(days=1)
+    end = datetime(nxt.year, nxt.month, nxt.day, tzinfo=ET)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def single_run_key(kind: str, agency_id: str, day) -> int:
+    """Advisory-lock key for one kind of scheduled run, agency and Eastern date.
+    A signed 64-bit integer, as PostgreSQL's advisory locks take."""
+    name = f"bulletin-scheduler:{kind}:{agency_id}:{day.isoformat()}"
+    return int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8],
+                          "big", signed=True)
+
+
+async def _try_lock(key: int):
+    """The connection holding the lock, or None if another instance holds it.
+    Raises when the database cannot be asked."""
+    from app.bulletin_intelligence import bulletin_store
+    return await bulletin_store.acquire_run_lock(key)
+
+
+async def _unlock(conn, key: int) -> None:
+    if conn is None:
+        return
+    try:
+        from app.bulletin_intelligence import bulletin_store
+        await bulletin_store.release_run_lock(conn, key)
+    except Exception as e:  # never let a release problem fail a finished run
+        logger.warning(f"single-run lock release failed: {e}")
+
+
+async def _scheduled_delivery_done(agency_id: str, day, *, include_briefings: bool) -> bool:
+    """Whether today's scheduled delivery has already been dealt with, read from
+    the database. Raises when the database cannot be asked.
+
+    A claim row for the date means a scheduler has already reached the send,
+    whatever came of it (a failed or unconfirmed send is not repeated
+    automatically). For the catch-up, a stored briefing generated on that
+    Eastern date also counts, as it always did; that also covers a delivery made
+    earlier in the day by an image that predates the claim.
+    """
+    from app.bulletin_intelligence import bulletin_store
+    if await bulletin_store.scheduled_delivery_claim(agency_id, day.isoformat()):
+        return True
+    if include_briefings:
+        start, end = et_day_bounds_utc(day)
+        return await bulletin_store.briefing_generated_between(agency_id, start, end)
+    return False
+
+
+async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
+                         lookback_hours: int, catch_up: bool = False) -> dict:
+    """Run one scheduled cycle, at most once across every process.
+
+    Two layers, both in the database:
+      1. an advisory lock for (kind, agency, Eastern date), held for the whole
+         run including retries, so a second scheduler does not also generate;
+      2. inside the cycle, a delivery claim, so at most one e-mail goes out.
+
+    WHEN THE DATABASE CANNOT BE ASKED (lock or read fails). This is a business
+    choice, recorded here so it is not rediscovered by accident:
+      * a scheduled fire (00:01 ET, Sunday preview) FAILS OPEN: it runs and
+        sends as it did before these guards existed, and alerts. A fault in the
+        guard must not cost the morning bulletin.
+      * the catch-up (start-up and hourly watchdog) FAILS CLOSED: it does
+        nothing and alerts. It exists to repair a missed delivery, and without
+        the database it cannot know whether one was missed.
+    """
+    kind = "delivery" if auto_deliver else "preview"
+    today = et_date(datetime.now(ET))
+    key = single_run_key(kind, agency_id, today)
+    conn = None
+    try:
+        conn = await _try_lock(key)
+        if conn is None:
+            logger.info(f"{label}: another instance is running {kind} for {agency_id} "
+                        f"({today}) - leaving it")
+            return {"agency_id": agency_id, "status": "already_running"}
+    except Exception as e:
+        conn = None
+        if catch_up:
+            await _guard_alert(agency_id, label, today, catch_up=True, detail=f"lock: {e}")
+            return {"agency_id": agency_id, "status": "skipped_guard_unavailable"}
+        await _guard_alert(agency_id, label, today, catch_up=False, detail=f"lock: {e}")
+
+    try:
+        if auto_deliver:
+            try:
+                done = await _scheduled_delivery_done(agency_id, today,
+                                                      include_briefings=catch_up)
+            except Exception as e:
+                if catch_up:
+                    await _guard_alert(agency_id, label, today, catch_up=True,
+                                       detail=f"read: {e}")
+                    return {"agency_id": agency_id, "status": "skipped_guard_unavailable"}
+                await _guard_alert(agency_id, label, today, catch_up=False,
+                                   detail=f"read: {e}")
+                done = False
+            if done:
+                logger.info(f"{label}: delivery for {agency_id} on {today} is already "
+                            f"recorded - nothing to do")
+                return {"agency_id": agency_id, "status": "already_done"}
+        return await _run_cycle_with_retry(
+            agency_id, label=label, auto_deliver=auto_deliver,
+            lookback_hours=lookback_hours,
+            scheduled_slot=today.isoformat() if auto_deliver else None,
+            send_if_claim_unavailable=not catch_up)
+    finally:
+        await _unlock(conn, key)
+
+
+async def _guard_alert(agency_id: str, label: str, day, *, catch_up: bool,
+                       detail: str) -> None:
+    if catch_up:
+        subject = f"[DocuAction] Bulletin catch-up HELD — {agency_id} ({day})"
+        body = (f"The {label} for {agency_id} on {day} (ET) did not run because the "
+                f"database could not confirm whether today's bulletin was already sent.\n\n"
+                f"Detail: {detail}\n\n"
+                f"Nothing was generated or e-mailed by the catch-up. Check today's "
+                f"delivery; if it is missing, run it by hand: POST /api/v1/bulletin/run/"
+                f"{agency_id}?auto_deliver=true")
+        key = f"single-run:catch-up:{agency_id}"
+    else:
+        subject = f"[DocuAction] Bulletin ran WITHOUT its single-run guard — {agency_id} ({day})"
+        body = (f"The {label} for {agency_id} on {day} (ET) ran, but the database could "
+                f"not provide the single-run lock or delivery claim.\n\n"
+                f"Detail: {detail}\n\n"
+                f"The run went ahead so that the bulletin was not missed. If a second "
+                f"instance was running at the same time, a second copy may have been sent.")
+        key = f"single-run:unguarded:{agency_id}"
+    await send_alert(subject=subject, body=body, reason_key=key)
 
 
 # ── Alerting ────────────────────────────────────────────────────────────────
@@ -108,7 +270,9 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
 
 # ── Cycle runner with retry + alert ──────────────────────────────────────────
 async def _run_cycle_with_retry(agency_id: str, *, label: str,
-                                 auto_deliver: bool, lookback_hours: int) -> dict:
+                                 auto_deliver: bool, lookback_hours: int,
+                                 scheduled_slot=None,
+                                 send_if_claim_unavailable: bool = False) -> dict:
     """Run a daily cycle with retries; alert ALERT_EMAIL if it ultimately fails.
 
     A run counts as failed if it raises, returns an explicit error, or comes back
@@ -127,11 +291,12 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
         try:
             logger.info(f"{label}: {agency.name} attempt {attempt}/{MAX_CYCLE_ATTEMPTS} "
                         f"(deliver={auto_deliver}, lookback={lookback_hours}h)")
-            result = await run_daily_cycle(
-                agency_id=agency_id,
-                auto_deliver=auto_deliver,
-                lookback_hours=lookback_hours,
-            )
+            kwargs = dict(agency_id=agency_id, auto_deliver=auto_deliver,
+                          lookback_hours=lookback_hours)
+            if scheduled_slot:
+                kwargs.update(scheduled_slot=scheduled_slot,
+                              send_if_claim_unavailable=send_if_claim_unavailable)
+            result = await run_daily_cycle(**kwargs)
 
             if result.get("status") == "already_running":
                 logger.info(f"{label}: cycle already running for {agency_id} — leaving it")
@@ -144,12 +309,45 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
             elif count < MIN_VALID_ARTICLES:
                 last_error = f"briefing produced 0 articles (result={result})"
                 logger.error(f"{label}: attempt {attempt} — {last_error}")
-            elif auto_deliver and result.get("status") == "error":
-                # Briefing was built but the email send failed — that's still a
-                # missed morning bulletin, so retry/alert rather than call it done.
-                last_error = f"delivery failed: {result.get('delivery')}"
+            elif auto_deliver and _delivery_status(result) == "error":
+                # The briefing was built and is live, but the e-mail did not go
+                # out. This branch used to test result["status"], which the
+                # cycle always sets to "delivered", so a failed send was neither
+                # retried nor alerted. It is NOT retried here either: a retry
+                # rebuilds the whole briefing, and a send that timed out may in
+                # fact have been accepted. A person decides, with one call.
+                delivery = result.get("delivery") or {}
+                last_error = f"delivery failed: {delivery.get('error') or 'send refused'}"
                 logger.error(f"{label}: attempt {attempt} — {last_error}")
+                briefing_id = result.get("briefing_id")
+                await send_alert(
+                    subject=(f"[DocuAction] Bulletin built but NOT e-mailed — "
+                             f"{agency.short_name} ({label})"),
+                    body=(
+                        f"The {label} cycle for {agency.name} built briefing {briefing_id}, "
+                        f"which is live, but the e-mail send failed.\n\n"
+                        f"Time (ET): {datetime.now(ET).strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                        f"Error: {last_error}\n\n"
+                        f"The scheduler will NOT send it again by itself, because a failed "
+                        f"send cannot always be told from an accepted one. To send it: "
+                        f"POST /api/v1/bulletin/send/{agency_id}/{briefing_id}"
+                    ),
+                    reason_key=f"send-failed:{agency_id}",
+                )
+                return result
+            elif auto_deliver and _delivery_status(result) == "skipped_claim_unavailable":
+                await _guard_alert(agency_id, label, et_date(datetime.now(ET)), catch_up=True,
+                                   detail=f"delivery claim unavailable; briefing "
+                                          f"{result.get('briefing_id')} is live, not e-mailed")
+                return result
+            elif _delivery_status(result) == "skipped_duplicate":
+                logger.info(f"{label}: today's delivery for {agency_id} was already claimed "
+                            f"by another instance — nothing sent")
+                return result
             else:
+                if (result.get("delivery") or {}).get("claim") == "unavailable":
+                    await _guard_alert(agency_id, label, et_date(datetime.now(ET)),
+                                       catch_up=False, detail="delivery claim unavailable")
                 # Report what delivery actually addressed, not the config list —
                 # since the recipients table took over, those can differ.
                 delivery = result.get("delivery") or {}
@@ -183,23 +381,27 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
     return {"error": last_error or "cycle failed"}
 
 
+def _delivery_status(result: dict) -> str:
+    return str((result.get("delivery") or {}).get("status") or "")
+
+
 # ── Delivery entry points (called by APScheduler jobs) ───────────────────────
 async def run_weekday_delivery(agency_id: str):
     """Tue–Sat 1 AM ET — run and deliver the last-24h briefing."""
-    await _run_cycle_with_retry(agency_id, label="weekday delivery",
-                                auto_deliver=True, lookback_hours=24)
+    await _run_scheduled(agency_id, label="weekday delivery",
+                         auto_deliver=True, lookback_hours=24)
 
 
 async def run_monday_delivery(agency_id: str):
     """Monday 1 AM ET — deliver Friday + Sat + Sun combined (72h lookback)."""
-    await _run_cycle_with_retry(agency_id, label="Monday weekend-rollup delivery",
-                                auto_deliver=True, lookback_hours=72)
+    await _run_scheduled(agency_id, label="Monday weekend-rollup delivery",
+                         auto_deliver=True, lookback_hours=72)
 
 
 async def run_weekend_collection(agency_id: str):
     """Sunday 8 PM ET preview — generate but do NOT deliver (held for review)."""
-    await _run_cycle_with_retry(agency_id, label="Sunday preview (no send)",
-                                auto_deliver=False, lookback_hours=48)
+    await _run_scheduled(agency_id, label="Sunday preview (no send)",
+                         auto_deliver=False, lookback_hours=48)
 
 
 async def trigger_all_agencies(mode: str):
@@ -260,17 +462,26 @@ def _todays_delivery_plan(now_et: datetime):
 def _has_briefing_for_today(agency_id: str) -> bool:
     """True if a briefing was already generated for this agency today.
 
-    Matches on the briefing_id date prefix (agency_<YYYYMMDD>_...), which is
-    minted from the same clock the scheduler runs on, so it's a reliable
-    'already done today' check regardless of timezone drift.
+    "Today" is the Eastern date, taken from each briefing's `generated_at`.
+    This is what THIS process remembers; the catch-up also asks the database
+    (see _scheduled_delivery_done), because a restarted or second process may
+    remember nothing.
     """
     try:
         from app.bulletin_intelligence.engine import _briefings
     except Exception:
         return False
-    today = datetime.now().strftime("%Y%m%d")
-    prefix = f"{agency_id}_{today}"
-    return any(bid.startswith(prefix) for bid in _briefings)
+    # Eastern date, from when the briefing was generated. This used to compare
+    # the briefing-id prefix with the container's local date.
+    today = et_date(datetime.now(ET))
+    prefix = f"{agency_id}_{today.strftime('%Y%m%d')}"
+    for bid, briefing in list(_briefings.items()):
+        if getattr(briefing, "agency_id", None) != agency_id:
+            continue
+        generated = et_date(getattr(briefing, "generated_at", None))
+        if generated == today or (generated is None and bid.startswith(prefix)):
+            return True
+    return False
 
 
 async def ensure_todays_briefing(*, source: str = "watchdog"):
@@ -302,8 +513,9 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
             f"Catch-up ({source}): no briefing for {agency.agency_id} today and it's "
             f"{now_et.strftime('%H:%M %Z')} — running {label} now"
         )
-        await _run_cycle_with_retry(
-            agency.agency_id, label=label, auto_deliver=True, lookback_hours=lookback
+        await _run_scheduled(
+            agency.agency_id, label=label, auto_deliver=True, lookback_hours=lookback,
+            catch_up=True,
         )
 
 

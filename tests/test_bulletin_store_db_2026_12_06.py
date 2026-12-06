@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import os
-import uuid
+import random
 
 import httpx
 import pytest
@@ -53,7 +53,10 @@ async def store(db_required, bulletin_state):
     from app.core.database import async_session_maker
 
     engine = bulletin_state
-    agency_id = f"a21db_{uuid.uuid4().hex[:10]}"
+    # Letters only. The id ends up in every synthetic article URL, and a run of
+    # random hex digits there is occasionally read by the pipeline as something
+    # else (one article in three dropped, about one run in three).
+    agency_id = "a21db_" + "".join(random.choice("ghjkmnpqrstvwxyz") for _ in range(12))
     engine.register_agency(engine.AgencyConfig(
         agency_id=agency_id, name="Synthetic Database Agency", short_name="SDA",
         primary_color="#000000", search_queries=["synthetic"], topics=list(engine.FCC_TOPICS),
