@@ -71,8 +71,11 @@ NON_DATABASE_REASONS = {
         "live demo run against a deployed environment; never in CI",
     r"PDF engine is available here":
         "asserts the failure reason only where the PDF engine is ABSENT",
-    r"requires the populated (DEV|development) dataset":
+    r"requires the populated (DEV|development)( evidence)? dataset":
         "asserts on rows that exist only in the populated DEV dataset; cannot run on an empty "
+        "disposable database and is NOT verified in CI",
+    r"no AVAILABLE review case in this database to test against":
+        "needs a pre-existing review case the test does not seed; cannot run on an empty "
         "disposable database and is NOT verified in CI",
     r"WeasyPrint is available on this host":
         "asserts the fallback only where WeasyPrint is ABSENT",

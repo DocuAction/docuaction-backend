@@ -493,6 +493,22 @@ jobs:
           set -e
           echo "pytest exit code: $code"
           if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then echo "::error::pytest did not complete (exit $code)"; exit "$code"; fi
+      - name: Run this shard's own-process files (one pytest process each)
+        timeout-minutes: 20
+        # scripts/ci/shard_test_files.py OWN_PROCESS: files that repoint the process
+        # at a database of their own. Same services, same verdict rules.
+        run: |
+          n=0
+          for f in $(python scripts/ci/shard_test_files.py --shard "$SHARD" --total "$SHARD_TOTAL" --own-process); do
+            n=$((n+1))
+            set +e
+            python -m pytest "$f" -v --tb=short -rs -p no:cacheprovider -p pytest_outbound_recorder -o faulthandler_timeout=900 --junitxml="db-full-suite-$SHARD-own-$n.xml"
+            code=$?
+            set -e
+            echo "pytest exit code for $f: $code"
+            if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then echo "::error::pytest did not complete for $f (exit $code)"; exit "$code"; fi
+          done
+          echo "$n own-process file(s) in this shard"
       - name: Run the test files that live under app/ (own process)
         # Not under pytest.ini's testpaths, so no job collected them before. They
         # put their own package directory on sys.path, hence a separate process.

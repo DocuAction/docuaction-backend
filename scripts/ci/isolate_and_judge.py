@@ -38,13 +38,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db_skip_guard  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+#: A parametrised id that embeds a uuid4 generated at import time differs in every
+#: process; normalised so the shard's id and the isolated run's id are the same test.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
 def outcomes(path: str) -> dict[str, tuple[str, str]]:
     """test id -> (passed | failed | error | bad-skip | ok-skip, one-line reason)."""
     out: dict[str, tuple[str, str]] = {}
     for case in ET.parse(path).getroot().iter("testcase"):
-        tid = db_skip_guard.test_id(case)
+        tid = _UUID.sub("<uuid>", db_skip_guard.test_id(case))
         state, reason = "passed", ""
         for tag in ("failure", "error"):
             el = case.find(tag)

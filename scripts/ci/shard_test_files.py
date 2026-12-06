@@ -44,6 +44,19 @@ COVERED_BY_OTHER_JOB = {
     "tests/test_journey_reporting_live_2026_10_04.py": "journey-live",
 }
 
+#: Files that must each run in a process of their own, still inside their shard and
+#: still against the shard's services. The convergence / managed-migration fixtures
+#: build a legacy database on the pristine cluster and point the process at it; run
+#: in the shared shard process they failed themselves ("relation rce_source_intakes
+#: does not exist") and left every later file in the shard pointing at a database that
+#: no longer existed (run 47615120308, shard 2: 50 setup errors in 9 other files). Their
+#: own workflow, convergence-fixture.yml, has always run them as a separate process.
+OWN_PROCESS = {
+    "tests/test_prod_convergence_integration.py",
+    "tests/test_prod_managed_migration_integration.py",
+    "tests/test_sod_ownership_convergence_2026_10_12.py",
+}
+
 #: Test files that live beside application code. They are not under pytest.ini's
 #: `testpaths`, so nothing collected them before; they run in their own pytest process
 #: (they put their package directory on sys.path) rather than inside a shard.
@@ -63,8 +76,9 @@ def shard_of(path: str, total: int) -> int:
     return zlib.crc32(path.encode("utf-8")) % total
 
 
-def shard_files(shard: int, total: int) -> list[str]:
-    return [f for f in suite_files() if f not in COVERED_BY_OTHER_JOB and shard_of(f, total) == shard]
+def shard_files(shard: int, total: int, own_process: bool = False) -> list[str]:
+    return [f for f in suite_files()
+            if f not in COVERED_BY_OTHER_JOB and shard_of(f, total) == shard and (f in OWN_PROCESS) == own_process]
 
 
 def main(argv: list[str]) -> int:
@@ -73,11 +87,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--total", type=int, default=4)
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--app-tree", action="store_true", help="print the test files under app/")
+    ap.add_argument("--own-process", action="store_true",
+                    help="print this shard's OWN_PROCESS files instead (may be empty)")
     args = ap.parse_args(argv)
 
-    missing = sorted(f for f in COVERED_BY_OTHER_JOB if not (REPO_ROOT / f).exists())
+    missing = sorted(f for f in [*COVERED_BY_OTHER_JOB, *OWN_PROCESS] if not (REPO_ROOT / f).exists())
     if missing:
-        print("::error::COVERED_BY_OTHER_JOB names file(s) that no longer exist: " + ", ".join(missing),
+        print("::error::COVERED_BY_OTHER_JOB / OWN_PROCESS names file(s) that no longer exist: " + ", ".join(missing),
               file=sys.stderr)
         return 1
     if args.app_tree:
@@ -91,6 +107,9 @@ def main(argv: list[str]) -> int:
     if args.shard is None or not 0 <= args.shard < args.total:
         print("--shard must be in [0, --total)", file=sys.stderr)
         return 2
+    if args.own_process:
+        print(" ".join(shard_files(args.shard, args.total, own_process=True)))
+        return 0
     files = shard_files(args.shard, args.total)
     if not files:
         print(f"::error::shard {args.shard}/{args.total} is empty", file=sys.stderr)
