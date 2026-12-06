@@ -2105,3 +2105,74 @@ def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
     open_ended = [p for p in patterns if re.search(r"(?<!\\)[+*]", p)]
     assert all(p.startswith("(?<![A-Za-z])jbo") for p in open_ended) and len(open_ended) == 2
     assert "_PDF_OBJECT = " not in src and "_PDF_OBJECT_BYTES" not in src
+
+
+# ── mixed or damaged UTF-8 is not Windows-1252 ──────────────────────────────
+
+_ASCII_BODY = ("plain ascii words here " * 40).encode("ascii")
+_FR = "résumé département été reçu à Noël "
+
+MIXED_OR_DAMAGED_UTF8 = {
+    "lone_lead_byte_after_a_lower_case_letter": _ASCII_BODY + b"caf\xc3 " + _ASCII_BODY,
+    "lone_lead_byte_then_punctuation": _ASCII_BODY + b"caf\xc3( " + _ASCII_BODY,
+    "half_utf8_half_cp1252": _FR.encode("utf-8") * 20 + _FR.encode("cp1252") * 20,
+    "quarter_utf8": _FR.encode("utf-8") * 10 + _FR.encode("cp1252") * 30,
+    "tenth_utf8": _FR.encode("utf-8") * 4 + _FR.encode("cp1252") * 36,
+    "one_utf8_character_in_cp1252_text": _FR.encode("cp1252") * 30 + "café".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_curly_quote_in_cp1252_text": _FR.encode("cp1252") * 30 + "it’s".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_euro_in_cp1252_text": _FR.encode("cp1252") * 30 + "12 €".encode("utf-8") + b" " + _FR.encode("cp1252") * 30,
+    "utf8_with_one_byte_cut_out": (_FR * 30).encode("utf-8").replace(b"\xc3\xa9", b"\xc3", 1),
+    "utf8_cut_off_mid_character_then_more_text": (_FR * 5).encode("utf-8")[:2] + b" " + _ASCII_BODY,
+}
+
+GENUINE_CP1252_EDGE_CASES = {
+    # shapes that look most like UTF-8 and are nevertheless genuine Windows-1252
+    "accent_then_ascii": "café au lait, déjà vu, naïve, façade. " * 10,
+    "french_quotes_with_no_break_space": "Il a dit « c’est cité » puis « ARRÊTÉ ». " * 10,
+    "german_quotes_after_sharp_s": "Sie sagte: “Viel Spaß” und Übung macht den Meister. Größe.\n" * 10,
+    "portuguese_capitals": "Banco de SÃO PAULO, CÂMARA municipal, Ângulo e Água. " * 10,
+    "all_capitals": "RÉSUMÉ DU DÉPARTEMENT – À NOËL, FAÇADE, ÜBER STRASSE.\n" * 10,
+}
+
+
+@pytest.mark.parametrize("name", sorted(MIXED_OR_DAMAGED_UTF8))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, declared):
+    data = MIXED_OR_DAMAGED_UTF8[name]
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")
+    f = tmp_path / f"mixed.{declared}"
+    f.write_bytes(data)
+    assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
+    with pytest.raises(DocumentExtractionError):
+        doc_extract.extract_text(data, f"mixed.{declared}")
+
+
+@pytest.mark.parametrize("name", sorted(GENUINE_CP1252_EDGE_CASES))
+def test_genuine_windows_1252_that_resembles_utf8_is_still_read(name):
+    text = GENUINE_CP1252_EDGE_CASES[name]
+    assert pdf_text.decode_text_detailed(text.encode("cp1252")) == (text, "cp1252")
+
+
+def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is_not_the_rule():
+    """Every accented Windows-1252 letter from 0xC2 to 0xF4 is also a UTF-8
+    lead byte, and in real text it is followed by ASCII. "A lead byte followed
+    by a non-continuation byte" therefore describes genuine text, and as a
+    rule it would refuse every sample here; the count is asserted so the
+    trade-off stays visible."""
+    lead_then_other = re.compile(rb"[\xc2-\xf4](?![\x80-\xbf])")
+    refused_by_literal_rule = 0
+    for name, text in CP1252_SAMPLES.items():
+        data = text.encode("cp1252")
+        assert pdf_text.decode_text_detailed(data) == (text, "cp1252"), name
+        refused_by_literal_rule += bool(lead_then_other.search(data))
+    assert refused_by_literal_rule == len(CP1252_SAMPLES) == 6
+
+
+def test_known_limit_a_cut_off_character_at_the_start_of_a_word_cannot_be_told_from_real_text():
+    """0xC3 followed by ASCII at the start of a word is, byte for byte, the
+    Portuguese capital A-tilde. It is read; this test records that on purpose."""
+    genuine = "Ângulo reto em SÃO PAULO. ".encode("cp1252") * 5
+    cut_off = _ASCII_BODY + b" \xc3gua fresca " + _ASCII_BODY      # "Agua" with A-acute, second byte lost
+    assert pdf_text.decode_text_detailed(genuine)[1] == "cp1252"
+    assert pdf_text.decode_text_detailed(cut_off)[1] == "cp1252"

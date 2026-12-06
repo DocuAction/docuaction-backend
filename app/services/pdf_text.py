@@ -405,6 +405,14 @@ CP1252_MIN_ASCII_TEXT_RATIO = 0.60  # share of bytes that are printable ASCII, t
 CP1252_MIN_TEXTLIKE_HIGH = 0.90     # share of high characters that are letters or the symbols above
 CP1252_MIN_LETTERS_IN_WORDS = 0.80  # share of high letters that touch another letter
 CP1252_MAX_UTF8_SHAPED = 0.50       # share of high bytes inside valid UTF-8 sequences
+# UTF-8 encodings of the characters Western-European text actually uses:
+# U+00A0-U+00FF (accented letters, symbols), general punctuation U+2010-U+203A
+# (curly quotes, dashes, ellipsis, bullet), the euro sign and the trade mark
+# sign. Read as Windows-1252 these byte pairs and triples are "A-tilde" or
+# "A-circumflex" followed by a symbol, or "a-circumflex, euro, symbol":
+# combinations genuine Windows-1252 text does not contain. One occurrence
+# means the content is UTF-8 (whole, mixed or damaged), not Windows-1252.
+_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2")
 
 
 def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
@@ -437,6 +445,12 @@ def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
         return None
     if any(len(set(run.group())) > 1 for run in _HIGH_RUN.finditer(data)):
         return None
+    # Mixed or damaged UTF-8 is not Windows-1252: reading it as such would
+    # return wrong characters. (A lone UTF-8 lead byte cannot be used as the
+    # test by itself: every accented Windows-1252 letter IS a UTF-8 lead byte
+    # followed by ASCII, so that rule would refuse all genuine text.)
+    if _UTF8_WESTERN.search(data):
+        return None
     utf8_shaped = sum(len(m.group()) for m in _UTF8_SEQUENCE.finditer(data))
     if utf8_shaped > high * CP1252_MAX_UTF8_SHAPED:
         return None
@@ -452,6 +466,11 @@ def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
         if ch in _CP1252_TEXT_SYMBOLS:
             textlike += 1
         elif ch.isalpha():
+            # An accented CAPITAL directly after a lower-case letter is the
+            # shape a cut-off UTF-8 character takes ("caf" + 0xC3), not a
+            # shape words have.
+            if ch.isupper() and i > 0 and text[i - 1].islower():
+                return None
             textlike += 1
             letters += 1
             if (i > 0 and text[i - 1].isalpha()) or (i < last and text[i + 1].isalpha()):
