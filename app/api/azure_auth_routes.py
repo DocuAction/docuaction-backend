@@ -43,7 +43,10 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from jose import jwt, JWTError
+from app.core.jwt_codec import (
+    JWTError, decode_hs256, decode_rs256_jwk, encode_hs256, unverified_claims,
+    unverified_header,
+)
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -166,12 +169,12 @@ def _make_state(redirect_uri: str, nonce: str = None) -> str:
         "ru": redirect_uri,
         "exp": datetime.utcnow() + STATE_TTL,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 
 def _check_state(state: str) -> dict:
     try:
-        payload = jwt.decode(state, settings.SECRET_KEY, algorithms=["HS256"])
+        payload = decode_hs256(state, settings.SECRET_KEY)
     except JWTError:
         raise HTTPException(400, "Invalid or expired SSO state.")
     if payload.get("typ") != "oauth_state":
@@ -287,7 +290,7 @@ async def validate_id_token(id_token: str, expected_nonce: str = None) -> dict:
     leeway), tid == the configured tenant, and the nonce when one is expected.
     Raises IdTokenError on any failure."""
     try:
-        header = jwt.get_unverified_header(id_token)
+        header = unverified_header(id_token)
     except JWTError:
         raise IdTokenError("malformed")
     if header.get("alg") != "RS256":
@@ -297,11 +300,12 @@ async def validate_id_token(id_token: str, expected_nonce: str = None) -> dict:
         raise IdTokenError("no_kid")
     key = await _get_signing_key(kid)
     try:
-        claims = jwt.decode(
-            id_token, key, algorithms=["RS256"],
-            audience=CLIENT_ID, issuer=_issuer(),
-            options={"require_exp": True, "require_iss": True, "require_aud": True,
-                     "require_sub": True, "leeway": CLOCK_LEEWAY_SECONDS},
+        # RS256 is the only algorithm decode_rs256_jwk verifies; the JWKS entry is
+        # turned into an RSA public-key object first (kty must be RSA, >= 2048 bits,
+        # no private members), so it can never be used as an HMAC secret.
+        claims = decode_rs256_jwk(
+            id_token, key, audience=CLIENT_ID, issuer=_issuer(),
+            leeway=CLOCK_LEEWAY_SECONDS, require=("exp", "iss", "aud", "sub"),
         )
     except JWTError as e:
         raise IdTokenError("invalid_" + type(e).__name__.lower())
@@ -419,7 +423,7 @@ async def callback_azure(
         if ID_TOKEN_VALIDATION == "enforce":
             raise HTTPException(e.status, "ID token validation failed.")
         try:
-            claims = jwt.get_unverified_claims(id_token)
+            claims = unverified_claims(id_token)
         except JWTError:
             raise HTTPException(400, "Could not read Microsoft ID token.")
 
