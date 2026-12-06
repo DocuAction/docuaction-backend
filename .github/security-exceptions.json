@@ -42,27 +42,6 @@
       ],
       "approved_by": "",
       "approved_on": ""
-    },
-    {
-      "id": "BEX-B108-01",
-      "rule": "B108",
-      "path": "app/bulletin_intelligence/story_repository.py",
-      "occurrences": 1,
-      "findings_covered": 1,
-      "justification": "The Bulletin story cache defaults to a fixed file under /tmp when BULLETIN_DB_PATH is not set. The risk Bandit describes needs a second local user able to pre-create or swap the file; the service is deployed as its own container, which is assumed (not verified in this review) to have no other local user. The module already falls back to memory when the file cannot be opened. Moving the default would relocate a live cache, which is an operations decision rather than a code fix.",
-      "compensating_controls": "BULLETIN_DB_PATH lets operations place the file on a private volume without a code change; the store holds collected public news metadata only and no credentials or regulated records; the Security Scan validates this entry against its inline marker on every run and fails when it expires.",
-      "owner": "CEO / to be assigned",
-      "approval_status": "pending owner review",
-      "recorded_on": "2026-12-06",
-      "expires": "2027-03-01",
-      "sites": [
-        {
-          "symbol": "DB_PATH",
-          "fingerprint": "e4726b5485eb7a42ff5b7aa80c3a25b07414b42063f384d0187f8343e82228a7"
-        }
-      ],
-      "approved_by": "",
-      "approved_on": ""
     }
   ]
 }
