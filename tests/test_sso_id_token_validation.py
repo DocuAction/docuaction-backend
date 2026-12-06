@@ -5,6 +5,7 @@ Microsoft token endpoint are replaced by in-process fakes.
 """
 import base64
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -448,11 +449,13 @@ def test_setting_unrecognised_value_still_enforces_with_redacted_warning(raw, ca
     with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
         assert sso.resolve_id_token_validation_mode(raw) == "enforce"
     assert len(caplog.records) == 1
-    msg = caplog.records[0].getMessage()
-    assert "UNRECOGNISED" in msg and f"length={len(raw)}" in msg
-    assert "IGNORED" in msg and "always enforced" in msg
-    # the offending value is not echoed (the fixed phrase "always enforced" is ours)
-    assert raw not in msg.replace(f"length={len(raw)}", "").replace("always enforced", "")
+    record = caplog.records[0]
+    msg = record.getMessage()
+    assert "UNRECOGNISED" in msg and "IGNORED" in msg and "always enforced" in msg
+    # a fixed sentence: no arguments, so nothing derived from the value is logged
+    assert record.args in ((), None)
+    assert msg == ("AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value; it is IGNORED. "
+                   "ID-token validation is always enforced. Remove the setting.")
 
 
 def test_setting_warning_never_echoes_a_token_shaped_value(caplog):
@@ -473,6 +476,44 @@ def test_bad_signature_is_rejected_and_logged_without_token_text(monkeypatch, ca
                for m in caplog.messages)
     assert not any("mode=audit" in m for m in caplog.messages)
     assert "eyJ" not in caplog.text
+
+
+def test_every_rejection_reason_has_a_fixed_log_line_and_no_other_can_be_logged(monkeypatch, caplog):
+    """The line is looked up whole; a reason that is not on the list, however it
+    got there, is logged as 'unlisted' and its text never reaches the log."""
+    import inspect
+
+    src = inspect.getsource(sso)
+    raised = set(re.findall(r'IdTokenError\("([a-z_]+)"', src)) - {"invalid_"}     # prefix of the three below
+    assert raised <= set(sso.ID_TOKEN_REJECTION_REASONS)
+    from app.core import jwt_codec
+    for cls in (jwt_codec.JWTError, jwt_codec.ExpiredSignatureError, jwt_codec.JWTClaimsError):
+        assert "invalid_" + cls.__name__.lower() in sso.ID_TOKEN_REJECTION_REASONS
+    for reason in sso.ID_TOKEN_REJECTION_REASONS:
+        assert sso._REJECTION_LOG_LINES[reason] == f"Azure ID token validation failed: reason={reason} mode=enforce"
+
+    async def boom(id_token, nonce):
+        raise sso.IdTokenError("eyJhbGciOi-SECRET-CLAIM user@example.com")
+    c, db = _client(monkeypatch, _token(), "audit")
+    monkeypatch.setattr(sso, "validate_id_token", boom)
+    with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
+        assert _cb(c, code="c", state=_state()).status_code == 403
+    lines = [r for r in caplog.records if "validation failed" in r.getMessage()]
+    assert [r.getMessage() for r in lines] == ["Azure ID token validation failed: reason=unlisted mode=enforce"]
+    assert all(r.args in ((), None) for r in lines)
+    assert "SECRET" not in caplog.text and "eyJ" not in caplog.text and not db.added
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("wrong_key", "invalid_jwterror"), ("expired", "invalid_expiredsignatureerror"),
+    ("other_audience", "invalid_jwtclaimserror"), ("alg_none", "bad_alg"), ("no_kid", "no_kid"),
+    ("unknown_kid", "unknown_kid"), ("malformed", "malformed"), ("nonce_mismatch", "nonce_mismatch"),
+])
+def test_rejection_log_line_keeps_its_signature(monkeypatch, caplog, case, reason):
+    c, _ = _client(monkeypatch, _bad_tokens()[case], "audit")
+    with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
+        assert _cb(c, code="c", state=_state()).status_code == 403
+    assert f"Azure ID token validation failed: reason={reason} mode=enforce" in caplog.messages
 
 
 # --- No sign-in on unverified claims, whatever is configured (2026-12-06) ---------

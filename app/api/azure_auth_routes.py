@@ -26,8 +26,8 @@ and the rest of the app is unaffected):
                                   logged a failure and then signed the user in on
                                   UNVERIFIED claims, no longer exists. Unset, blank or
                                   'enforce' are silent; 'audit' or any other value logs
-                                  one startup warning (length/shape only, never the
-                                  value) saying it is ignored.
+                                  one fixed startup warning saying it is ignored
+                                  (nothing derived from the value is logged).
 
 LOCKOUT RISK (explicit, not yet retired): enforcement means every SSO sign-in
 depends on the tenant's published signing keys passing jwt_codec's key rules (RSA,
@@ -80,8 +80,8 @@ AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
 # and 'enforce'. The audit path is gone: there is no code that reads the claims of a
 # token that failed validation. The variable is still read so that a deployment which
 # sets it is told, once, at startup, that the value has no effect; nothing it can
-# contain changes what the callback accepts. The warning carries only the value's
-# length and character shape, never the value itself.
+# contain changes what the callback accepts. The warning is a fixed sentence: nothing
+# derived from the value (not even its length) is logged.
 ID_TOKEN_VALIDATION_MODE = "enforce"         # the only mode; logged as mode=enforce
 
 
@@ -90,8 +90,8 @@ def resolve_id_token_validation_mode(raw) -> str:
 
     Unset, blank or 'enforce' (any case, surrounding whitespace ignored) -> silent.
     'audit' -> a warning that audit mode no longer admits a sign-in. Any other value
-    -> a warning that the value is not recognised. Both warnings record only len()
-    and a redacted shape (letters->a, digits->9, other->_).
+    -> a warning that the value is not recognised. Both are fixed sentences with no
+    arguments, so a secret pasted into this setting by mistake cannot reach the log.
     """
     value = (raw or "").strip().lower()
     if not value or value == ID_TOKEN_VALIDATION_MODE:
@@ -103,11 +103,9 @@ def resolve_id_token_validation_mode(raw) -> str:
             "ID-token validation is always enforced and a sign-in never proceeds on "
             "unverified claims. Remove the setting.")
         return ID_TOKEN_VALIDATION_MODE
-    shape = "".join("a" if c.isalpha() else "9" if c.isdigit() else "_" for c in value[:32])
     log.warning(
-        "AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value (length=%d, shape=%s); "
-        "it is IGNORED. ID-token validation is always enforced. Remove the setting.",
-        len(value), shape)
+        "AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value; it is IGNORED. "
+        "ID-token validation is always enforced. Remove the setting.")
     return ID_TOKEN_VALIDATION_MODE
 
 
@@ -198,6 +196,22 @@ class IdTokenError(Exception):
         super().__init__(reason)
         self.reason = reason
         self.status = status
+
+
+#: Every reason code validate_id_token can raise. The rejection log line is looked
+#: up here, whole, so the line is one of these fixed sentences and nothing else:
+#: no part of a token, a claim or an exception message can be formatted into it.
+ID_TOKEN_REJECTION_REASONS = (
+    "malformed", "bad_alg", "no_kid", "unknown_kid", "jwks_unavailable",
+    "invalid_jwterror", "invalid_expiredsignatureerror", "invalid_jwtclaimserror",
+    "tid_mismatch", "nonce_mismatch",
+)
+_REJECTION_LOG_LINES = {
+    reason: "Azure ID token validation failed: reason=" + reason + " mode=" + ID_TOKEN_VALIDATION_MODE
+    for reason in ID_TOKEN_REJECTION_REASONS
+}
+_REJECTION_LOG_LINE_UNLISTED = ("Azure ID token validation failed: reason=unlisted mode="
+                                + ID_TOKEN_VALIDATION_MODE)
 
 
 def _issuer() -> str:
@@ -427,9 +441,9 @@ async def callback_azure(
     try:
         claims = await validate_id_token(id_token, st.get("nonce"))
     except IdTokenError as e:
-        # Stable log signature (reason code only, never token text).
-        logger.warning("Azure ID token validation failed: reason=%s mode=%s",
-                       e.reason, ID_TOKEN_VALIDATION_MODE)
+        # Stable log signature. The whole line is a fixed sentence chosen by reason
+        # code; a code that is not on the list is logged as reason=unlisted.
+        logger.warning(_REJECTION_LOG_LINES.get(e.reason, _REJECTION_LOG_LINE_UNLISTED))
         raise HTTPException(e.status, "ID token validation failed.")
 
     email = (claims.get("preferred_username") or claims.get("email") or claims.get("upn") or "").strip().lower()
