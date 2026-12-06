@@ -94,6 +94,7 @@ from app.core.database import get_db
 from app.reports.engine.csv_engine import neutralise_row
 from app.core.error_handler import create_error_response
 from app.core.security import require_role, role_at_least
+from app.tefca_registry.rce import receipt_time
 from app.tefca_registry.rce import status_model
 from app.tefca_registry.rce import traceability_models as tm
 
@@ -160,21 +161,21 @@ def _client_ip(request: Request):
     return get_client_ip(request)
 
 
-def _parse_received(received_date: Optional[str]) -> Optional[datetime]:
+def _parse_received(received_date: Optional[str]):
     """Strict ISO parsing. A malformed date is refused, never defaulted to now.
 
     The same rule the synchronous route applies, for the same reason: silently
     recording today as the receipt date records a date that is simply wrong, and
     the receipt date is a fact about the Government's transmission.
+
+    Returns `receipt_time.ReceivedDate` (or None): the value to STORE - a value
+    submitted with an offset is converted to UTC, one without is unchanged - and
+    the exact string submitted. Every refusal is a 422.
     """
-    if not received_date:
-        return None
     try:
-        return datetime.fromisoformat(received_date)
-    except ValueError:
-        raise HTTPException(
-            422, f"received_date {received_date!r} is not an ISO date "
-                 f"(expected e.g. 2026-09-01).")
+        return receipt_time.normalise_received(received_date)
+    except receipt_time.ReceivedDateRefused as exc:
+        raise HTTPException(422, str(exc))
 
 
 def _as_uuid(value) -> Optional[uuid.UUID]:
@@ -288,7 +289,10 @@ async def register_official_delivery(
     except NotADelimitedFile as exc:
         raise HTTPException(422, str(exc))
 
-    received_at = _parse_received(received_date)
+    # Validated and normalised BEFORE anything is preserved: a refused receipt
+    # timestamp leaves no file, no job and no audit row.
+    received = _parse_received(received_date)
+    received_at = received.value if received else None
     sha256 = hashlib.sha256(raw).hexdigest()
     storage_path = preserve_original(raw, sha256, file.filename or "delivery")
 
@@ -308,7 +312,13 @@ async def register_official_delivery(
             declared_delimiter=(declared or None),
             received_date=received_at,
             government_reference=government_reference,
-            notes=notes, source_name=source)
+            notes=notes, source_name=source,
+            # What was submitted and what is stored, in the job's own INSERT:
+            # the one copy that cannot be missing (events and audit rows are
+            # written afterwards and are non-fatal).
+            initial_stage_detail=(
+                {receipt_time.STAGE_DETAIL_KEY: received.evidence()}
+                if received else None))
     except jobs.DeliveryJobConflict as exc:
         raise HTTPException(409, str(exc))
 
@@ -325,6 +335,8 @@ async def register_official_delivery(
         "government_reference": government_reference,
         "original_filename": file.filename, "file_size_bytes": len(raw),
         "correlation_id": request_context.correlation_id(),
+        # Only when a receipt timestamp was stated; otherwise the row is as before.
+        **receipt_time.audit_fields(received, job.received_date),
     })
 
     response.headers["Location"] = f"/api/tefca/rce/delivery-jobs/{job.id}"
