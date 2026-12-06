@@ -206,13 +206,17 @@ class QuotaLimiter:
 # (two timeouts are set, then the statement, then commit), so the row lock is
 # held for about one round trip to the database.
 #
+# The table name is written out in each statement rather than interpolated:
+# nothing in these strings is built at run time, and every value is a bound
+# parameter.
+#
 # CLOCK. Every time is the database's (`statement_timestamp()`). Workers' own
 # clocks are never compared with each other. `statement_timestamp()` is taken
 # when the statement starts, before any wait for the row lock, so a grant made
 # after a wait is recorded slightly early - by less than the lock timeout.
 
-_ACQUIRE_SQL = f"""
-INSERT INTO {TABLE} AS q (product, call_times, updated_at)
+_ACQUIRE_SQL = """
+INSERT INTO usps_call_quota AS q (product, call_times, updated_at)
 VALUES (:product, ARRAY[statement_timestamp()], statement_timestamp())
 ON CONFLICT (product) DO UPDATE
    SET call_times = ARRAY(
@@ -230,7 +234,7 @@ RETURNING cardinality(q.call_times) AS used
 """
 
 # Read only, and only after a refusal: which of the two reasons, and how long.
-_STATE_SQL = f"""
+_STATE_SQL = """
 SELECT (SELECT count(*) FROM unnest(q.call_times) AS t
          WHERE t > statement_timestamp()
                    - make_interval(secs => CAST(:window_s AS double precision))) AS used,
@@ -241,12 +245,12 @@ SELECT (SELECT count(*) FROM unnest(q.call_times) AS t
                        - make_interval(secs => CAST(:window_s AS double precision)))
            + make_interval(secs => CAST(:window_s AS double precision))
            - statement_timestamp())), 0) AS oldest_leaves_s
-  FROM {TABLE} AS q
+  FROM usps_call_quota AS q
  WHERE q.product = :product
 """
 
-_BLOCK_SQL = f"""
-INSERT INTO {TABLE} AS q (product, call_times, blocked_until, updated_at)
+_BLOCK_SQL = """
+INSERT INTO usps_call_quota AS q (product, call_times, blocked_until, updated_at)
 VALUES (:product, ARRAY[]::timestamptz[],
         statement_timestamp() + make_interval(secs => CAST(:seconds AS double precision)),
         statement_timestamp())
