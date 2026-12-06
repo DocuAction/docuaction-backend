@@ -12,9 +12,14 @@
 #   DAST_USER      - dev account email used to mint the scan token
 #   DAST_PASSWORD  - that account's password
 #
-# Without HAWK_API_KEY the job SKIPS rather than fails, so a fork or a repo
-# without the secret does not show a permanently red pipeline that everyone
-# learns to ignore.
+# Without its configuration the job FAILS with "NOT EXECUTED: missing
+# configuration" (changed 2026-12-05, FS-16). Until then it skipped every scan
+# step and reported success, which read as a DAST pass that never happened. The
+# workflow only runs on schedule/dispatch, so this red does not block PRs; to
+# stop it, configure the secrets below or disable the workflow - both are
+# owner actions, and either is more honest than a green run with no scan.
+# Also required: the StackHawk application id - either written into
+# stackhawk.yml (docs/DAST_CI_SETUP.md step 5) or an APP_ID repo variable/secret.
 
 name: StackHawk DAST Scan (authenticated)
 
@@ -38,15 +43,36 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check for API key
+      - name: Check DAST configuration (fails if anything is missing)
         id: gate
+        env:
+          HAS_HAWK_API_KEY: ${{ secrets.HAWK_API_KEY != '' }}
+          HAS_DAST_USER: ${{ secrets.DAST_USER != '' }}
+          HAS_DAST_PASSWORD: ${{ secrets.DAST_PASSWORD != '' }}
+          APP_ID: ${{ vars.APP_ID || secrets.APP_ID }}
         run: |
-          if [ -z "${{ secrets.HAWK_API_KEY }}" ]; then
-            echo "::warning::HAWK_API_KEY not set — skipping. See docs/DAST_CI_SETUP.md"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
+          missing=()
+          [ "$HAS_HAWK_API_KEY" = "true" ] || missing+=("secret HAWK_API_KEY")
+          [ "$HAS_DAST_USER" = "true" ] || missing+=("secret DAST_USER")
+          [ "$HAS_DAST_PASSWORD" = "true" ] || missing+=("secret DAST_PASSWORD")
+          # docs/DAST_CI_SETUP.md step 5 puts the id straight into stackhawk.yml;
+          # a repo variable/secret APP_ID is the alternative.
+          if [ -z "$APP_ID" ] && grep -qF '${APP_ID}' stackhawk.yml 2>/dev/null; then
+            missing+=("StackHawk application id (APP_ID variable/secret, or set it in stackhawk.yml)")
           fi
+          [ -f stackhawk.yml ] || missing+=("file stackhawk.yml")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            msg="NOT EXECUTED: missing configuration - ${missing[*]}. No DAST scan ran; this is not a pass. See docs/DAST_CI_SETUP.md"
+            echo "::error::$msg"
+            {
+              echo "### StackHawk authenticated DAST: NOT EXECUTED"
+              echo
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
       - name: Refuse to run against production
         if: steps.gate.outputs.run == 'true'
@@ -70,10 +96,16 @@ jobs:
 
       - name: Mint a bearer token for the scan
         if: steps.gate.outputs.run == 'true'
+        env:
+          DAST_USER: ${{ secrets.DAST_USER }}
+          DAST_PASSWORD: ${{ secrets.DAST_PASSWORD }}
         run: |
+          # Credentials reach the script through env + json.dumps, not GitHub-expression
+          # interpolation into the script text (template-injection hardening).
+          body=$(python -c "import json,os;print(json.dumps({'email':os.environ['DAST_USER'],'password':os.environ['DAST_PASSWORD']}))")
           tok=$(curl -s --max-time 60 -X POST "$TARGET/api/auth/login" \
             -H 'Content-Type: application/json' \
-            --data-binary "{\"email\":\"${{ secrets.DAST_USER }}\",\"password\":\"${{ secrets.DAST_PASSWORD }}\"}" \
+            --data-binary "$body" \
             | python -c "import sys,json;print(json.load(sys.stdin).get('access_token',''))")
           if [ -z "$tok" ]; then
             echo "::error::could not obtain a token — an authenticated scan without a token is just an unauthenticated scan wearing a label"
@@ -82,16 +114,21 @@ jobs:
           echo "::add-mask::$tok"
           echo "SCAN_TOKEN=$tok" >> "$GITHUB_ENV"
 
+      # Findings do not fail this step (stackhawk.yml sets no failureThreshold),
+      # so they remain evidence to triage. What used to be hidden by
+      # continue-on-error was a scanner/setup FAILURE, which now fails the job.
       - name: Run StackHawk scan
         if: steps.gate.outputs.run == 'true'
         uses: stackhawk/hawkscan-action@c1e45bcbf45150d9bb7b3c173267fb92f0e651e5 # v2.1.3
-        continue-on-error: true          # evidence, not a merge gate
         with:
           apiKey: ${{ secrets.HAWK_API_KEY }}
           configurationFiles: stackhawk.yml
           environmentVariables: |
             SCAN_TOKEN
             TARGET
+            APP_ID
+        env:
+          APP_ID: ${{ vars.APP_ID || secrets.APP_ID }}
 
       - name: Upload StackHawk results
         if: always() && steps.gate.outputs.run == 'true'

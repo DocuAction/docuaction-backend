@@ -536,7 +536,7 @@ async def summary(db, intake_id) -> dict[str, Any]:
                    OR (f.error_code IN ('PROCESSING_ERROR','RETRIES_EXHAUSTED','WORKER_LOST')
                        AND n.state = 'COMPLETED'))))               AS failed
         FROM {fm.TABLE} f
-        WHERE f.intake_id = CAST(:i AS uuid)"""),  # noqa: S608 - constant table name
+        WHERE f.intake_id = CAST(:i AS uuid)"""),  # noqa: S608 - constant table name  # nosec B608  # BEX-B608-08: module-constant table name; values bound
             {"i": str(iid)},
         )
     ).one()

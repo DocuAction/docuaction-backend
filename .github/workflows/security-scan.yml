@@ -7,34 +7,187 @@ on:
   schedule:
     - cron: '0 6 * * 1'
 
+# Nothing here writes to the repo or uploads SARIF; read-only is enough.
+permissions:
+  contents: read
+
+# FAIL-CLOSED (2026-12-05, FS-14). Until this date Bandit, pip-audit and the
+# SBOM step all ended in `|| true`, so the job was green with 27 advisories (1
+# critical) and the SBOM command had been failing on an unrecognised flag
+# unnoticed. Now every scanner step reports its own result:
+#   * each scanner step fails on findings at its threshold (below);
+#   * every scanner after the first still runs (`if: !cancelled()`), so one red
+#     scanner never hides - or "skips green" - the ones after it;
+#   * the reports are uploaded whatever happened.
+# Thresholds:
+#   Bandit    -ll (MEDIUM severity and above) - the threshold this workflow
+#             already declared; unchanged. Reviewed false positives are
+#             suppressed inline with `# nosec BXXX <reason>`.
+#   pip-audit no threshold was declared; tool default = any known advisory
+#             fails. The only release valve is a reviewed, time-boxed entry in
+#             .github/security-exceptions.json (validated below; expired or
+#             incomplete entries fail the job).
+#   Semgrep   any finding from the listed rulesets (--error). On pull requests
+#             only findings NEW relative to the base branch are reported
+#             (--baseline-commit); push/schedule scan the whole tree.
+#   Gitleaks  any leak (exit 1). Pull requests scan the PR's commits; push
+#             scans the pushed range; the weekly schedule scans full history.
+
 jobs:
   sast:
     runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0          # Gitleaks commit ranges and Semgrep baseline need history
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Install security tools
-        run: pip install bandit pip-audit cyclonedx-bom
-      - name: Bandit SAST scan
-        run: bandit -r app/ -f json -o bandit-report.json -ll || true
-      - name: pip-audit dependency scan
-        run: pip-audit -r requirements.txt -f json -o pip-audit-report.json || true
+        run: pip install bandit==1.9.4 pip-audit==2.10.1 cyclonedx-bom==7.3.0 semgrep==1.172.0
+
+      - name: Prepare report directory (outside the checkout, so Semgrep's baseline sees a clean tree)
+        run: |
+          mkdir -p "$RUNNER_TEMP/security-reports"
+          echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
+
+      - name: Validate scanner exceptions register
+        id: exceptions
+        run: |
+          python scripts/ci/scanner_exceptions.py validate
+          {
+            printf 'args='
+            python scripts/ci/scanner_exceptions.py pip-audit-args | tr '\n' ' '
+            echo
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bandit SAST scan (fails on MEDIUM+)
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          bandit -r app/ -f json -o "$REPORT_DIR/bandit-report.json" -ll -q
+          rc=$?
+          python - <<'PY'
+          import collections, json, os
+          d = json.load(open(os.environ["REPORT_DIR"] + "/bandit-report.json"))
+          c = collections.Counter(r["issue_severity"] for r in d.get("results", []))
+          print(f"Bandit MEDIUM+ findings: {sum(c.values())} {dict(c)}")
+          PY
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Bandit reported findings at MEDIUM severity or above (exit $rc). See bandit-report.json."
+          fi
+          exit "$rc"
+
+      - name: pip-audit dependency scan (fails on any unexcepted advisory)
+        # Runs even if the register is invalid (then with no exceptions at all).
+        if: ${{ !cancelled() }}
+        env:
+          IGNORE_ARGS: ${{ steps.exceptions.outputs.args }}
+        run: |
+          set +e
+          # shellcheck disable=SC2086  # IGNORE_ARGS is a validated list of --ignore-vuln ID pairs
+          pip-audit -r requirements.txt -f json -o "$REPORT_DIR/pip-audit-report.json" $IGNORE_ARGS
+          rc=$?
+          python - <<'PY'
+          import json, os
+          d = json.load(open(os.environ["REPORT_DIR"] + "/pip-audit-report.json"))
+          vulns = [(x["name"], v["id"]) for x in d.get("dependencies", []) for v in x.get("vulns", [])]
+          print(f"pip-audit: {len(vulns)} advisories in {len({n for n, _ in vulns})} packages")
+          for n, i in vulns:
+              print(f"  {n}: {i}")
+          PY
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::pip-audit found known advisories without a valid exception (exit $rc)."
+          fi
+          exit "$rc"
+
+      - name: Semgrep SAST scan
+        if: ${{ !cancelled() }}
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          baseline=()
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            mb=$(git merge-base "$BASE_SHA" HEAD)
+            echo "Diff-aware scan: reporting findings new relative to $mb"
+            baseline=(--baseline-commit "$mb")
+          else
+            echo "Full-tree scan ($EVENT)"
+          fi
+          semgrep scan --metrics=off --error \
+            --config p/python --config p/owasp-top-ten --config p/jwt \
+            --config p/sql-injection --config p/secrets \
+            --exclude 'pydeps*' --exclude 'alembic/versions' --exclude 'security-platform' \
+            "${baseline[@]}" \
+            --json --output "$REPORT_DIR/semgrep-report.json" app/ scripts/
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Semgrep exit $rc (1 = findings, other = scanner error). See semgrep-report.json."
+          fi
+          exit "$rc"
+
+      - name: Install Gitleaks (checksum-verified)
+        id: gitleaks_install
+        if: ${{ !cancelled() }}
+        env:
+          GITLEAKS_VERSION: '8.21.2'   # >= 8.19 is required for the `git` subcommand
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tar="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o "$tar" "$base/$tar"
+          curl -sSfL -o checksums.txt "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${tar}\$" checksums.txt | sha256sum -c -
+          tar xzf "$tar" gitleaks
+          sudo mv gitleaks /usr/local/bin/
+          gitleaks version
+          gitleaks git --help > /dev/null   # fail here, visibly, if the subcommand is missing
+
+      - name: Gitleaks secrets scan
+        if: ${{ !cancelled() && steps.gitleaks_install.outcome == 'success' }}
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set +e
+          range=""
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            range="$(git merge-base "$BASE_SHA" HEAD)..HEAD"
+          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE_SHA" ] \
+               && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE_SHA" 2>/dev/null; then
+            range="$BEFORE_SHA..HEAD"
+          fi
+          n=$(git rev-list --count ${range:-HEAD})
+          echo "Gitleaks scope: ${range:-full history} ($n commits)"
+          if [ "$n" -eq 0 ]; then
+            echo "::error::Gitleaks NOT EXECUTED: commit range is empty"; exit 1
+          fi
+          args=(git . --redact --no-banner --report-format json --report-path "$REPORT_DIR/gitleaks-report.json")
+          [ -n "$range" ] && args+=(--log-opts="$range")
+          gitleaks "${args[@]}"
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Gitleaks exit $rc (1 = leaks found, values redacted in gitleaks-report.json)."
+          fi
+          exit "$rc"
+
       - name: Generate SBOM (CycloneDX)
-        run: cyclonedx-py requirements -i requirements.txt -o sbom-backend.json --format json || true
+        if: ${{ !cancelled() }}
+        # cyclonedx-bom >= 4 syntax. The previous `-i requirements.txt --format json`
+        # exited 2 ("unrecognized arguments: --format") and `|| true` hid it.
+        run: cyclonedx-py requirements requirements.txt --of JSON -o "$REPORT_DIR/sbom-backend.json"
+
       - name: Upload security reports
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: backend-security-reports
-          path: |
-            bandit-report.json
-            pip-audit-report.json
-            sbom-backend.json
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/security-reports/

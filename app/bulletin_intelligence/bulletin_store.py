@@ -511,20 +511,20 @@ async def fetch_cost_summary(agency_id: str = None, days: int = 30) -> Dict[str,
             totals = (await s.execute(text(
                 f"SELECT COALESCE(SUM(cost_usd),0) AS cost, COALESCE(SUM(tokens_in),0) AS tin, "
                 f"COALESCE(SUM(tokens_out),0) AS tout, COALESCE(SUM(api_calls),0) AS calls, "
-                f"COUNT(DISTINCT run_id) AS runs FROM bulletin_cost_logs {where}"
+                f"COUNT(DISTINCT run_id) AS runs FROM bulletin_cost_logs {where}"  # nosec B608  # BEX-B608-03: WHERE built from fixed clause literals; values bound
             ), params)).mappings().first()
 
             by_op = (await s.execute(text(
                 f"SELECT operation, COALESCE(SUM(cost_usd),0) AS cost, "
                 f"COALESCE(SUM(api_calls),0) AS calls FROM bulletin_cost_logs {where} "
-                f"GROUP BY operation ORDER BY cost DESC"
+                f"GROUP BY operation ORDER BY cost DESC"  # nosec B608  # BEX-B608-03: WHERE built from fixed clause literals; values bound
             ), params)).mappings().all()
 
             by_run = (await s.execute(text(
                 f"SELECT run_id, agency_id, COALESCE(SUM(cost_usd),0) AS cost, "
                 f"COALESCE(SUM(api_calls),0) AS calls, MIN(created_at) AS started "
                 f"FROM bulletin_cost_logs {where} GROUP BY run_id, agency_id "
-                f"ORDER BY started DESC LIMIT 20"
+                f"ORDER BY started DESC LIMIT 20"  # nosec B608  # BEX-B608-03: WHERE built from fixed clause literals; values bound
             ), params)).mappings().all()
 
         runs = int(totals["runs"] or 0)

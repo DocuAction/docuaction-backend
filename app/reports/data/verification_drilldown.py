@@ -201,9 +201,9 @@ async def list_outcome_entities(db, intake_id: str, *, source: str, outcome: str
     matches AS (
         SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
     ),
-    """ + _entity_rows_cte()
+    """ + _entity_rows_cte()  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     total = int((await db.execute(
-        text(base + "SELECT count(*) FROM entity_rows"),
+        text(base + "SELECT count(*) FROM entity_rows"),  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
         {"i": intake_id, "source": source, "outcome": outcome})).scalar() or 0)
 
     page_sql = base + f"""
@@ -212,7 +212,7 @@ async def list_outcome_entities(db, intake_id: str, *, source: str, outcome: str
     FROM entity_rows
     ORDER BY {sort_col} NULLS LAST, entity_id
     LIMIT :limit OFFSET :offset
-    """
+    """  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     rows = (await db.execute(text(page_sql), {
         "i": intake_id, "source": source, "outcome": outcome,
         "limit": limit, "offset": offset})).all()
@@ -247,9 +247,9 @@ async def count_outcome_entities(db, intake_id: str, *, source: str, outcome: st
     matches AS (
         SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
     ),
-    """ + _entity_rows_cte()
+    """ + _entity_rows_cte()  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     return int((await db.execute(
-        text(base + "SELECT count(*) FROM entity_rows"),
+        text(base + "SELECT count(*) FROM entity_rows"),  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
         {"i": intake_id, "source": source, "outcome": outcome})).scalar() or 0)
 
 
@@ -263,16 +263,17 @@ async def outcome_entities_csv_rows(db, intake_id: str, *, source: str, outcome:
     _validate(source, outcome)
     sort_col = _SORT_COLUMNS.get(sort, _SORT_COLUMNS[DEFAULT_SORT])
 
-    sql = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + f""",
+    base = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + """,
     matches AS (
         SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
     ),
-    """ + _entity_rows_cte() + f"""
+    """ + _entity_rows_cte()  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
+    sql = base + f"""
     SELECT entity_id, source_record_id, line_number, entity_name, npi,
            source_record_count
     FROM entity_rows
     ORDER BY {sort_col} NULLS LAST, entity_id
-    """
+    """  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     return (await db.execute(text(sql), {"i": intake_id, "source": source,
                                          "outcome": outcome})).all()
 
@@ -297,14 +298,14 @@ async def iter_outcome_entities_csv_rows(
     matches AS (
         SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
     ),
-    """ + _entity_rows_cte()
+    """ + _entity_rows_cte()  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     page_sql = base + f"""
     SELECT entity_id, source_record_id, line_number, entity_name, npi,
            source_record_count
     FROM entity_rows
     ORDER BY {sort_col} NULLS LAST, entity_id
     LIMIT :limit OFFSET :offset
-    """
+    """  # nosec B608  # BEX-B608-06: constant SQL fragments; sort column allow-listed; values bound
     offset = 0
     while True:
         rows = (await db.execute(text(page_sql), {

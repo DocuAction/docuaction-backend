@@ -842,7 +842,7 @@ _NPI_INVALID_COUNTS_SQL = f"""
            count(*) FILTER (WHERE verdict = 'invalid') AS invalid_wellformed,
            array_agg(raw) FILTER (WHERE verdict = 'defer') AS deferred
     FROM classified GROUP BY intake_id
-"""
+"""  # nosec B608  # BEX-B608-07: constant SQL fragments and view name; values bound
 
 
 async def _invalid_identifiers_promoted_by_intake(db, intake_ids) -> Dict[Any, int]:
@@ -914,7 +914,7 @@ async def _records_without_disposition_by_intake(db, intake_ids) -> Dict[Any, in
         FROM rce_source_records s
         LEFT JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = s.id
         WHERE s.source_intake_id = ANY(CAST(:ids AS uuid[])) AND d.id IS NULL
-        GROUP BY s.source_intake_id"""),
+        GROUP BY s.source_intake_id"""),  # nosec B608  # BEX-B608-07: constant SQL fragments and view name; values bound
         {"ids": [str(i) for i in intake_ids]})).all()
     return {row[0]: int(row[1] or 0) for row in rows}
 

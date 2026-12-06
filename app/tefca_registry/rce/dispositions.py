@@ -92,7 +92,7 @@ async def current_for_intake(db, intake_id, *, disposition: Optional[str] = None
         WHERE d.intake_id = CAST(:i AS uuid)
           AND (CAST(:disp AS text) IS NULL OR d.disposition = CAST(:disp AS text))
         ORDER BY s.line_number
-        LIMIT :lim OFFSET :off""")
+        LIMIT :lim OFFSET :off""")  # nosec B608  # BEX-B608-09: module-constant view name; values bound
     rows = (await db.execute(sql, {"i": str(intake_id), "disp": disposition,
                                    "lim": limit, "off": offset})).mappings().all()
     return [dict(r) for r in rows]
@@ -103,7 +103,7 @@ async def counts_for_intake(db, intake_id) -> Dict[str, int]:
     rows = (await db.execute(text(f"""
         SELECT disposition, count(*) AS n
         FROM {tm.CURRENT_DISPOSITIONS_VIEW}
-        WHERE intake_id = CAST(:i AS uuid) GROUP BY disposition"""),
+        WHERE intake_id = CAST(:i AS uuid) GROUP BY disposition"""),  # nosec B608  # BEX-B608-09: module-constant view name; values bound
         {"i": str(intake_id)})).all()
     out = {d: 0 for d in tm.DISPOSITIONS}
     for disposition, n in rows:
@@ -125,7 +125,7 @@ async def records_without_disposition(db, intake_id) -> int:
     return int((await db.execute(text(f"""
         SELECT count(*) FROM rce_source_records s
         LEFT JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = s.id
-        WHERE s.source_intake_id = CAST(:i AS uuid) AND d.id IS NULL"""),
+        WHERE s.source_intake_id = CAST(:i AS uuid) AND d.id IS NULL"""),  # nosec B608  # BEX-B608-09: module-constant view name; values bound
         {"i": str(intake_id)})).scalar() or 0)
 
 

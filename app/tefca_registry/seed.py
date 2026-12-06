@@ -994,7 +994,9 @@ def _print_report(gen, counts, doc_path):
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    from app.core.logging_config import redacting_stream_handler
+    logging.basicConfig(level=logging.INFO, handlers=[redacting_stream_handler(
+        "%(levelname)s %(name)s: %(message)s")])
     gen, counts, doc_path = asyncio.run(run())
     ok = _print_report(gen, counts, doc_path)
     return 0 if ok else 1

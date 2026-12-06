@@ -613,7 +613,7 @@ async def _record_level_counts(db, intake_uuid, sub) -> Dict[str, Any]:
     ))).one()
     held = int((await db.execute(text(
         f"SELECT count(*) FROM {tm.CURRENT_DISPOSITIONS_VIEW} "
-        "WHERE intake_id = CAST(:i AS uuid) AND disposition = 'HELD'"),
+        "WHERE intake_id = CAST(:i AS uuid) AND disposition = 'HELD'"),  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
         {"i": str(intake_uuid)})).scalar() or 0)
     return {
         "held_records": held,
@@ -680,7 +680,7 @@ _DISPOSITION_SQL = f"""
               AND (CAST(:sev AS TEXT[]) IS NULL OR i.severity = ANY(CAST(:sev AS TEXT[])))
               AND (CAST(:res AS TEXT[]) IS NULL OR i.resolution = ANY(CAST(:res AS TEXT[])))
               AND (CAST(:rule AS TEXT) IS NULL OR i.rule_id = :rule)))
-"""
+"""  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
 
 
 def _rule_titles() -> Dict[str, str]:
@@ -719,7 +719,7 @@ async def _enrich_dispositions(db, intake_uuid, rows: List[Dict[str, Any]]) -> N
             FROM rce_issues i
             WHERE i.source_record_id = ANY(CAST(:ids AS uuid[]))
               AND i.run_id = {_CURRENT_RUN_SQL}
-            ORDER BY i.issue_code"""), {"i": str(intake_uuid), "ids": ids})).mappings():
+            ORDER BY i.issue_code"""), {"i": str(intake_uuid), "ids": ids})).mappings():  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
             findings.setdefault(r["rid"], []).append(dict(r))
         for r in (await db.execute(text("""
             SELECT DISTINCT ON (cd.source_record_id) cd.source_record_id::text AS rid,
@@ -856,7 +856,7 @@ async def list_dispositions(db, intake_id, *, disposition: Optional[str] = None,
         "finding_filter": bool(sev or res or rule or has_findings),
     }
     total = int((await db.execute(
-        text(f"SELECT count(*) FROM ({_DISPOSITION_SQL}) x"), params)).scalar() or 0)
+        text(f"SELECT count(*) FROM ({_DISPOSITION_SQL}) x"), params)).scalar() or 0)  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
     rows = (await db.execute(
         text(f"{_DISPOSITION_SQL} ORDER BY s.line_number LIMIT :lim OFFSET :off"),
         {**params, "lim": limit, "off": offset})).mappings().all()

@@ -258,7 +258,7 @@ async def run_totals(db, *, snapshot_id, intake_id, run_id: str) -> Dict[str, An
     """Committed totals for one run (counts only) - the server-side progress checkpoint."""
     rows = (await db.execute(text(
         f"SELECT outcome, count(*), count(DISTINCT source_record_id), max(line_number) FROM {TABLE} "
-        "WHERE source_snapshot_id = :s AND source_intake_id = :i AND run_id = :r GROUP BY 1"),
+        "WHERE source_snapshot_id = :s AND source_intake_id = :i AND run_id = :r GROUP BY 1"),  # nosec B608  # BEX-B608-11: module-constant table name; values bound
         {"s": snapshot_id, "i": intake_id, "r": run_id})).all()
     by = {o: 0 for o in OUTCOMES}
     total = distinct = 0

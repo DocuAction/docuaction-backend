@@ -3077,7 +3077,7 @@ async def qa_audit_trail(
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = (await db.execute(text(
         "SELECT id, review_id, gate_name, gate_type, old_state, new_state, passed, score, "
-        "threshold, failures, triggered_by, created_at FROM tefca_qa_audit" + where +
+        "threshold, failures, triggered_by, created_at FROM tefca_qa_audit" + where +  # nosec B608  # BEX-B608-02: WHERE built from fixed clause literals; values bound
         " ORDER BY created_at DESC LIMIT :lim"), params)).mappings().all()
     return {"total": len(rows), "audit": [
         {**dict(r), "id": str(r["id"]), "review_id": str(r["review_id"]) if r["review_id"] else None,

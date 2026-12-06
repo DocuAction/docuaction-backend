@@ -13,8 +13,8 @@ from app.core.config import settings
 from app.core.database import engine, Base
 
 # Structured JSON logging with request/job/build correlation and credential
-# redaction (app/core/logging_config.py). DOCUACTION_LOG_FORMAT=plain restores
-# the pre-remediation basicConfig shape. Installed before anything else logs.
+# redaction (app/core/logging_config.py). DOCUACTION_LOG_FORMAT=plain gives a
+# human-readable line; redaction applies to it too. Installed before anything else logs.
 from app.core.logging_config import configure_logging  # noqa: E402
 configure_logging()
 logger = logging.getLogger("docuaction")

@@ -145,7 +145,7 @@ def configured_sources() -> Dict[str, bool]:
 
 async def _eligible_count(db, intake_id) -> int:
     return int((await db.execute(
-        text(f"SELECT count(*) FROM ({_ELIGIBLE_SQL}) e"), {"i": str(intake_id)})).scalar() or 0)
+        text(f"SELECT count(*) FROM ({_ELIGIBLE_SQL}) e"), {"i": str(intake_id)})).scalar() or 0)  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 
 async def _verification_rows(db, intake_id) -> Iterable:
@@ -153,7 +153,7 @@ async def _verification_rows(db, intake_id) -> Iterable:
     return (await db.execute(text(f"""
         SELECT v.source, v.verification_status, v.detail, v.entity_id
         FROM tefca_verifications v
-        WHERE v.entity_id IN ({_ELIGIBLE_SQL})"""), {"i": str(intake_id)})).all()
+        WHERE v.entity_id IN ({_ELIGIBLE_SQL})"""), {"i": str(intake_id)})).all()  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 
 async def _dimension_rows(db, intake_id) -> Iterable:
@@ -167,7 +167,7 @@ async def _dimension_rows(db, intake_id) -> Iterable:
         WHERE d.entity_id IN (SELECT CAST(canonical_entity_id AS TEXT)
                               FROM rce_curated_records
                               WHERE source_intake_id = CAST(:i AS uuid)
-                                AND canonical_entity_id IS NOT NULL)"""),
+                                AND canonical_entity_id IS NOT NULL)"""),  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
         {"i": str(intake_id)})).all()
 
 
@@ -219,7 +219,7 @@ EVIDENCE_ROWS_CTE_SQL = f"""
                     WHEN 'FAIL' THEN 'failed' WHEN 'CONFLICT' THEN 'failed' ELSE NULL END) END AS outcome
         FROM tefca_dimension_evidence d
         WHERE d.entity_id IN (SELECT eid FROM pop_text))
-"""
+"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 _COVERAGE_COUNTS_SQL = f"""
     WITH pop_uuid AS (
@@ -237,7 +237,7 @@ _COVERAGE_COUNTS_SQL = f"""
            count(DISTINCT eid) FILTER (WHERE outcome = 'failed') AS failed,
            count(DISTINCT eid) FILTER (WHERE outcome = 'unavailable') AS unavailable
     FROM rows WHERE key IS NOT NULL GROUP BY key
-"""
+"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 
 async def coverage_counts(db, intake_id) -> Dict[str, Dict[str, int]]:
@@ -364,11 +364,11 @@ _SAM_LEG_ROWS_CTE = f"""
                     WHEN leg = 'leg_not_recorded' THEN 'not_interpreted'
                     ELSE 'other' END AS outcome
         FROM leg_rows)
-"""
+"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 _SAM_LEG_COUNTS_SQL = _SAM_LEG_ROWS_CTE + (
-    "SELECT leg, outcome, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg, outcome")
+    "SELECT leg, outcome, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg, outcome")  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 _SAM_LEG_ENTITIES_SQL = _SAM_LEG_ROWS_CTE + (
-    "SELECT leg, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg")
+    "SELECT leg, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg")  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 
 def _empty_sam_legs() -> Dict[str, Any]:
@@ -612,7 +612,7 @@ _STATE_ROWS_SQL = f"""
            count(*) FILTER (WHERE disabled AND NOT any_attempt) AS not_attempted_disabled_only,
            count(*) AS with_evidence_row
     FROM per_entity GROUP BY key
-"""
+"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
 
 #: `not_attempted_disabled`      entities with >=1 row recording "not attempted - disabled for this run"
 #: `not_attempted_disabled_only` ... and NO row of any other kind for the source (never actually asked)
