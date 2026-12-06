@@ -76,13 +76,13 @@ async def compare_documents_endpoint(
 
         # Extract text
         from app.services.document_extractor import (
-            DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+            DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
         )
         try:
             text = await extract_text(doc.file_path, doc.file_type,
                                       transfer_audit=make_transfer_audit(db, user, doc))
         except DocumentExtractionError as e:
-            raise extraction_http_exception(e)
+            return extraction_error_response(e, document_id=doc.id)
         except Exception as e:
             logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
             raise HTTPException(500, "Failed to read document.")
@@ -173,13 +173,13 @@ async def extract_structured_endpoint(
         raise HTTPException(404, "Document not found")
 
     from app.services.document_extractor import (
-        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
     )
     try:
         text = await extract_text(doc.file_path, doc.file_type,
                                   transfer_audit=make_transfer_audit(db, user, doc))
     except DocumentExtractionError as e:
-        raise extraction_http_exception(e)
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
         logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
         raise HTTPException(500, "Failed to read document.")

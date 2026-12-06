@@ -497,17 +497,19 @@ async def process_file(
     await db.refresh(doc)
     # Extract text properly
     from app.services.document_extractor import (
-        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
     )
     try:
         text = await extract_text(str(fpath), ext.replace(".", ""),
                                   transfer_audit=make_transfer_audit(db, user, doc))
     except DocumentExtractionError as e:
         # Known outcome (encrypted, scanned, damaged, over a limit): a clear
-        # 4xx with a machine code, never a 500 and never the file as text.
-        doc.status = "failed"
+        # answer with a machine code, never a 500 and never the file as text.
+        # A transient outcome (reader busy / unavailable) says nothing about
+        # the document, so the document stays available for another attempt.
+        doc.status = "uploaded" if e.transient else "failed"
         await db.commit()
-        raise extraction_http_exception(e)
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
         doc.status = "failed"
         await db.commit()
@@ -680,13 +682,13 @@ async def generate_output(
     await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
     # Extract text PROPERLY using document_extractor
     from app.services.document_extractor import (
-        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
     )
     try:
         text = await extract_text(doc.file_path, doc.file_type,
                                   transfer_audit=make_transfer_audit(db, user, doc))
     except DocumentExtractionError as e:
-        raise extraction_http_exception(e)
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
         logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
         raise HTTPException(500, "Failed to read document.")
