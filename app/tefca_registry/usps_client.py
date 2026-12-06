@@ -32,11 +32,16 @@ Never raises to the caller. Every failure path returns a `USPSAddressResult` wit
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import logging
+import math
 import os
+import random
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from collections import deque
+from datetime import timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from pydantic import BaseModel, Field
@@ -66,7 +71,41 @@ BASE_URLS = {
 # fail identically on repeat, and retrying it only spends quota and latency.
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRIES = 3
-BACKOFF_SCHEDULE = (1.0, 2.0, 4.0)
+
+
+def _env_float(name: str, default: float) -> float:
+    """A positive, finite number from the environment, or `default`. A typo in
+    an App Service setting must not stop the module importing."""
+    try:
+        value = float(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+# BOUNDED EXPONENTIAL BACKOFF WITH JITTER (2026-12-05). The un-jittered
+# ceilings double from BACKOFF_BASE_S and never exceed BACKOFF_MAX_S; each real
+# wait is drawn from [ceiling/2, ceiling] so many workers that failed together
+# do not retry together. BACKOFF_SCHEDULE keeps the ceilings for reference.
+BACKOFF_BASE_S = 1.0
+BACKOFF_MAX_S = 8.0
+BACKOFF_SCHEDULE = tuple(min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** i)
+                         for i in range(MAX_RETRIES))
+
+# A `Retry-After` up to this long is honoured in place of the backoff. A longer
+# one is not waited out inside a request: the call returns at once and no
+# address call is made again until the time USPS gave has passed.
+RETRY_AFTER_MAX_S = _env_float("USPS_RETRY_AFTER_MAX_S", 30.0)
+# Total time one address check may spend asleep across all of its retries.
+MAX_TOTAL_WAIT_S = 30.0
+
+# QUOTA (2026-12-05). https://devs.usps.com/getting-started: the default API
+# product gives OAuth, Addresses and others "each with a quota of 60 calls per
+# hour". The application's actual quota must be confirmed with USPS before
+# operational use; set USPS_CALLS_PER_HOUR to it. Calls beyond the budget are
+# refused at once (failure kind `quota_deferred`), never queued or slept on.
+DEFAULT_CALLS_PER_HOUR = 60.0
+QUOTA_WINDOW_S = 3600.0
 
 CIRCUIT_FAILURE_THRESHOLD = 5
 CIRCUIT_COOLDOWN_S = 300.0
@@ -97,6 +136,8 @@ FAILURE_RATE_LIMITED = "rate_limited"                   # 429 after the bounded 
 FAILURE_INVALID_REQUEST = "invalid_request"             # 400 / 404: USPS could not use the input
 FAILURE_CIRCUIT_OPEN = "circuit_open"
 FAILURE_UPSTREAM = "upstream_error"                     # 5xx, bad body, network, timeout
+FAILURE_QUOTA_DEFERRED = "quota_deferred"               # our hourly budget is spent; no call made
+FAILURE_TOKEN_INVALID = "token_response_invalid"        # 200 from the token endpoint we cannot use
 
 
 # ── Models (REFINEMENT 8) ────────────────────────────────────────────────────
@@ -293,6 +334,86 @@ class CircuitBreaker:
                 "retrying in %.0fs)", self.consecutive_failures, self.cooldown_s)
 
 
+# ── Quota and Retry-After (2026-12-05) ───────────────────────────────────────
+
+class QuotaLimiter:
+    """At most `calls_per_hour` calls in any rolling hour, per USPS API product.
+
+    Refuses rather than waits: `try_acquire` answers at once, so a request path
+    never sleeps for quota. `block_for` records a time USPS told us to stay away
+    (a long `Retry-After`); nothing is acquired until it has passed."""
+
+    def __init__(self, calls_per_hour: float, *, window_s: float = QUOTA_WINDOW_S,
+                 clock=time.monotonic):
+        self.limit = max(1, int(calls_per_hour))
+        self.window_s = window_s
+        self._clock = clock
+        self._calls: deque = deque()
+        self._blocked_until = 0.0
+
+    def _prune(self, now: float) -> None:
+        while self._calls and now - self._calls[0] >= self.window_s:
+            self._calls.popleft()
+
+    def try_acquire(self) -> bool:
+        now = self._clock()
+        if now < self._blocked_until:
+            return False
+        self._prune(now)
+        if len(self._calls) >= self.limit:
+            return False
+        self._calls.append(now)
+        return True
+
+    def block_for(self, seconds: float) -> None:
+        self._blocked_until = max(self._blocked_until, self._clock() + max(0.0, seconds))
+
+    def retry_in(self) -> float:
+        """Seconds until a call would be allowed again (0 when one is)."""
+        now = self._clock()
+        self._prune(now)
+        waits = [self._blocked_until - now]
+        if len(self._calls) >= self.limit:
+            waits.append(self._calls[0] + self.window_s - now)
+        return max(0.0, *waits)
+
+    def snapshot(self) -> Dict[str, Any]:
+        now = self._clock()
+        self._prune(now)
+        return {"limit_per_hour": self.limit, "used_in_window": len(self._calls),
+                "retry_in_s": int(math.ceil(self.retry_in()))}
+
+
+def _retry_after_seconds(value: Optional[str], *, now: float) -> Optional[float]:
+    """A `Retry-After` header as seconds from `now` (a wall-clock timestamp).
+
+    Both RFC 9110 forms: delay-seconds ("120") and an HTTP-date ("Wed, 21 Oct
+    2026 07:28:00 GMT"). None when absent or unreadable - the caller then uses
+    its own backoff. A date in the past is 0."""
+    if not value or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = when.timestamp() - now
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _equal_jitter(ceiling: float) -> float:
+    return random.uniform(ceiling / 2.0, ceiling)
+
+
 # ── Safe logging (REFINEMENT 5) ──────────────────────────────────────────────
 
 _NEVER_LOG = ("token", "access_token", "client_secret", "authorization", "secret")
@@ -415,7 +536,9 @@ class USPSClient:
                  environment: Optional[str] = None,
                  timeout_s: float = DEFAULT_TIMEOUT_S,
                  transport: Optional[httpx.AsyncBaseTransport] = None,
-                 clock=time.monotonic):
+                 clock=time.monotonic,
+                 calls_per_hour: Optional[float] = None,
+                 wallclock=time.time):
         # Read at construction, not at import, so adding the App Service settings
         # and restarting is enough to activate this — no code change, which is
         # the whole point of shipping it unconfigured.
@@ -454,10 +577,20 @@ class USPSClient:
         self._auth_error: Optional[Dict[str, Any]] = None
         self._auth_hold_until: float = 0.0
 
+        # One budget per USPS API product: the token endpoint (OAuth) and the
+        # address endpoint (Addresses) each have their own quota.
+        budget = (calls_per_hour if calls_per_hour is not None
+                  else _env_float("USPS_CALLS_PER_HOUR", DEFAULT_CALLS_PER_HOUR))
+        self.address_quota = QuotaLimiter(budget, clock=clock)
+        self.token_quota = QuotaLimiter(budget, clock=clock)
+        # Retry-After dates are wall-clock; everything else here is monotonic.
+        self._wallclock = wallclock
+
         # Injectable so tests exercise the backoff schedule without sleeping
         # through it. Retry timing is behaviour worth testing; 7 real seconds of
-        # it per test is not.
+        # it per test is not. `_jitter` maps a backoff ceiling to the real wait.
         self._sleep = asyncio.sleep
+        self._jitter = _equal_jitter
 
     @property
     def configured(self) -> bool:
@@ -477,20 +610,30 @@ class USPSClient:
         self._token_expires_at = 0.0
 
     async def _get_token(self) -> Optional[str]:
-        """Cached client-credentials token, fetched on demand.
+        """Cached client-credentials token, or None. See `_token_or_failure`."""
+        token, _ = await self._token_or_failure()
+        return token
 
-        The lock keeps a burst of concurrent verifications from firing N token
-        requests at once when the cache is cold — USPS counts those.
+    async def _token_or_failure(self) -> Tuple[Optional[str], Optional[str]]:
+        """(token, None), or (None, the FAILURE_* kind saying why there is none).
+
+        Cached, fetched on demand. The lock keeps a burst of concurrent
+        verifications from firing N token requests at once when the cache is
+        cold — USPS counts those. Never raises: a token response that cannot be
+        used (not an object, no token, an unreadable `expires_in`) is a
+        `token_response_invalid` result (review finding F-10, 2026-12-05).
         """
         if self._token_valid():
-            return self._token
+            return self._token, None
         if self._auth_on_hold():           # known-bad credentials: do not ask again yet
-            return None
+            return None, FAILURE_CREDENTIALS_REJECTED
         async with self._token_lock:
             if self._token_valid():        # another waiter refreshed it
-                return self._token
+                return self._token, None
             if self._auth_on_hold():       # another waiter was just rejected
-                return None
+                return None, FAILURE_CREDENTIALS_REJECTED
+            if not self.token_quota.try_acquire():
+                return None, FAILURE_QUOTA_DEFERRED
             started = time.perf_counter()
             request_id = uuid.uuid4().hex[:12]
             try:
@@ -504,7 +647,7 @@ class USPSClient:
                 _safe_log(logging.WARNING, "USPS token request failed",
                           request_id=request_id, endpoint=OAUTH_ENDPOINT,
                           error=type(e).__name__)
-                return None
+                return None, FAILURE_UPSTREAM
 
             latency_ms = (time.perf_counter() - started) * 1000
             if resp.status_code != 200:
@@ -512,7 +655,9 @@ class USPSClient:
                 # configuration fault, not a transient one, and it is worth
                 # surfacing on /health rather than burying in a retry count.
                 usps_code, usps_error, usps_description = self._oauth_error(resp)
+                kind = FAILURE_UPSTREAM
                 if resp.status_code == 401 or usps_code == "invalid_client":
+                    kind = FAILURE_CREDENTIALS_REJECTED
                     self._auth_failed = True
                     self._auth_error = {
                         "http_status": resp.status_code,
@@ -522,27 +667,32 @@ class USPSClient:
                         "environment": self.environment,
                     }
                     self._auth_hold_until = self._clock() + AUTH_FAILURE_HOLD_S
+                elif resp.status_code == 429:
+                    kind = FAILURE_RATE_LIMITED
+                    retry_after = _retry_after_seconds(
+                        resp.headers.get("Retry-After"), now=self._wallclock())
+                    if retry_after:
+                        self.token_quota.block_for(retry_after)
                 _safe_log(logging.WARNING, "USPS token rejected",
                           request_id=request_id, endpoint=OAUTH_ENDPOINT,
                           http_status=resp.status_code,
                           usps_error=usps_error, usps_description=usps_description,
                           latency_ms=round(latency_ms, 1))
-                return None
+                return None, kind
 
             try:
                 payload = resp.json()
             except Exception:  # noqa: BLE001
-                _safe_log(logging.WARNING, "USPS token response was not JSON",
-                          request_id=request_id, endpoint=OAUTH_ENDPOINT)
-                return None
+                payload = None
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            expires_in = self._expires_in(payload) if token else None
+            if not token or not isinstance(token, str) or expires_in is None:
+                _safe_log(logging.WARNING, "USPS token response could not be used",
+                          request_id=request_id, endpoint=OAUTH_ENDPOINT,
+                          body_type=type(payload).__name__,
+                          has_access_token=bool(token))
+                return None, FAILURE_TOKEN_INVALID
 
-            token = payload.get("access_token")
-            if not token:
-                _safe_log(logging.WARNING, "USPS token response had no access_token",
-                          request_id=request_id, endpoint=OAUTH_ENDPOINT)
-                return None
-
-            expires_in = float(payload.get("expires_in", 3600) or 3600)
             self._token = token
             self._token_expires_at = self._clock() + max(
                 0.0, expires_in - TOKEN_REFRESH_MARGIN_S)
@@ -552,7 +702,23 @@ class USPSClient:
             _safe_log(logging.INFO, "USPS token acquired",
                       request_id=request_id, endpoint=OAUTH_ENDPOINT,
                       http_status=200, latency_ms=round(latency_ms, 1))
-            return self._token
+            return self._token, None
+
+    @staticmethod
+    def _expires_in(payload: Dict[str, Any]) -> Optional[float]:
+        """Seconds the token lives, or None when the value cannot be read.
+        Absent, null, empty or 0 keep the earlier default of 3600 s; a string
+        number is accepted (USPS's own example sends one)."""
+        raw = payload.get("expires_in")
+        if raw in (None, "", 0, "0"):
+            return 3600.0
+        if isinstance(raw, bool):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
 
     def _auth_on_hold(self) -> bool:
         return self._auth_failed and self._clock() < self._auth_hold_until
@@ -601,34 +767,55 @@ class USPSClient:
 
     # ── Request execution (REFINEMENTS 3 + 4) ────────────────────────────────
 
-    async def _request_with_retries(self, params: Dict[str, str], *,
-                                    request_id: str) -> Optional[httpx.Response]:
+    def _backoff(self, attempt: int) -> float:
+        """The wait before retry number `attempt + 1`: a jittered draw below the
+        doubling ceiling, never above BACKOFF_MAX_S."""
+        ceiling = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** attempt)
+        return min(ceiling, max(0.0, self._jitter(ceiling)))
+
+    async def _request_with_retries(
+            self, params: Dict[str, str], *,
+            request_id: str) -> Tuple[Optional[httpx.Response], Optional[str]]:
         """GET the address endpoint, retrying only what is worth retrying.
 
-        Returns the response (any status), or None when the request could not be
-        completed at all. A 4xx comes back as a response — the caller needs the
-        status to decide what to report.
+        Returns (response, None) for any status, or (None, FAILURE_* kind) when
+        no response could be had: no token, the hourly budget is spent, or the
+        request failed on every attempt. A 4xx comes back as a response — the
+        caller needs the status to decide what to report.
+
+        Waits are bounded three ways: at most MAX_RETRIES retries, each wait at
+        most BACKOFF_MAX_S (or a `Retry-After` up to RETRY_AFTER_MAX_S), and at
+        most MAX_TOTAL_WAIT_S asleep in total. A longer `Retry-After` is not
+        waited out here; it is recorded so later calls are refused until then.
         """
         attempt = 0
         refreshed_once = False
+        waited = 0.0
         while True:
-            token = await self._get_token()
+            token, failure = await self._token_or_failure()
             if not token:
-                return None
+                return None, failure
+            if not self.address_quota.try_acquire():
+                _safe_log(logging.INFO, "USPS hourly budget used — not calling",
+                          request_id=request_id, endpoint=ADDRESS_ENDPOINT,
+                          retry_in_s=round(self.address_quota.retry_in()))
+                return None, FAILURE_QUOTA_DEFERRED
             try:
                 resp = await self._http.get(
                     ADDRESS_ENDPOINT, params=params,
                     headers={"Authorization": f"Bearer {token}"},
                 )
             except Exception as e:  # noqa: BLE001
-                if attempt < MAX_RETRIES:
-                    await self._sleep(BACKOFF_SCHEDULE[attempt])
+                delay = self._backoff(attempt)
+                if attempt < MAX_RETRIES and waited + delay <= MAX_TOTAL_WAIT_S:
+                    await self._sleep(delay)
+                    waited += delay
                     attempt += 1
                     continue
                 _safe_log(logging.WARNING, "USPS address request failed",
                           request_id=request_id, endpoint=ADDRESS_ENDPOINT,
                           error=type(e).__name__, attempts=attempt + 1)
-                return None
+                return None, FAILURE_UPSTREAM
 
             # REFINEMENT 4 — a 401 on the address call means the token went stale
             # early. Clear, refetch, retry ONCE. A second 401 is a real auth
@@ -642,19 +829,35 @@ class USPSClient:
                 continue
             if resp.status_code == 401:
                 self._auth_failed = True
-                return resp
+                return resp, None
 
-            if resp.status_code in RETRYABLE_STATUSES and attempt < MAX_RETRIES:
-                delay = BACKOFF_SCHEDULE[attempt]
-                _safe_log(logging.INFO, "USPS transient status — backing off",
-                          request_id=request_id, endpoint=ADDRESS_ENDPOINT,
-                          http_status=resp.status_code, retry_in_s=delay,
-                          attempt=attempt + 1)
-                await self._sleep(delay)
-                attempt += 1
-                continue
+            if resp.status_code in RETRYABLE_STATUSES:
+                retry_after = _retry_after_seconds(resp.headers.get("Retry-After"),
+                                                   now=self._wallclock())
+                if retry_after is not None and retry_after > RETRY_AFTER_MAX_S:
+                    # USPS asked for longer than a request may wait. Do not wait,
+                    # and do not call the address endpoint again until then.
+                    self.address_quota.block_for(retry_after)
+                    _safe_log(logging.WARNING, "USPS asked to wait longer than allowed — not retrying",
+                              request_id=request_id, endpoint=ADDRESS_ENDPOINT,
+                              http_status=resp.status_code,
+                              retry_after_s=round(retry_after))
+                    return resp, None
+                delay = retry_after if retry_after is not None else self._backoff(attempt)
+                if attempt < MAX_RETRIES and waited + delay <= MAX_TOTAL_WAIT_S:
+                    _safe_log(logging.INFO, "USPS transient status — backing off",
+                              request_id=request_id, endpoint=ADDRESS_ENDPOINT,
+                              http_status=resp.status_code, retry_in_s=round(delay, 2),
+                              from_retry_after=retry_after is not None,
+                              attempt=attempt + 1)
+                    await self._sleep(delay)
+                    waited += delay
+                    attempt += 1
+                    continue
+                if retry_after:
+                    self.address_quota.block_for(retry_after)
 
-            return resp
+            return resp, None
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -703,16 +906,37 @@ class USPSClient:
             params["ZIPCode"] = zip5.strip()
 
         started = time.perf_counter()
-        resp = await self._request_with_retries(params, request_id=request_id)
+        resp, failure = await self._request_with_retries(params, request_id=request_id)
         latency_ms = (time.perf_counter() - started) * 1000
 
         if resp is None:
-            if self._auth_on_hold():       # the token request itself was just rejected
+            if failure == FAILURE_CREDENTIALS_REJECTED or self._auth_on_hold():
+                # The token request itself was just rejected.
                 self.circuit.release_probe()   # if this was the half-open probe, free the slot
                 self.metrics.record_error()
                 self.metrics.record_fallback()
                 return self._credentials_rejected().model_copy(
                     update={"latency_ms": round(latency_ms, 2)})
+            if failure == FAILURE_QUOTA_DEFERRED:
+                # Our own budget, not USPS's health: no circuit failure, no call.
+                self.circuit.release_probe()
+                self.metrics.record_fallback()
+                retry_in = max(self.address_quota.retry_in(), self.token_quota.retry_in())
+                return USPSAddressResult(
+                    available=False, method="usps_error",
+                    failure_kind=FAILURE_QUOTA_DEFERRED,
+                    error=(f"USPS call budget for this hour is used; no call was made "
+                           f"(next call allowed in about {int(math.ceil(retry_in))} s). "
+                           f"This is not a finding about the address."),
+                    latency_ms=round(latency_ms, 2))
+            if failure == FAILURE_TOKEN_INVALID:
+                return self._fail(request_id, latency_ms, city, state,
+                                  "USPS token response could not be used", 200,
+                                  kind=FAILURE_TOKEN_INVALID)
+            if failure == FAILURE_RATE_LIMITED:
+                return self._fail(request_id, latency_ms, city, state,
+                                  "USPS token endpoint returned HTTP 429", 429,
+                                  kind=FAILURE_RATE_LIMITED)
             return self._fail(request_id, latency_ms, city, state,
                               "request could not be completed", None)
 
@@ -729,6 +953,9 @@ class USPSClient:
         except Exception:  # noqa: BLE001
             return self._fail(request_id, latency_ms, city, state,
                               "USPS response was not JSON", resp.status_code)
+        if not isinstance(payload, dict):
+            return self._fail(request_id, latency_ms, city, state,
+                              "USPS response was not a JSON object", resp.status_code)
 
         result = self._parse(payload, street=street, city=city, state=state,
                              zip5=zip5, latency_ms=latency_ms)
@@ -761,14 +988,19 @@ class USPSClient:
     @staticmethod
     def _parse(payload: Dict[str, Any], *, street: str, city: str, state: str,
                zip5: str, latency_ms: float) -> USPSAddressResult:
-        address = payload.get("address") or {}
-        extra = payload.get("additionalInfo") or {}
+        address = payload.get("address")
+        address = address if isinstance(address, dict) else {}
+        extra = payload.get("additionalInfo")
+        extra = extra if isinstance(extra, dict) else {}
 
-        out_street = (address.get("streetAddress") or "").strip()
-        out_city = (address.get("city") or "").strip()
-        out_state = (address.get("state") or "").strip()
-        out_zip5 = (address.get("ZIPCode") or "").strip()
-        out_zip4 = (address.get("ZIPPlus4") or "").strip()
+        def text(value) -> str:
+            return value.strip() if isinstance(value, str) else ""
+
+        out_street = text(address.get("streetAddress"))
+        out_city = text(address.get("city"))
+        out_state = text(address.get("state"))
+        out_zip5 = text(address.get("ZIPCode"))
+        out_zip4 = text(address.get("ZIPPlus4"))
 
         dpv = str(extra.get("DPVConfirmation") or "").strip().upper()
         # Y = the whole address is deliverable. D and S mean the primary number
@@ -825,6 +1057,9 @@ class USPSClient:
             "environment": self.environment,
             "circuit_breaker": self.circuit.status,
             "metrics": self.metrics_snapshot(),
+            # Call budget per USPS API product (counts and times only).
+            "quota": {"addresses": self.address_quota.snapshot(),
+                      "oauth": self.token_quota.snapshot()},
         }
         if include_auth_detail and self._auth_failed and self._auth_error:
             # USPS's own words for WHY, so an operator does not have to guess

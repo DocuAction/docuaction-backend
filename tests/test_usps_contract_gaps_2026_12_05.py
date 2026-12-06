@@ -59,6 +59,7 @@ def _client(handler, **kw) -> USPSClient:
         client.slept.append(seconds)
 
     client._sleep = _sleep
+    client._jitter = lambda ceiling: ceiling   # deterministic: assert the ceilings
     return client
 
 
@@ -184,8 +185,12 @@ def test_a_429_that_clears_on_retry_is_an_ordinary_usps_answer():
 
 # -- source unavailable at the token endpoint -----------------------------------
 
-@pytest.mark.parametrize("status", [429, 503])
-def test_a_busy_token_endpoint_is_a_source_outage_not_a_rejected_credential(status):
+# 2026-12-05 (resilience branch): a 429 from the token endpoint is now named
+# `rate_limited` rather than `upstream_error`; it is still not held as a
+# rejected credential, which is what this test is about.
+@pytest.mark.parametrize("status,kind", [(429, uc.FAILURE_RATE_LIMITED),
+                                         (503, uc.FAILURE_UPSTREAM)])
+def test_a_busy_token_endpoint_is_a_source_outage_not_a_rejected_credential(status, kind):
     calls = {"token": 0, "address": 0}
 
     def handler(request):
@@ -198,7 +203,7 @@ def test_a_busy_token_endpoint_is_a_source_outage_not_a_rejected_credential(stat
     client = _client(handler, clock=FakeClock())
     first = _check(client)
     assert first.available is False and first.method == "usps_error"
-    assert first.failure_kind == uc.FAILURE_UPSTREAM
+    assert first.failure_kind == kind
     assert first.dpv_confirmed is False and first.standardized_street is None
     assert calls["address"] == 0
     _check(client)

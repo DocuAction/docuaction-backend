@@ -58,6 +58,7 @@ def _client(handler, **kw) -> USPSClient:
         client.slept.append(seconds)
 
     client._sleep = _sleep
+    client._jitter = lambda ceiling: ceiling   # deterministic: assert the ceilings
     return client
 
 
