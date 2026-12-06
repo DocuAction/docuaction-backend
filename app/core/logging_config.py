@@ -12,7 +12,8 @@ authorization, api_key, connection string, cookie) are replaced with
 text are masked too. This is a last line of defence, not permission to log
 credentials.
 
-Opt out with DOCUACTION_LOG_FORMAT=plain (the pre-remediation basicConfig).
+DOCUACTION_LOG_FORMAT=plain selects a human-readable line instead of JSON;
+redaction still applies to it (RedactingFormatter).
 """
 
 from __future__ import annotations
@@ -502,8 +503,37 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
+class RedactingFormatter(logging.Formatter):
+    """Plain-text formatter with the same credential redaction as JsonFormatter.
+
+    The whole rendered line - message, exception text and traceback - goes
+    through `redact_text`, so choosing the human-readable format never turns
+    redaction off (FS-23, 2026-12-05: `DOCUACTION_LOG_FORMAT=plain` previously
+    installed a bare `logging.Formatter`).
+    """
+
+    def format(self, record: logging.LogRecord) -> str:  # noqa: A003
+        return redact_text(super().format(record))
+
+
+#: Plain layout used by `DOCUACTION_LOG_FORMAT=plain` (unchanged shape).
+PLAIN_LOG_FORMAT = "%(asctime)s %(levelname)s:%(name)s:%(message)s"
+
+
+def redacting_stream_handler(fmt: str = PLAIN_LOG_FORMAT) -> logging.Handler:
+    """A stderr handler with the redacting plain formatter, for CLI entry points
+    (seed scripts) that would otherwise call a bare `logging.basicConfig`."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(RedactingFormatter(fmt))
+    return handler
+
+
 def configure_logging(level: str | int | None = None) -> str:
-    """Install the JSON formatter on the root logger. Returns the format used."""
+    """Install the root formatter. Returns the format used.
+
+    Both formats redact: `json` (default) via JsonFormatter, `plain` via
+    RedactingFormatter.
+    """
     fmt = os.environ.get("DOCUACTION_LOG_FORMAT", "json").strip().lower()
     level = level or os.environ.get("LOG_LEVEL", "INFO")
     root = logging.getLogger()
@@ -511,8 +541,7 @@ def configure_logging(level: str | int | None = None) -> str:
         root.removeHandler(handler)
     handler = logging.StreamHandler()
     if fmt == "plain":
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)s:%(name)s:%(message)s"))
+        handler.setFormatter(RedactingFormatter(PLAIN_LOG_FORMAT))
     else:
         fmt = "json"
         handler.setFormatter(JsonFormatter())
