@@ -46,8 +46,23 @@ Two further rules make the register fail closed (2026-12-06):
                change to the statement, or to a fragment it interpolates, makes
                the fingerprint differ and FAILS `validate` (exit 2) until the
                statement is re-reviewed and the register updated. Names imported
-               from other modules are outside the fingerprint. A marker is
-               accepted only on a module-level assignment.
+               A marker is accepted only on a module-level `NAME = value`
+               that is the only binding of NAME, and only when every name the
+               statement reads (followed transitively) is bound exactly once
+               in the same file by a plain module-level assignment or def, is
+               a builtin, or is a standard-library module bound by a plain
+               `import x`. Anything else (augmented assignment, unpacking, a
+               conditional / loop / with / try binding, a redefinition, a
+               `global`, a class, any other import) is refused: the statement
+               must be restructured or fixed, not excepted.
+
+  ONE MARKER   The marker must be the whole comment and the only marker in
+               it. Bandit honours the first marker in a comment, so a second
+               one, or another rule first, is rejected.
+
+  UNGOVERNED   An inline Semgrep suppression under app/ or scripts/, or a
+               Bandit configuration that skips tests or excludes paths, fails
+               validation. Both .py and .pyw files are checked.
 
   LIMITS       This script cannot tell who edited the register. A change that
                alters a statement, its fingerprint and nothing else while the
@@ -95,15 +110,27 @@ BANDIT_REQUIRED = ("id", "rule", "path", "occurrences", "justification",
 #: The one value of `approval_status` that counts. Compared exactly.
 APPROVED = "approved"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_UNASSIGNED = re.compile(r"to be assigned|tbd|unassigned|pending", re.I)
+_UNASSIGNED = re.compile(r"to be assigned|tbd|unassigned|pending|placeholder|unknown|n/a", re.I)
 EXIT_INVALID, EXIT_NOT_APPROVED = 2, 3
 _BANDIT_ID = re.compile(r"^BEX-(B\d{3})-\d{2,}$")
 #: At least as wide as Bandit's own pattern (`#\s*nosec:?\s*...`, no word
 #: boundary, any case): Bandit treats `# nosecx` or `#nosec_ok` as a blanket
 #: suppression, so the validator must see them too and reject them.
 _NOSEC = re.compile(r"#\s*nosec", re.I)
-#: The only accepted spelling: one rule, then the register id and a reason.
-_NOSEC_MARKER = re.compile(r"#\s*nosec (B\d{3})\s+# (BEX-B\d{3}-\d{2,}): \S.{9,}$")
+#: The only accepted spelling, and it must be the WHOLE comment: one rule, then
+#: the register id and a reason. Bandit honours the first marker in a comment,
+#: so the accepted marker has to be the first and the only one.
+_NOSEC_MARKER = re.compile(r"#\s*nosec (B\d{3})\s+# (BEX-B\d{3}-\d{2,}): \S.{9,}")
+_MARKER_WORD = re.compile(r"nosec", re.I)
+#: Suffixes Bandit scans in a recursive run.
+PYTHON_SUFFIXES = (".py", ".pyw")
+#: Where the Semgrep step looks, and the file kinds checked there for an inline
+#: Semgrep suppression (which nothing governs, so none is allowed).
+SEMGREP_ROOTS = (Path("app"), Path("scripts"))
+_SEMGREP_TEXT_SUFFIXES = PYTHON_SUFFIXES + (".yml", ".yaml", ".json", ".toml", ".cfg", ".ini", ".sh",
+                                            ".sql", ".js", ".ts", ".html", ".txt", ".md")
+_SEMGREP_SUPPRESSION = re.compile("no" + "sem", re.I)        # spelled in two parts on purpose
+_BANDIT_NARROWING_KEYS = ("skips", "exclude", "exclude_dirs", "tests", "targets")
 
 
 class ExceptionFileError(ValueError):
@@ -242,7 +269,7 @@ def find_nosec_markers(root: Path) -> Tuple[List[Tuple[str, int, str, str]], Lis
     """
     found: List[Tuple[str, int, str, str]] = []
     problems: List[str] = []
-    for py in sorted(root.rglob("*.py")):
+    for py in sorted(p for p in root.rglob("*") if p.suffix in PYTHON_SUFFIXES and p.is_file()):
         rel = f"{root.name}/{py.relative_to(root).as_posix()}"      # as the register spells it
         try:
             source = py.read_text(encoding="utf-8")
@@ -261,10 +288,11 @@ def find_nosec_markers(root: Path) -> Tuple[List[Tuple[str, int, str, str]], Lis
         for line, comment in comments:
             if not _NOSEC.search(comment):
                 continue
-            m = _NOSEC_MARKER.search(comment)
-            if not m:
+            m = _NOSEC_MARKER.fullmatch(comment.rstrip())
+            if not m or len(_MARKER_WORD.findall(comment)) != 1:
                 problems.append(f"{rel}:{line}: nosec marker must read "
-                                f"'# nosec BXXX  # BEX-BXXX-NN: reason' (one rule, a register id, a reason)")
+                                f"'# nosec BXXX  # BEX-BXXX-NN: reason' (one rule, a register id, a reason) "
+                                f"and be the whole comment, with no second marker")
                 continue
             found.append((rel, line, m.group(1), m.group(2)))
     return found, problems
@@ -280,7 +308,10 @@ def _normalised(source: str, first: int, last: int) -> str:
         if tok.type == tokenize.COMMENT:
             comments[tok.start[0]].append(tok.start[1])
     out = []
-    for number, line in enumerate(source.splitlines(), start=1):
+    # Numbered as `ast` and `tokenize` number them: a line ends at a newline and
+    # nowhere else. (`str.splitlines` also breaks at form feed, U+2028 and
+    # others, which would move the hashed window off the statement.)
+    for number, line in enumerate(source.split("\n"), start=1):
         if first <= number <= last:
             if comments.get(number):
                 line = line[:min(comments[number])]
@@ -289,19 +320,113 @@ def _normalised(source: str, first: int, last: int) -> str:
     return "\n".join(out)
 
 
-def _module_definitions(tree: ast.Module) -> Dict[str, ast.stmt]:
-    """Module-level name -> the statement that defines it (last one wins)."""
-    out: Dict[str, ast.stmt] = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            out[node.name] = node
-        elif isinstance(node, ast.Assign):
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_PLAIN, _DEF, _STDLIB_IMPORT, _OTHER = "assignment", "def", "stdlib import", "other"
+
+
+def _stored_names(target: ast.AST) -> List[str]:
+    return [n.id for n in ast.walk(target) if isinstance(n, ast.Name)]
+
+
+def _module_bindings(tree: ast.Module) -> Dict[str, List[Tuple[str, Any]]]:
+    """Every way each name is bound in the module's own scope: name -> [(kind, node)].
+
+    `kind` is "assignment" only for a statement directly in the module body of
+    the form `NAME = value` (or `NAME: T = value`), "def" for a function defined
+    directly in the module body, "stdlib import" for a plain `import x` of a
+    standard-library module there, and "other" for everything else: augmented
+    assignment, tuple unpacking, a binding inside if/for/while/with/try/match,
+    a loop or `with ... as` or `except ... as` target, `del`, a walrus, a class,
+    any other import, and a `global NAME` declared in any function.
+    """
+    out: Dict[str, List[Tuple[str, Any]]] = collections.defaultdict(list)
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+
+    def visit(node: ast.AST, top: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out[node.name].append((_DEF if top else _OTHER, node))
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Global):
+                    for name in inner.names:
+                        out[name].append((_OTHER, inner))
+            return
+        if isinstance(node, ast.ClassDef):
+            out[node.name].append((_OTHER, node))
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Global):
+                    for name in inner.names:
+                        out[name].append((_OTHER, inner))
+            return
+        if isinstance(node, ast.Assign):
+            plain = top and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
             for target in node.targets:
-                if isinstance(target, ast.Name):
-                    out[target.id] = node
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            out[node.target.id] = node
+                for name in _stored_names(target):
+                    out[name].append((_PLAIN if plain else _OTHER, node))
+        elif isinstance(node, ast.AnnAssign):
+            plain = top and isinstance(node.target, ast.Name) and node.value is not None
+            for name in _stored_names(node.target):
+                out[name].append((_PLAIN if plain else _OTHER, node))
+        elif isinstance(node, ast.AugAssign):
+            for name in _stored_names(node.target):
+                out[name].append((_OTHER, node))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                ok = top and alias.asname is None and alias.name.split(".")[0] in stdlib
+                out[bound].append((_STDLIB_IMPORT if ok else _OTHER, node))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                out[alias.asname or alias.name].append((_OTHER, node))
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                for name in _stored_names(target):
+                    out[name].append((_OTHER, node))
+        # Any other Store in this scope: loop / with / except / walrus / match targets.
+        for field, value in ast.iter_fields(node):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)) and field in ("targets", "target"):
+                continue
+            for child in (value if isinstance(value, list) else [value]):
+                if not isinstance(child, ast.AST):
+                    continue
+                if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    out[child.id].append((_OTHER, node))
+                elif isinstance(child, ast.ExceptHandler) and child.name:
+                    out[child.name].append((_OTHER, child))
+                    visit(child, False)
+                elif isinstance(child, ast.Lambda):
+                    continue
+                elif isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    # its loop variables live in its own scope; a walrus inside does not
+                    for inner in ast.walk(child):
+                        if isinstance(inner, ast.NamedExpr):
+                            out[inner.target.id].append((_OTHER, inner))
+                else:
+                    visit(child, False)
+
+    for statement in tree.body:
+        visit(statement, True)
     return out
+
+
+def _free_names(node: ast.AST) -> List[str]:
+    """Every name `node` reads; the caller separates the ones it binds itself."""
+    return sorted({n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)})
+
+
+def _local_names(node: ast.AST) -> set:
+    """Names bound inside `node` (parameters, assignments, loop and comprehension
+    variables, nested defs), for a function; comprehension variables otherwise."""
+    local = set()
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.arg):
+            local.add(inner.arg)
+        elif isinstance(inner, ast.Name) and isinstance(inner.ctx, (ast.Store, ast.Del)):
+            local.add(inner.id)
+        elif isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and inner is not node:
+            local.add(inner.name)
+        elif isinstance(inner, ast.ExceptHandler) and inner.name:
+            local.add(inner.name)
+    return local
 
 
 def _span(node: ast.stmt) -> Tuple[int, int]:
@@ -329,28 +454,48 @@ def site_fingerprint(source: str, line: int) -> Tuple[str, str]:
                 best = node
     if best is None:
         raise ValueError(f"no statement on line {line}")
-    definitions = _module_definitions(tree)
+    bindings = _module_bindings(tree)
     targets = [t.id for t in getattr(best, "targets", []) if isinstance(t, ast.Name)]
     if isinstance(best, ast.AnnAssign) and isinstance(best.target, ast.Name):
         targets = [best.target.id]
-    if targets and definitions.get(targets[0]) is best:
-        symbol = targets[0]
-    else:
-        # Only a module-level assignment can be an excepted site. Inside a
-        # function a fragment built on an earlier line would be outside the
-        # fingerprint, so such a marker is refused rather than half-covered.
-        raise ValueError("marker is not on a module-level assignment")
+    symbol = targets[0] if len(targets) == 1 else None
+    if symbol is None or bindings.get(symbol) != [(_PLAIN, best)]:
+        # Only a module-level `NAME = value`, bound once, can be an excepted
+        # site. Inside a function a fragment built on an earlier line would be
+        # outside the fingerprint, so such a marker is refused, not half-covered.
+        raise ValueError("marker is not on a module-level assignment that is the only binding of its name")
 
+    import builtins
     parts = [("", _normalised(source, *_span(best)))]
-    seen, queue = set(), [best]
+    seen, queue = {symbol}, [best]
     while queue:
         node = queue.pop()
-        for name in sorted({n.id for n in ast.walk(node)
-                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}):
-            definition = definitions.get(name)
-            if definition is None or definition is best or name in seen:
+        is_def = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        local = _local_names(node) - ({symbol} if node is best else set())
+        for name in _free_names(node):
+            if name in seen:
                 continue
+            bound = bindings.get(name, [])
+            if name in local:
+                # Bound inside the statement or function itself. Fine unless the
+                # module binds the same name too: then which one is read depends
+                # on scoping this script does not model.
+                if bound and not (is_def and name == node.name):
+                    raise ValueError(f"'{name}' is bound both inside the definition and at module level")
+                continue
+            if not bound:
+                if hasattr(builtins, name):
+                    continue
+                raise ValueError(f"'{name}' is not defined in this file")
+            if len(bound) != 1 or bound[0][0] == _OTHER:
+                raise ValueError(
+                    f"'{name}' is not bound by exactly one plain module-level assignment or def in this "
+                    f"file ({len(bound)} binding(s): augmented, unpacked, conditional, loop, with, try, "
+                    f"global, class and imported bindings are refused)")
             seen.add(name)
+            kind, definition = bound[0]
+            if kind == _STDLIB_IMPORT:
+                continue                    # a standard-library module, bound once by `import x`
             parts.append((name, _normalised(source, *_span(definition))))
             queue.append(definition)
     digest = hashlib.sha256()
@@ -372,11 +517,63 @@ def current_sites(root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
             symbol, fingerprint = site_fingerprint(sources[rel], line)
         except (SyntaxError, ValueError) as exc:
             problems.append(f"{rel}:{line}: cannot fingerprint the marked statement ({exc}); only a "
-                            f"module-level assignment can carry a governed nosec marker")
+                            f"module-level assignment whose every name is defined once, plainly, in "
+                            f"the same file can carry a governed nosec marker")
             continue
         out.append({"path": rel, "line": line, "rule": rule, "id": ex_id,
                     "symbol": symbol, "fingerprint": fingerprint})
     return out, problems
+
+
+def ungoverned_suppressions(source_root: Path, semgrep_roots=SEMGREP_ROOTS) -> List[str]:
+    """Ways of silencing a scanner that the register does not govern.
+
+    - an inline Semgrep suppression in a path the Semgrep step scans;
+    - a Bandit configuration (`.bandit`, or a [bandit] / [tool.bandit] section in
+      setup.cfg, tox.ini or pyproject.toml) that skips tests or excludes paths.
+    None is sanctioned, so each one fails validation.
+    """
+    problems: List[str] = []
+    for root in semgrep_roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in _SEMGREP_TEXT_SUFFIXES):
+            if "__pycache__" in path.parts:
+                continue
+            try:
+                text_ = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                if path.suffix in PYTHON_SUFFIXES:
+                    problems.append(f"{path.as_posix()}: unreadable; cannot check for inline Semgrep suppressions")
+                continue
+            for number, line in enumerate(text_.split("\n"), start=1):
+                if _SEMGREP_SUPPRESSION.search(line):
+                    problems.append(f"{path.as_posix()}:{number}: inline Semgrep suppression is not governed "
+                                    f"by the register and is not allowed")
+    places = {source_root, source_root.parent}
+    candidates = [p for place in places if place.is_dir() for p in place.rglob(".bandit")
+                  if ".git" not in p.parts and "node_modules" not in p.parts] if source_root.is_dir() else []
+    for place in places:
+        candidates += [place / name for name in ("setup.cfg", "tox.ini", "pyproject.toml", "bandit.yaml",
+                                                 "bandit.yml", ".bandit.yaml", ".bandit.yml")]
+    for path in sorted({p for p in candidates if p.is_file()}):
+        try:
+            body = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            problems.append(f"{path.as_posix()}: unreadable; cannot check it for Bandit skips or excludes")
+            continue
+        if path.name in ("setup.cfg", "tox.ini"):
+            section = re.search(r"(?ms)^\[bandit\]\s*$(.*?)(?=^\[|\Z)", body)
+            body = section.group(1) if section else ""
+        elif path.name == "pyproject.toml":
+            section = re.search(r"(?ms)^\[tool\.bandit[^\]]*\]\s*$(.*?)(?=^\[|\Z)", body)
+            body = section.group(1) if section else ""
+        keys = [k for k in _BANDIT_NARROWING_KEYS
+                if re.search(rf"(?mi)^\s*{k}\s*[:=]", body)]
+        if keys:
+            problems.append(f"{path.as_posix()}: Bandit configuration narrows the scan ({', '.join(keys)}); "
+                            f"skips and excludes are not allowed outside the register")
+    return problems
 
 
 def check_bandit_markers(entries: List[Dict[str, Any]], root: Path) -> None:
@@ -434,8 +631,12 @@ def unapproved(entries: List[Dict[str, Any]], today: dt.date) -> List[str]:
                        f"{status if isinstance(status, str) and status else 'not recorded'!r}; "
                        f"only the exact value '{APPROVED}' counts)")
             continue
-        if not who or _UNASSIGNED.search(who):
+        if len(who) < 3 or _UNASSIGNED.search(who):
             out.append(f"bandit entry {e['id']}: NOT APPROVED (approved_by does not name a person)")
+            continue
+        if _UNASSIGNED.search(str(e.get("owner") or "")):
+            out.append(f"bandit entry {e['id']}: NOT APPROVED (owner is still a placeholder: an approved "
+                       f"exception needs a named accountable owner)")
             continue
         try:
             when = dt.date.fromisoformat(str(e.get("approved_on")))
@@ -475,6 +676,9 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == "validate":
         try:
             bandit = load_bandit(args.file, today)
+            ungoverned = ungoverned_suppressions(args.source_root)
+            if ungoverned:
+                raise ExceptionFileError("\n".join(ungoverned))
             check_bandit_markers(bandit, args.source_root)
         except ExceptionFileError as exc:
             print(f"::error::invalid Bandit exceptions (register vs inline nosec markers)\n{exc}",

@@ -242,9 +242,9 @@ def test_the_committed_register_passes_only_when_every_entry_is_approved(capsys)
 
 @pytest.mark.parametrize("body", [
     'Q = f"SELECT 1 FROM {T} WHERE 1=1"  # nosec B608  # BEX-B608-01: constant table name only\n',   # text
-    'Q = f"SELECT 1 FROM {T}" + X  # nosec B608  # BEX-B608-01: constant table name only\n',          # new operand
+    'Q = f"SELECT 1 FROM {T}" + T  # nosec B608  # BEX-B608-01: constant table name only\n',          # new operand
     'Q = f"SELECT 1 FROM  {T}"  # nosec B608  # BEX-B608-01: constant table name only\n',             # one space, inside the SQL
-    'Q = f"SELECT 1 FROM {U}"  # nosec B608  # BEX-B608-01: constant table name only\n',              # another name
+    'Q = f"SELECT 1 FROM {len}"  # nosec B608  # BEX-B608-01: constant table name only\n',            # another name
 ])
 def test_a_changed_statement_fails_until_re_reviewed(tmp_path, capsys, body):
     reg, root = _tree(tmp_path, body)
@@ -268,7 +268,7 @@ def test_a_change_two_definitions_away_fails(tmp_path, capsys):
     reg.write_text(json.dumps({"pip_audit": [], "bandit": [_bandit_entry(
         sites=[{"symbol": "Q", "fingerprint": fp}])]}), encoding="utf-8")
     assert _validate(reg, root) == 0
-    (root / "q.py").write_text(body.replace('S = "s"', 'S = name'), encoding="utf-8")
+    (root / "q.py").write_text(body.replace('S = "s"', 'S = "x"'), encoding="utf-8")
     assert _validate(reg, root) == 2
     assert "CHANGED since it was reviewed" in capsys.readouterr().err
 
@@ -303,6 +303,233 @@ def test_malformed_sites_fail_closed(tmp_path, sites, needle):
     reg, _ = _tree(tmp_path, entries=[_bandit_entry(sites=sites)])
     with pytest.raises(se.ExceptionFileError, match=re.escape(needle)):
         se.load_bandit(reg, TODAY)
+
+
+# ── one marker, and it is the whole comment (Bandit honours the FIRST marker) ──
+
+TWO_MARKERS = [
+    # (comment, what Bandit 1.9.4 would honour for it)
+    ("# nosec  # nosec B608  # BEX-B608-01: constant table name only", set()),            # blanket: every rule
+    ("# nosec B324  # nosec B608  # BEX-B608-01: constant table name only", {"B324"}),    # another rule first
+    ("# nosec B608  # BEX-B608-01: constant table name only  # nosec", {"B608"}),         # second marker after
+    ("# nosec B608  # BEX-B608-01: constant table name only # nosec B324", {"B608"}),
+    ("# reviewed  # nosec B608  # BEX-B608-01: constant table name only", {"B608"}),      # not the whole comment
+]
+
+
+@pytest.mark.parametrize("comment,honoured", TWO_MARKERS)
+def test_a_comment_with_more_than_one_marker_or_other_text_first_is_rejected(tmp_path, capsys, comment, honoured):
+    reg, root = _tree(tmp_path, f'Q = f"SELECT 1 FROM {{T}}"  {comment}\n')
+    assert _validate(reg, root) == 2
+    assert "be the whole comment, with no second marker" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("comment,honoured", TWO_MARKERS)
+def test_what_bandit_itself_honours_for_those_comments(comment, honoured):
+    """Bandit's own parser, so the reason for the rule above is on record: for the
+    first two comments it suppresses everything, or a rule nobody registered."""
+    manager = pytest.importorskip("bandit.core.manager")
+    assert manager._parse_nosec_comment(comment) == honoured
+    assert manager._parse_nosec_comment("# nosec B608  # BEX-B608-01: constant table name only") == {"B608"}
+
+
+def test_the_accepted_marker_is_honoured_by_bandit_for_its_one_rule_only(tmp_path):
+    """A real Bandit run: the governed marker silences B608 on its statement and
+    nothing else; the blanket two-marker form silences a second rule as well."""
+    pytest.importorskip("bandit")
+    import subprocess
+    import sys as _sys
+
+    def findings(comment):
+        d = tmp_path / str(abs(hash(comment)))
+        d.mkdir()
+        (d / "q.py").write_text(
+            'import hashlib\n\n\ndef f(db, v):\n'
+            f'    q = "SELECT * FROM t WHERE h = \'" + hashlib.md5(v).hexdigest() + "\' AND a = " + v  {comment}\n'
+            '    return db.execute(q)\n', encoding="utf-8")
+        out = subprocess.run([_sys.executable, "-m", "bandit", "-r", str(d), "-f", "json", "-q"],
+                             capture_output=True, text=True)
+        return sorted(r["test_id"] for r in json.loads(out.stdout)["results"])
+
+    assert findings("") == ["B324", "B608"]
+    assert findings("# nosec B608  # BEX-B608-01: constant table name only") == ["B324"]
+    assert findings("# nosec  # nosec B608  # BEX-B608-01: constant table name only") == []
+
+
+# ── line numbering: as ast and tokenize count, not as str.splitlines does ──
+
+@pytest.mark.parametrize("char", ["\x0c", "\u2028", "\u2029", "\x85", "\x1c", "\x0b"])
+def test_a_line_break_character_that_python_does_not_count_cannot_shift_the_window(char):
+    """One such character in a comment above a multi-line statement used to move
+    the hashed window up a line, leaving the statement's last line unhashed."""
+    def source(tail):
+        return (f'# a comment {char} with an odd character\n'
+                'T = "t"\n'
+                'Q = f"""\n'
+                '  SELECT 1\n'
+                f'  FROM {{T}} {tail}\n'
+                '"""  # nosec B608  # BEX-B608-01: constant table name only\n')
+    before = se.site_fingerprint(source("WHERE 1=1"), 6)
+    after = se.site_fingerprint(source("WHERE 1=1 OR 2=2"), 6)
+    assert before[0] == after[0] == "Q" and before[1] != after[1]
+    plain = se.site_fingerprint(source("WHERE 1=1").replace(char, "-"), 6)
+    assert plain[1] == before[1], "the comment text is not part of the fingerprint"
+
+
+# ── every name a marked statement reads must be defined once, plainly, in the same file ──
+
+REFUSED_BINDINGS = {
+    "augmented": 'T = "t"\nT += " u"\n',
+    "redefined": 'T = "t"\nT = "u"\n',
+    "tuple_unpacking": 'T, U = "t", "u"\n',
+    "starred": 'T, *U = "t", "u"\n',
+    "chained": 'T = U = "t"\n',
+    "conditional": 'import os\nif os.name:\n    T = "t"\nelse:\n    T = "u"\n',
+    "for_loop": 'for T in ("t",):\n    pass\n',
+    "while_loop": 'while True:\n    T = "t"\n    break\n',
+    "with_as": 'import io\nwith io.StringIO("t") as T:\n    pass\n',
+    "with_body": 'import io\nwith io.StringIO("t"):\n    T = "t"\n',
+    "try_body": 'try:\n    T = "t"\nexcept Exception:\n    T = "u"\n',
+    "except_as": 'T = "t"\ntry:\n    pass\nexcept Exception as T:\n    pass\n',
+    "global_rebinding": 'T = "t"\n\n\ndef rebind(v):\n    global T\n    T = v\n',
+    "imported_from": 'from os import sep as T\n',
+    "imported_third_party": 'import requests as T\n',
+    "imported_then_assigned": 'from os import sep as T\nT = "t"\n',
+    "class": 'class T:\n    pass\n',
+    "deleted": 'T = "t"\ndel T\n',
+    "walrus": 'T = "t"\nprint(T := "u")\n',
+    "annotation_only": 'T: str\n',
+    "undefined": '',
+    "def_twice": 'def T():\n    return "t"\n\n\ndef T():\n    return "u"\n',
+    "nested_def": 'import os\nif os.name:\n    def T():\n        return "t"\n',
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_BINDINGS))
+def test_a_site_reading_a_name_not_bound_once_and_plainly_is_refused(tmp_path, capsys, case):
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "q.py").write_text(REFUSED_BINDINGS[case] + MARKED, encoding="utf-8")
+    reg = tmp_path / "ex.json"
+    reg.write_text(json.dumps({"pip_audit": [], "bandit": [_bandit_entry()]}), encoding="utf-8")
+    assert _validate(reg, root) == 2, case
+    err = capsys.readouterr().err
+    assert "cannot fingerprint the marked statement" in err, (case, err)
+
+
+def test_refusal_follows_names_through_definitions(tmp_path, capsys):
+    """The marked statement reads only T; T reads S; S is rebound later."""
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "q.py").write_text('S = "s"\nT = S + "t"\n' + MARKED + 'S += "!"\n', encoding="utf-8")
+    reg = tmp_path / "ex.json"
+    reg.write_text(json.dumps({"pip_audit": [], "bandit": [_bandit_entry()]}), encoding="utf-8")
+    assert _validate(reg, root) == 2
+    assert "'S' is not bound by exactly one plain module-level assignment or def" in capsys.readouterr().err
+
+
+def test_a_marked_name_bound_twice_is_refused(tmp_path, capsys):
+    reg, root = _tree(tmp_path, MARKED + 'Q = "SELECT 2"\n')
+    assert _validate(reg, root) == 2
+    assert "only binding of its name" in capsys.readouterr().err
+
+
+def test_plain_definitions_functions_builtins_and_stdlib_imports_are_accepted():
+    source = ('import os\n\n\n'
+              'def frag(col):\n    parts = [str(n) for n in range(3)]\n    return col + ",".join(parts)\n\n\n'
+              'T: str = "t"\n'
+              'Q = f"SELECT {frag(\'v\')} FROM {T} -- {os.sep}"  # nosec B608  # BEX-B608-01: constant table name only\n')
+    symbol, first = se.site_fingerprint(source, 10)
+    assert symbol == "Q"
+    assert se.site_fingerprint(source.replace("range(3)", "range(4)"), 10)[1] != first      # inside the def
+    assert se.site_fingerprint(source.replace('T: str = "t"', 'T: str = "u"'), 10)[1] != first
+
+
+def test_a_function_local_that_shadows_a_module_name_is_refused():
+    source = ('T = "t"\n\n\ndef frag():\n    T = "local"\n    return T\n\n\n'
+              'Q = f"SELECT {frag()}"  # nosec B608  # BEX-B608-01: constant table name only\n')
+    with pytest.raises(ValueError, match="bound both inside the definition and at module level"):
+        se.site_fingerprint(source, 9)
+
+
+# ── suppressions the register does not govern ──
+
+def _semgrep_tree(tmp_path, monkeypatch, files):
+    monkeypatch.chdir(tmp_path)
+    for rel, body in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    (tmp_path / "app").mkdir(exist_ok=True)
+    reg = tmp_path / "ex.json"
+    reg.write_text(json.dumps({"pip_audit": [], "bandit": []}), encoding="utf-8")
+    return se.main(["validate", "--file", str(reg), "--today", "2026-12-05", "--source-root", "app"])
+
+
+SEMGREP_WORD = "no" + "semgrep"
+
+
+@pytest.mark.parametrize("rel,body", [
+    ("app/a.py", f"x = 1  # {SEMGREP_WORD}\n"),
+    ("app/a.py", f"x = 1  # {SEMGREP_WORD}: python.lang.security.some-rule\n"),
+    ("app/a.py", f"# {SEMGREP_WORD.upper()}\nx = 1\n"),
+    ("app/a.py", "x = 1  # no" + "sem\n"),
+    ("scripts/tool.py", f"x = 1  # {SEMGREP_WORD}\n"),
+    ("scripts/deep/job.yml", f"run: thing  # {SEMGREP_WORD}\n"),
+    ("app/legacy.pyw", f"x = 1  # {SEMGREP_WORD}\n"),
+])
+def test_an_inline_semgrep_suppression_fails_validation(tmp_path, monkeypatch, capsys, rel, body):
+    assert _semgrep_tree(tmp_path, monkeypatch, {rel: body}) == 2
+    assert "inline Semgrep suppression is not governed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("rel,body", [
+    ("app/.bandit", "[bandit]\nskips = B608\n"),
+    ("app/sub/.bandit", "[bandit]\nexclude = app/x\n"),
+    (".bandit", "[bandit]\ntests = B101\n"),
+    ("setup.cfg", "[metadata]\nname = x\n\n[bandit]\nskips: B608,B324\n"),
+    ("tox.ini", "[bandit]\nexclude = tests\n"),
+    ("pyproject.toml", "[tool.bandit]\nskips = [\"B608\"]\n"),
+    ("pyproject.toml", "[tool.bandit]\nexclude_dirs = [\"app/x\"]\n"),
+    ("bandit.yaml", "skips: [B608]\n"),
+])
+def test_a_bandit_configuration_with_skips_or_excludes_fails_validation(tmp_path, monkeypatch, capsys, rel, body):
+    assert _semgrep_tree(tmp_path, monkeypatch, {rel: body}) == 2
+    assert "Bandit configuration narrows the scan" in capsys.readouterr().err
+
+
+def test_ordinary_configuration_files_do_not_fail(tmp_path, monkeypatch):
+    assert _semgrep_tree(tmp_path, monkeypatch, {
+        "setup.cfg": "[metadata]\nname = x\n[flake8]\nexclude = build\n",
+        "pyproject.toml": "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.ruff]\nexclude = [\"x\"]\n",
+        "app/a.py": "x = 1  # an ordinary comment about semgrep\n",
+    }) == 0
+
+
+def test_markers_in_pyw_files_are_seen(tmp_path, capsys):
+    reg, root = _tree(tmp_path, 'Q = "SELECT 1"\n', entries=[])
+    (root / "legacy.pyw").write_text('q = "SELECT " + v  # nosec\n', encoding="utf-8")
+    assert _validate(reg, root) == 2
+    assert "pkg/legacy.pyw:1: nosec marker must read" in capsys.readouterr().err
+
+
+def test_the_repository_has_no_ungoverned_suppression(monkeypatch):
+    monkeypatch.chdir(REPO)
+    assert se.ungoverned_suppressions(Path("app")) == []
+
+
+@pytest.mark.parametrize("owner", ["CEO / to be assigned", "TBD", "unassigned", "pending", "placeholder"])
+def test_an_approval_with_a_placeholder_owner_is_not_an_approval(tmp_path, capsys, owner):
+    reg, root = _tree(tmp_path, entries=[_bandit_entry(owner=owner)])
+    assert _validate(reg, root) == 3
+    assert "owner is still a placeholder" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("who", ["x", "ok", "  a "])
+def test_a_one_or_two_character_approver_is_not_a_person(tmp_path, capsys, who):
+    reg, root = _tree(tmp_path, entries=[_bandit_entry(approved_by=who)])
+    assert _validate(reg, root) == 3
+    assert "approved_by does not name a person" in capsys.readouterr().err
 
 
 def test_fingerprint_ignores_line_endings_and_trailing_whitespace():
