@@ -6,7 +6,7 @@ The AI generates outputs from the redacted version only.
 
 import re
 import logging
-from typing import Tuple
+from typing import List, Tuple
 
 logger = logging.getLogger("docuaction.pii")
 
@@ -38,7 +38,8 @@ PATTERNS = [
     # Phone: various US formats
     (r'\b(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b', '[PHONE_REDACTED]', 'PHONE'),
 
-    # Email addresses
+    # Email addresses. This pattern defines the rule; it is applied by
+    # _email_spans below (same matches, linear time), not by the engine.
     (r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', '[EMAIL_REDACTED]', 'EMAIL'),
 
     # Date of birth patterns (DOB: MM/DD/YYYY)
@@ -64,6 +65,72 @@ PATTERNS = [
 ]
 
 
+# ═══ E-MAIL: SAME MATCHES AS THE PATTERN ABOVE, IN LINEAR TIME ═══
+#
+# The EMAIL pattern in PATTERNS is the definition of what is masked, but it is
+# not run on document text: on a long run of name characters with no "@" (or
+# with an "@" that is not followed by a valid domain) the regular-expression
+# engine starts again at every word boundary and rescans the run, so the time
+# grows with the square of the length. _email_spans finds exactly the matches
+# that pattern would find, by working outwards from each "@":
+#
+#   - the name part is the unbroken run of name characters ending at the "@";
+#     the match starts at the first position in that run where the pattern's
+#     leading word boundary holds (and not before the end of the previous match);
+#   - the domain part is matched from the "@" with the pattern's own domain
+#     expression. Runs before and after different "@" signs do not overlap, so
+#     the text is scanned a fixed number of times.
+#
+# The character classes are the pattern's own, compiled with the same flag, so
+# every character is classified exactly as before.
+
+_EMAIL_NAME_RUN = re.compile(r'[A-Za-z0-9._%+-]+', re.IGNORECASE)
+_EMAIL_NAME_START = re.compile(r'\b[A-Za-z0-9._%+-]', re.IGNORECASE)
+_EMAIL_DOMAIN = re.compile(r'@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', re.IGNORECASE)
+
+
+def _email_spans(text: str) -> List[Tuple[int, int]]:
+    """(start, end) of every e-mail address the EMAIL pattern matches in
+    `text`, in order and without overlaps."""
+    spans: List[Tuple[int, int]] = []
+    previous_end = 0
+    length = len(text)
+    for run in _EMAIL_NAME_RUN.finditer(text):
+        at = run.end()
+        if at >= length or text[at] != "@":
+            continue
+        first = max(run.start(), previous_end)
+        if first >= at:
+            continue
+        start = _EMAIL_NAME_START.search(text, first, at)
+        if start is None:
+            continue
+        domain = _EMAIL_DOMAIN.match(text, at)
+        if domain is None:
+            continue
+        spans.append((start.start(), domain.end()))
+        previous_end = domain.end()
+    return spans
+
+
+def _spans(pattern: str, pii_type: str, text: str) -> List[Tuple[int, int]]:
+    """Where one rule matches. Every rule is its pattern, except EMAIL."""
+    if pii_type == 'EMAIL':
+        return _email_spans(text)
+    return [m.span() for m in re.finditer(pattern, text, re.IGNORECASE)]
+
+
+def _replace_spans(text: str, spans: List[Tuple[int, int]], replacement: str) -> str:
+    parts = []
+    position = 0
+    for start, end in spans:
+        parts.append(text[position:start])
+        parts.append(replacement)
+        position = end
+    parts.append(text[position:])
+    return "".join(parts)
+
+
 def mask_pii(text: str, log_types: bool = True) -> Tuple[str, int]:
     """
     Scan text for PII patterns and replace with classification tokens.
@@ -79,10 +146,17 @@ def mask_pii(text: str, log_types: bool = True) -> Tuple[str, int]:
     type_counts = {}
 
     for pattern, replacement, pii_type in PATTERNS:
-        matches = re.findall(pattern, masked, re.IGNORECASE)
-        count = len(matches)
+        if pii_type == 'EMAIL':
+            spans = _email_spans(masked)
+            count = len(spans)
+            if count > 0:
+                masked = _replace_spans(masked, spans, replacement)
+        else:
+            matches = re.findall(pattern, masked, re.IGNORECASE)
+            count = len(matches)
+            if count > 0:
+                masked = re.sub(pattern, replacement, masked, flags=re.IGNORECASE)
         if count > 0:
-            masked = re.sub(pattern, replacement, masked, flags=re.IGNORECASE)
             total_count += count
             type_counts[pii_type] = type_counts.get(pii_type, 0) + count
 
@@ -100,14 +174,14 @@ def get_pii_report(text: str) -> dict:
     report = {"total": 0, "types": {}, "locations": []}
 
     for pattern, _, pii_type in PATTERNS:
-        for match in re.finditer(pattern, text, re.IGNORECASE):
+        for start, end in _spans(pattern, pii_type, text):
             report["total"] += 1
             report["types"][pii_type] = report["types"].get(pii_type, 0) + 1
             report["locations"].append({
                 "type": pii_type,
-                "start": match.start(),
-                "end": match.end(),
-                "length": match.end() - match.start(),
+                "start": start,
+                "end": end,
+                "length": end - start,
             })
 
     return report
