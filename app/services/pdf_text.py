@@ -643,6 +643,10 @@ def _legacy_text_enabled() -> bool:
         return False
 
 
+# Longest a PDF read waits for a free parser slot before it is answered
+# `reader_busy` (503, retryable). Never longer than the parse time limit.
+PDF_SLOT_WAIT_SECONDS = 3.0
+
 _slots_lock = threading.Lock()
 _slots: Optional[threading.BoundedSemaphore] = None
 _slots_size = 0
@@ -689,7 +693,9 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
     cap = limits.max_chars * 6 + 4096
 
     slots = _worker_slots()
-    if not slots.acquire(timeout=limits.max_seconds):
+    # A short wait: the caller holds a thread while it waits, and the answer
+    # for "no free slot" is already a retryable one.
+    if not slots.acquire(timeout=min(limits.max_seconds, PDF_SLOT_WAIT_SECONDS)):
         return PdfResult(PdfStatus.READER_BUSY)
     try:
         try:

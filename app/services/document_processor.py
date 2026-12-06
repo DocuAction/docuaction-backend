@@ -13,12 +13,21 @@ from pathlib import Path
 from typing import Optional
 
 from app.services.pdf_text import (
-    DocumentExtractionError, PdfStatus, extract_pdf_text, is_pdf_file, read_text_detailed, user_message,
+    DocumentExtractionError, PdfStatus, check_office_archive, extract_pdf_text, is_pdf_file, read_text_detailed,
+    user_message,
 )
 
 logger = logging.getLogger("docuaction.document_processor")
 
 _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
+# Non-empty rows read from one sheet; the same bound as document_extractor.
+EXCEL_MAX_ROWS_PER_SHEET = 500
+
+
+def _refused(error: DocumentExtractionError) -> dict:
+    """A typed refusal: the status and the fixed message, nothing from the file."""
+    return {"text": "", "method": "failed", "pages": 0, "word_count": 0,
+            "status": error.status.value, "error": error.user_message}
 
 
 def extract_text(file_path: str, user_key: Optional[str] = None) -> dict:
@@ -78,6 +87,8 @@ def _extract_image(file_path: str) -> dict:
 def _extract_docx(file_path: str) -> dict:
     """Extract text from DOCX."""
     try:
+        # The archive's expanded size is checked before anything opens it.
+        check_office_archive(file_path)
         from docx import Document
         doc = Document(file_path)
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -90,6 +101,8 @@ def _extract_docx(file_path: str) -> dict:
                 text += "\n" + row_text
 
         return {"text": text, "method": "docx_extraction", "pages": 1, "word_count": len(text.split())}
+    except DocumentExtractionError as e:
+        return _refused(e)
     except Exception as e:
         logger.error(f"DOCX extraction failed: {e}")
         return {"text": "", "method": "failed", "pages": 0, "word_count": 0, "error": str(e)}
@@ -113,20 +126,37 @@ def _extract_text_file(file_path: str, user_key: Optional[str] = None) -> dict:
 def _extract_excel(file_path: str) -> dict:
     """Extract text from Excel files."""
     try:
+        # The archive's expanded size is checked before anything opens it.
+        check_office_archive(file_path)
         from openpyxl import load_workbook
         wb = load_workbook(file_path, read_only=True, data_only=True)
         text_parts = []
+        truncated = False
 
-        for sheet in wb.sheetnames:
-            ws = wb[sheet]
-            text_parts.append(f"--- Sheet: {sheet} ---")
-            for row in ws.iter_rows(values_only=True):
-                row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
-                if row_text.strip():
+        try:
+            for sheet in wb.sheetnames:
+                ws = wb[sheet]
+                text_parts.append(f"--- Sheet: {sheet} ---")
+                rows = 0
+                for row in ws.iter_rows(values_only=True):
+                    row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
+                    if not row_text.strip():
+                        continue
+                    if rows >= EXCEL_MAX_ROWS_PER_SHEET:
+                        text_parts.append("... (truncated)")
+                        truncated = True
+                        break
                     text_parts.append(row_text)
+                    rows += 1
+            pages = len(wb.sheetnames)
+        finally:
+            wb.close()
 
         text = "\n".join(text_parts)
-        return {"text": text, "method": "excel_extraction", "pages": len(wb.sheetnames), "word_count": len(text.split())}
+        return {"text": text, "method": "excel_extraction", "pages": pages, "word_count": len(text.split()),
+                "truncated": truncated}
+    except DocumentExtractionError as e:
+        return _refused(e)
     except Exception as e:
         logger.error(f"Excel extraction failed: {e}")
         return {"text": "", "method": "failed", "pages": 0, "word_count": 0, "error": str(e)}
