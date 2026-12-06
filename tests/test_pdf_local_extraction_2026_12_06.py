@@ -1917,3 +1917,25 @@ def test_no_direct_blocking_extraction_call_remains_in_async_functions():
             direct = [c for c in ast.walk(func) if isinstance(c, ast.Call)
                       and isinstance(c.func, ast.Name) and c.func.id == blocking]
             assert direct == [], f"{name}:{func.name} calls {blocking} on the event loop"
+
+
+# ── the binary-control character classes ────────────────────────────────────
+
+def test_binary_control_classes_match_exactly_the_documented_code_points():
+    """Every one of the 256 byte values, and the same code points as characters."""
+    expected = set(range(0x00, 0x09)) | set(range(0x0E, 0x20)) | {0x7F}
+    assert set(pdf_text.BINARY_CODE_POINTS) == expected and len(expected) == 28
+    as_bytes = {v for v in range(256) if pdf_text._BINARY_BYTES.search(bytes([v]))}
+    as_chars = {v for v in range(256) if pdf_text._BINARY_CHARS.search(chr(v))}
+    assert as_bytes == expected
+    assert as_chars == expected
+    # Same set as the class this replaced (a non-raw pattern holding the control characters themselves).
+    previous = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
+    assert {v for v in range(256) if previous.search(chr(v))} == as_chars
+    # Tab, LF, VT, FF, CR and everything printable stay acceptable.
+    for allowed in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x41, 0x7E, 0x80, 0xA0, 0xFF):
+        assert allowed not in as_bytes
+    assert not pdf_text._BINARY_CHARS.search("caf\u00e9 \u20ac \u2013 line\n\ttab\x0c")
+    for pattern in (pdf_text._BINARY_BYTES.pattern, pdf_text._BINARY_CHARS.pattern):
+        text = pattern.decode("ascii") if isinstance(pattern, bytes) else pattern
+        assert text == r"[\x00-\x08\x0e-\x1f\x7f]"             # escapes, not raw control characters

@@ -257,8 +257,12 @@ _PDF_STRUCTURE = ("endobj", "startxref", "%%EOF")
 _PDF_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
 # C0 controls other than tab, LF, VT, FF, CR, plus DEL. Text files do not
 # contain them; compressed or binary data almost always does.
+# Both classes are written as raw strings with explicit escapes, so the
+# pattern text itself says which code points are meant: 0x00-0x08, 0x0E-0x1F
+# and 0x7F. BINARY_CODE_POINTS is the same set, spelled out, for the tests.
+BINARY_CODE_POINTS = frozenset(range(0x00, 0x09)) | frozenset(range(0x0E, 0x20)) | frozenset({0x7F})
 _BINARY_BYTES = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
-_BINARY_CHARS = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
+_BINARY_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _PDF_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
 
 
