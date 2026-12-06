@@ -52,6 +52,16 @@ def test_matching_sbom_passes_and_counts_os_and_python_separately():
     assert r["os_release"] == "debian 13"
 
 
+def test_file_components_do_not_count_towards_the_package_threshold():
+    files = [{"type": "file", "name": f"/usr/lib/f{n}", "hashes": [{"alg": "SHA-256", "content": "00"}]}
+             for n in range(500)]
+    cdx = _cdx(PY, debs=36)
+    cdx["components"] += files
+    r = chk.analyse_sbom(cdx, PIP)
+    assert (r["package_components"], r["file_components"], r["package_components_with_hashes"]) == (39, 500, 0)
+    assert any("must exceed" in f for f in r["failures"])
+
+
 def test_sbom_not_larger_than_the_manifest_sbom_fails():
     r = chk.analyse_sbom(_cdx(PY, debs=36), PIP)          # 36 + 3 + 1 = 40, not > 40
     assert any("must exceed" in f for f in r["failures"])

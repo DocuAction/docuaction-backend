@@ -136,15 +136,23 @@ def analyse_sbom(cdx: Dict[str, Any], pip_list: List[Dict[str, Any]],
     os_release = None
     with_hashes = 0
     without_version = 0
+    files = 0
+    packages = 0
     for c in components:
         purl = str(c.get("purl") or "")
         kind = purl.split("/", 1)[0] if purl.startswith("pkg:") else f"(no purl: {c.get('type')})"
         by_type[kind] += 1
-        if c.get("hashes"):
-            with_hashes += 1
         if c.get("type") == "operating-system":
             os_release = f"{c.get('name')} {c.get('version')}".strip()
             continue
+        if c.get("type") == "file":
+            # Syft lists the files its packages own, each with digests. They are
+            # evidence, not packages, and must not inflate the package count.
+            files += 1
+            continue
+        packages += 1
+        if c.get("hashes"):
+            with_hashes += 1
         if not str(c.get("version") or "").strip():
             without_version += 1
         if purl.startswith(("pkg:deb/", "pkg:apk/", "pkg:rpm/")):
@@ -168,8 +176,8 @@ def analyse_sbom(cdx: Dict[str, Any], pip_list: List[Dict[str, Any]],
         | {f"{forbidden[norm(p['name'])]} (pip list)" for p in pip_list if norm(p["name"]) in forbidden})
 
     failures: List[str] = []
-    if len(components) <= min_components:
-        failures.append(f"SBOM has {len(components)} components; an image SBOM must exceed the "
+    if packages <= min_components:
+        failures.append(f"SBOM has {packages} package components; an image SBOM must exceed the "
                         f"manifest-level SBOM's {min_components}")
     if not os_pkgs:
         failures.append("SBOM contains no operating-system packages (no pkg:deb/apk/rpm component)")
@@ -206,6 +214,8 @@ def analyse_sbom(cdx: Dict[str, Any], pip_list: List[Dict[str, Any]],
 
     return {
         "components_total": len(components),
+        "package_components": packages,
+        "file_components": files,
         "components_by_purl_type": dict(sorted(by_type.items())),
         "os_release": os_release,
         "os_packages": len(os_pkgs),
@@ -215,8 +225,8 @@ def analyse_sbom(cdx: Dict[str, Any], pip_list: List[Dict[str, Any]],
         "dpkg_vs_sbom": dpkg_result,
         "pip_vs_sbom": {"missing_from_sbom": [f"{n}=={v}" for n, v in missing],
                         "extra_in_sbom": [f"{n}=={v}" for n, v in extra]},
-        "components_with_hashes": with_hashes,
-        "components_without_version": without_version,
+        "package_components_with_hashes": with_hashes,
+        "package_components_without_version": without_version,
         "forbidden_checked": list(FORBIDDEN),
         "forbidden_present": forbidden_hits,
         "min_components_exclusive": min_components,
@@ -250,8 +260,9 @@ def cmd_sbom(args: argparse.Namespace) -> int:
     lines = ["### Image SBOM checks", "",
              "| check | value |", "|---|---|",
              f"| result | **{result['status']}** |",
-             f"| components (CycloneDX {result['spec_version']}) | {result['components_total']} "
+             f"| package components (CycloneDX {result['spec_version']}) | {result['package_components']} "
              f"(must exceed {args.min_components}) |",
+             f"| file components (files owned by packages, with digests) | {result['file_components']} |",
              f"| operating system | {result['os_release']} |",
              f"| operating-system packages | {result['os_packages']} |",
              f"| Python distributions (where pip looks) | {result['python_distributions_pip_visible']} |",
@@ -260,8 +271,8 @@ def cmd_sbom(args: argparse.Namespace) -> int:
              f"{(result['dpkg_vs_sbom'] or {}).get('dpkg_installed', 'NOT EXECUTED')} |",
              f"| Python components outside pip's view (vendored copies) | "
              f"{len(result['python_components_outside_pip_view'])} |",
-             f"| components carrying a hash | {result['components_with_hashes']} |",
-             f"| components without a version | {result['components_without_version']} |",
+             f"| package components carrying a hash | {result['package_components_with_hashes']} |",
+             f"| package components without a version | {result['package_components_without_version']} |",
              f"| removed packages present ({', '.join(FORBIDDEN)}) | "
              f"{', '.join(result['forbidden_present']) or 'none'} |",
              f"| by purl type | {', '.join(f'{k} {v}' for k, v in result['components_by_purl_type'].items())} |"]
@@ -533,7 +544,8 @@ def cmd_provenance(args: argparse.Namespace) -> int:
             "local_tag": args.tag,
             "image_id": image_id,
             "buildx_containerimage_digest": metadata.get("containerimage.digest"),
-            "buildx_containerimage_config_digest": metadata.get("containerimage.config.digest"),
+            "config_digest": args.config_digest or metadata.get("containerimage.config.digest"),
+            "descriptor": metadata.get("containerimage.descriptor"),
             "repo_digests": image.get("RepoDigests") or [],
             "size_bytes": image.get("Size"),
             "created": image.get("Created"),
@@ -563,6 +575,7 @@ def cmd_provenance(args: argparse.Namespace) -> int:
               "| field | value |", "|---|---|",
               f"| source commit | `{args.commit}` |",
               f"| image ID | `{image_id}` |",
+              f"| image config digest | `{doc['image']['config_digest']}` |",
               f"| buildx containerimage.digest | `{metadata.get('containerimage.digest')}` |",
               f"| base image | `{args.base_ref}` resolved to `sha256:{b['sha256']}` |",
               f"| Dockerfile sha256 | `{doc['build']['dockerfile_sha256']}` |",
@@ -611,6 +624,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--tool", action="append", default=[])
     p.add_argument("--base-ref", required=True)
     p.add_argument("--base-index-digest", default="")
+    p.add_argument("--config-digest", default="")
     p.add_argument("--docker-version", default="")
     p.add_argument("--buildx-version", default="")
     p.add_argument("--attestation", required=True)

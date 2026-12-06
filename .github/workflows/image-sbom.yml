@@ -160,6 +160,15 @@ jobs:
           echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
           echo "image ID: $image_id"
           echo "buildx containerimage.digest: $(jq -r '."containerimage.digest"' "$OUT/buildx-metadata.json")"
+          # The image's config digest, read from the image itself. On the classic
+          # Docker image store it equals the image ID; on the containerd store the
+          # image ID is the digest of the image index and the config is one level
+          # down. Syft names the image by this value, so it is what ties the SBOM
+          # to this build.
+          config_digest="sha256:$(docker save "$IMAGE" | tar -xO manifest.json | jq -r '.[0].Config' | grep -Eo '[0-9a-f]{64}')"
+          echo "$config_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::could not read the image config digest (got '$config_digest')"; exit 1; }
+          echo "config_digest=$config_digest" >> "$GITHUB_OUTPUT"
+          echo "image config digest: $config_digest"
 
       - name: List Python distributions inside the image (pip list)
         id: piplist
@@ -186,6 +195,7 @@ jobs:
         env:
           IMAGE: ${{ steps.identity.outputs.image }}
           IMAGE_ID: ${{ steps.build.outputs.image_id }}
+          CONFIG_DIGEST: ${{ steps.build.outputs.config_digest }}
         run: |
           set -euo pipefail
           # `docker:` reads the image this job just built from the local engine.
@@ -194,15 +204,10 @@ jobs:
           for f in image-sbom.cdx.json image-sbom.spdx.json image-sbom.syft.json; do
             test -s "$OUT/$f" || { echo "::error::Syft did not write $f"; exit 1; }
           done
-          # The SBOM must describe the image that was built. Syft reports the
-          # image's config digest; that is the image ID on the classic Docker
-          # image store and buildx's containerimage.config.digest on the
-          # containerd store, so either is accepted and anything else fails.
+          # The SBOM must describe the image that was built: Syft names the image
+          # by its config digest, which the build step read from the same image.
           described=$(jq -r '.source.metadata.imageID' "$OUT/image-sbom.syft.json")
-          config_digest=$(jq -r '."containerimage.config.digest" // empty' "$OUT/buildx-metadata.json")
-          if [ "$described" != "$IMAGE_ID" ] && [ "$described" != "$config_digest" ]; then
-            echo "::error::SBOM describes image '$described'; the build produced image ID '$IMAGE_ID' (config digest '$config_digest')"; exit 1
-          fi
+          test "$described" = "$CONFIG_DIGEST" || { echo "::error::SBOM describes image config '$described'; the build produced '$CONFIG_DIGEST' (image ID '$IMAGE_ID')"; exit 1; }
           echo "SBOM describes image $described"
 
       - name: SBOM completeness (count, OS packages, pip list, removed packages)
@@ -243,6 +248,7 @@ jobs:
           IMAGE: ${{ steps.identity.outputs.image }}
           BUILD_TIME: ${{ steps.build.outputs.build_time }}
           BASE_INDEX_DIGEST: ${{ steps.base.outputs.index_digest }}
+          CONFIG_DIGEST: ${{ steps.build.outputs.config_digest }}
         run: |
           set -euo pipefail
           python3 scripts/ci/image_sbom_check.py provenance \
@@ -250,7 +256,7 @@ jobs:
             --commit "$COMMIT" --tag "$IMAGE" --dockerfile Dockerfile \
             --input .dockerignore --input requirements.txt \
             --build-arg "GIT_SHA=$COMMIT" --build-arg "BUILD_TIME=$BUILD_TIME" \
-            --base-ref "$BASE_IMAGE_REF" --base-index-digest "$BASE_INDEX_DIGEST" \
+            --base-ref "$BASE_IMAGE_REF" --base-index-digest "$BASE_INDEX_DIGEST" --config-digest "$CONFIG_DIGEST" \
             --docker-version "$(docker version --format '{{.Server.Version}}')" \
             --buildx-version "$(docker buildx version)" \
             --tool "syft=$SYFT_VERSION sha256:$SYFT_SHA256" --tool "grype=$GRYPE_VERSION sha256:$GRYPE_SHA256" \
