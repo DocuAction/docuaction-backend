@@ -1929,9 +1929,9 @@ def test_binary_control_classes_match_exactly_the_documented_code_points():
     as_chars = {v for v in range(256) if pdf_text._BINARY_CHARS.search(chr(v))}
     assert as_bytes == expected
     assert as_chars == expected
-    # Same set as the class this replaced (a non-raw pattern holding the control characters themselves).
-    previous = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
-    assert {v for v in range(256) if previous.search(chr(v))} == as_chars
+    # The same code points, written out one by one, with no pattern involved.
+    listed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127}
+    assert listed == as_chars == as_bytes
     # Tab, LF, VT, FF, CR and everything printable stay acceptable.
     for allowed in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x41, 0x7E, 0x80, 0xA0, 0xFF):
         assert allowed not in as_bytes
