@@ -267,7 +267,17 @@ def bulletin_state(monkeypatch):
 
 
 # Headlines must differ by more than a counter: the pipeline's syndication pass
-# merges same-outlet headlines that are more than 85% similar.
+# merges same-outlet headlines that are more than 85% similar (Jaro-Winkler,
+# url_dedup.SAME_SOURCE_THRESHOLD).
+#
+# The title carries NOTHING but the headline. It used to end "(<agency_id> <n>)".
+# With a 16-character random agency id that shared tail was a third of every
+# title, which lifted the similarity of two different headlines to 0.83-0.86:
+# over the threshold for about one random id in five (for example
+# "a21db_2dd272d137", where articles 1 and 3 scored 0.86). The pipeline then
+# dropped one of three distinct synthetic articles, correctly by its own rule,
+# and the database-backed tests failed on those runs only. The rule and the
+# reproducing input are pinned in test_bulletin_intake_dedup_recovery_2026_12_06.
 _HEADLINES = (
     "opens inquiry into rural broadband mapping accuracy",
     "fines carrier over unlawful robocall traffic",
@@ -285,7 +295,9 @@ _HEADLINES = (
 def make_article(engine, n: int = 1, *, agency_id: str = "fcc", **overrides: Any):
     """A synthetic, FCC-relevant Article that passes the export validity gate."""
     url = overrides.pop("url", f"https://news.feeds.test/{agency_id}/story-{n}")
-    title = overrides.pop("title", f"FCC {_HEADLINES[n % len(_HEADLINES)]} ({agency_id} {n})")
+    # Ten distinct headlines. Past ten they repeat, and a repeat is a duplicate
+    # to the pipeline: pass `title=` when a test needs more than ten articles.
+    title = overrides.pop("title", f"FCC {_HEADLINES[n % len(_HEADLINES)]}")
     fields: Dict[str, Any] = dict(
         article_id=f"{agency_id}_synth_{n}",
         agency_id=agency_id,
