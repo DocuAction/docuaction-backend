@@ -1718,3 +1718,87 @@ def test_short_text_pdf_switch_on_audit_failure_keeps_the_local_text_and_sends_n
 
     text = _run(document_extractor.extract_text(str(_short_text_pdf(tmp_path / "s.pdf")), "pdf", transfer_audit=_hook))
     assert WORDS[0] in text and provider == []
+
+
+# ── blocking work stays off the event loop ──────────────────────────────────
+
+async def _ticks_while(make_coro, interval=0.02):
+    """Run a coroutine while a ticker counts how often the loop gets a turn."""
+    ticks = 0
+    done = asyncio.Event()
+
+    async def _ticker():
+        nonlocal ticks
+        while not done.is_set():
+            await asyncio.sleep(interval)
+            ticks += 1
+
+    ticker = asyncio.ensure_future(_ticker())
+    try:
+        result = await make_coro()
+    finally:
+        done.set()
+        await ticker
+    return result, ticks
+
+
+@pytest.mark.parametrize("declared, reader", [("txt", "_read_txt"), ("csv", "_read_csv")])
+def test_text_and_csv_reads_do_not_block_the_event_loop(tmp_path, monkeypatch, declared, reader):
+    import threading
+    import time
+
+    f = tmp_path / f"a.{declared}"
+    f.write_bytes(b"id,name\n1,plain words here\n")
+    real = getattr(document_extractor, reader)
+    where = {}
+
+    def _slow(path):
+        where["thread"] = threading.get_ident()
+        time.sleep(0.6)                                           # stands in for a large file's decode
+        return real(path)
+
+    monkeypatch.setattr(document_extractor, reader, _slow)
+
+    async def _main():
+        where["loop"] = threading.get_ident()
+        return await _ticks_while(lambda: document_extractor.extract_text(str(f), declared))
+
+    text, ticks = _run(_main())
+    assert "plain words here" in text
+    assert where["thread"] != where["loop"]                       # read ran in a worker thread
+    assert ticks >= 10                                            # the loop kept serving during the 0.6 s read
+
+
+def test_large_legacy_text_read_leaves_the_loop_responsive(tmp_path):
+    """A real multi-megabyte Windows-1252 file: the per-byte checks run in a
+    worker thread, so the loop is never held for the length of the read."""
+    import time
+
+    line = "Le résumé du département a été reçu à Noël.\n".encode("cp1252")
+    f = tmp_path / "big.txt"
+    f.write_bytes(line * (3 * 1024 * 1024 // len(line)))
+
+    async def _main():
+        gaps, last, stop = [], time.monotonic(), asyncio.Event()
+
+        async def _ticker():
+            nonlocal last
+            while not stop.is_set():
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        ticker = asyncio.ensure_future(_ticker())
+        started = time.monotonic()
+        text = await document_extractor.extract_text(str(f), "txt")
+        took = time.monotonic() - started
+        stop.set()
+        await ticker
+        return text, took, gaps
+
+    text, took, gaps = _run(_main())
+    assert text.startswith("Le résumé")
+    assert len(gaps) >= 3
+    # On the loop this read would be one gap as long as the whole read.
+    assert max(gaps) < max(0.25, took * 0.5), (max(gaps), took)

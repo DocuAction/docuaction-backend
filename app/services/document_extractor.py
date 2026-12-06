@@ -131,10 +131,13 @@ async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=
             return await _read_pdf(path, transfer_audit, user_key)
         elif file_type in ("png", "jpg", "jpeg", "tiff", "bmp"):
             return await _read_image(path, file_type, transfer_audit)
+        # The text and CSV readers check and decode the whole file in Python.
+        # Like the PDF read, that runs in a worker thread so the event loop
+        # keeps serving other requests meanwhile.
         elif file_type == "txt":
-            text = _read_txt(path)
+            text = await asyncio.to_thread(_read_txt, path)
         elif file_type == "csv":
-            text = _read_csv(path)
+            text = await asyncio.to_thread(_read_csv, path)
         elif file_type in ("docx", "doc"):
             text = _read_docx(path)
         elif file_type in ("xlsx", "xls"):
