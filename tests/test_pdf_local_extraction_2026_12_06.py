@@ -2099,6 +2099,7 @@ def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
         r"[\x80-\xff]{5,}",
         r"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}",
         r"^[a-z0-9_]{1,64}$",
+        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2",   # fixed-length alternatives
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
     ])
