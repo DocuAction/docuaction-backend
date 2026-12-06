@@ -75,6 +75,55 @@ _NOT_WORK_ITEM = (
     "  AND COALESCE(r.verification_results->>'queue_source', '') NOT IN "
     "      ('RCE_DQ_HUMAN_REQUIRED', 'RCE_POST_PROMOTION_VERIFICATION') ")
 
+#: The three review statements below are assembled HERE, at import time, from
+#: string literals only (`"".join` of constants; no f-string, no `+`, no runtime
+#: value). Every value a caller supplies is a bound parameter. `_NOT_WORK_ITEM`
+#: stays the single spelling they share.
+_DEFAULT_ROUTED_UNADJUDICATED_SQL = "".join((
+    "SELECT count(*) FROM review_records r "
+    "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
+    "                      WHERE source_intake_id = CAST(:i AS uuid) "
+    "                        AND canonical_entity_id IS NOT NULL) ",
+    _NOT_WORK_ITEM,
+    "  AND r.classification_rule = :dc "
+    "  AND r.reviewer_resolution IS NULL "
+    "  AND NOT EXISTS ("
+    "      SELECT 1 FROM review_decision_events e "
+    "      WHERE e.review_id = r.review_id "
+    "        AND e.event_type IN (:det, :sup) "
+    "        AND NOT EXISTS (SELECT 1 FROM review_decision_events s "
+    "                        WHERE s.supersedes_decision_id = e.id))"))
+
+#: Statuses that state an actual answer from a reached source: VERIFIED, NOT_FOUND
+#: ("reached, no record") and the OIG LEIE `excluded` literal. `not_checked`,
+#: `unavailable` and `failed` are deliberately absent, so a row never qualifies
+#: merely for existing. The full reasoning is in the comment above the
+#: `reviews_without_evidence` check in `reconcile_delivery`; change both together.
+_QUALIFYING_VERIFICATION_STATUSES = "('verified', 'not_found', 'excluded')"
+
+_REVIEWS_WITHOUT_EVIDENCE_SQL = "".join((
+    "SELECT count(*) FROM review_records r "
+    "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
+    "                      WHERE source_intake_id = CAST(:i AS uuid) "
+    "                        AND canonical_entity_id IS NOT NULL) ",
+    _NOT_WORK_ITEM,
+    "  AND (r.verification_results IS NULL "
+    "       OR r.verification_results->'dimensions' IS NULL "
+    "       OR jsonb_array_length(r.verification_results->'dimensions') = 0)"
+    "  AND NOT EXISTS (SELECT 1 FROM tefca_verifications v "
+    "                  WHERE v.review_id = r.review_id "
+    "                   AND v.verification_status IN ",
+    _QUALIFYING_VERIFICATION_STATUSES, ")"))
+
+_REVIEWS_WITHOUT_RULE_SQL = "".join((
+    "SELECT count(*) FROM review_records r "
+    "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
+    "                      WHERE source_intake_id = CAST(:i AS uuid) "
+    "                        AND canonical_entity_id IS NOT NULL) ",
+    _NOT_WORK_ITEM,
+    "  AND r.classification_bucket IS NOT NULL "
+    "  AND r.classification_rule IS NULL"))
+
 #: The name of the one check that reads analyst-adjudication state.
 ADJUDICATION_CHECK = "Every default-routed determination is adjudicated"
 
@@ -96,20 +145,7 @@ async def default_routed_unadjudicated(db, intake_id) -> int:
     """
     from app.tefca_registry.rce.arc_pipeline import UNMATCHED_RULE_CODE
 
-    return await _scalar(db, text(
-        "SELECT count(*) FROM review_records r "
-        "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
-        "                      WHERE source_intake_id = CAST(:i AS uuid) "
-        "                        AND canonical_entity_id IS NOT NULL) "
-        + _NOT_WORK_ITEM +
-        "  AND r.classification_rule = :dc "
-        "  AND r.reviewer_resolution IS NULL "
-        "  AND NOT EXISTS ("
-        "      SELECT 1 FROM review_decision_events e "
-        "      WHERE e.review_id = r.review_id "
-        "        AND e.event_type IN (:det, :sup) "
-        "        AND NOT EXISTS (SELECT 1 FROM review_decision_events s "
-        "                        WHERE s.supersedes_decision_id = e.id))").bindparams(
+    return await _scalar(db, text(_DEFAULT_ROUTED_UNADJUDICATED_SQL).bindparams(
             i=intake_id, dc=UNMATCHED_RULE_CODE,
             det=reg.ReviewDecisionEvent.ANALYST_DETERMINATION,
             sup=reg.ReviewDecisionEvent.SUPERSEDING_DETERMINATION))
@@ -157,9 +193,9 @@ async def reconcile_delivery(db, intake_id) -> Dict[str, Any]:
     # Rows the pipeline accounted as EXCLUDED or MISSING_KEY are neither held
     # nor rejected in Area 2 status terms, yet they are legitimately not
     # promoted. They belong to B, or E == C would report them as lost.
-    b_excluded = await _scalar(db, text(f"""
+    b_excluded = await _scalar(db, text("""
         SELECT count(*) FROM rce_curated_records c
-        JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = c.source_record_id
+        JOIN rce_current_dispositions d ON d.source_record_id = c.source_record_id
         WHERE c.source_intake_id = CAST(:i AS uuid)
           AND c.canonical_entity_id IS NULL
           AND c.record_status NOT IN ('HELD', 'REJECTED')
@@ -289,7 +325,7 @@ async def reconcile_delivery(db, intake_id) -> Dict[str, Any]:
     # reviews). They must not read as "a determination without evidence" -
     # which would flip the delivery's verdict for one entity's open question
     # (pre-merge review Decision 2 follow-up, 2026-09-16).
-    _not_work_item = _NOT_WORK_ITEM
+    # (`_NOT_WORK_ITEM`, composed into the three review statements at module level.)
     # A SECOND, OLDER evidence shape exists alongside the sampled reviews'
     # `dimensions` array: the single-entity Priority Review / ad-hoc Verify
     # action (`review_service.run_review`, still reachable from
@@ -323,28 +359,11 @@ async def reconcile_delivery(db, intake_id) -> Dict[str, Any]:
     # `unavailable` / `failed` - and anything not on this named list -
     # correctly non-qualifying by default, rather than accepting a row
     # merely for existing.
-    _QUALIFYING_VERIFICATION_STATUSES = "('verified', 'not_found', 'excluded')"
-    reviews_without_evidence = await _scalar(db, text(
-        "SELECT count(*) FROM review_records r "
-        "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
-        "                      WHERE source_intake_id = CAST(:i AS uuid) "
-        "                        AND canonical_entity_id IS NOT NULL) "
-        + _not_work_item +
-        "  AND (r.verification_results IS NULL "
-        "       OR r.verification_results->'dimensions' IS NULL "
-        "       OR jsonb_array_length(r.verification_results->'dimensions') = 0)"
-        "  AND NOT EXISTS (SELECT 1 FROM tefca_verifications v "
-        "                  WHERE v.review_id = r.review_id "
-        f"                   AND v.verification_status IN {_QUALIFYING_VERIFICATION_STATUSES})"
-    ).bindparams(i=intake_id))
-    reviews_without_rule = await _scalar(db, text(
-        "SELECT count(*) FROM review_records r "
-        "WHERE r.entity_id IN (SELECT canonical_entity_id FROM rce_curated_records "
-        "                      WHERE source_intake_id = CAST(:i AS uuid) "
-        "                        AND canonical_entity_id IS NOT NULL) "
-        + _not_work_item +
-        "  AND r.classification_bucket IS NOT NULL "
-        "  AND r.classification_rule IS NULL").bindparams(i=intake_id))
+    # The list itself is `_QUALIFYING_VERIFICATION_STATUSES`, at module level.
+    reviews_without_evidence = await _scalar(
+        db, text(_REVIEWS_WITHOUT_EVIDENCE_SQL).bindparams(i=intake_id))
+    reviews_without_rule = await _scalar(
+        db, text(_REVIEWS_WITHOUT_RULE_SQL).bindparams(i=intake_id))
     # Default-routed determinations are the complement of the rule-citation
     # check above, not an exemption from it. When no active rule matches, every
     # classification writer records the documented reserved code

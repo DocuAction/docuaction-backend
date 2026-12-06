@@ -15,12 +15,10 @@ def test_login_empty_body(client):
 
 
 def test_signup_oversized_email_is_rejected_before_any_db_access(client):
-    """CodeQL py/polynomial-redos (alert #22) input-limit analysis: email had
-    no length cap, so the worst-case input to _EMAIL_RE was bounded only by
-    the HTTP layer, not this app. The regex itself is linear (verified
-    separately), but the field should still have a cap -- Pydantic's
-    max_length rejects this with a 422 before the handler (and therefore
-    the regex and the DB) are ever reached."""
+    """CodeQL py/polynomial-redos (alert #22): the e-mail field is capped at
+    254 characters. Pydantic's max_length rejects a longer value with a 422
+    before the handler (and therefore the shape check and the database) is
+    reached."""
     response = client.post("/api/auth/signup", json={
         "email": "a" * 300 + "@test.local",
         "password": "a-fine-password-1",

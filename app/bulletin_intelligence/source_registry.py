@@ -323,6 +323,16 @@ _SELECT = ("source_id, name, domain, type, tier, media_type, category, country, 
            "article_count, health_status, url")
 
 
+#: Both statements `fetch_sources` can run, built at import time from literals
+#: (the column list above is a constant); the row limit is a bound parameter.
+_FETCH_SOURCES_SQL = {
+    False: "".join(("SELECT ", _SELECT, " FROM bulletin_source_registry",
+                    " ORDER BY authority_score DESC NULLS LAST, name LIMIT :lim")),
+    True: "".join(("SELECT ", _SELECT, " FROM bulletin_source_registry", " WHERE enabled IS TRUE",
+                   " ORDER BY authority_score DESC NULLS LAST, name LIMIT :lim")),
+}
+
+
 def _row(r) -> Dict[str, Any]:
     keys = [k.strip() for k in _SELECT.split(",")]
     return {k: (v if not isinstance(v, datetime) else v.isoformat())
@@ -335,10 +345,7 @@ async def fetch_sources(enabled_only: bool = False,
     from app.bulletin_intelligence import bulletin_store as store
     if not getattr(store, "_enabled", False):
         return []
-    q = f"SELECT {_SELECT} FROM bulletin_source_registry"
-    if enabled_only:
-        q += " WHERE enabled IS TRUE"
-    q += " ORDER BY authority_score DESC NULLS LAST, name LIMIT :lim"
+    q = _FETCH_SOURCES_SQL[bool(enabled_only)]
     async with store.async_session_maker() as s:
         rows = (await s.execute(text(q), {"lim": limit})).fetchall()
     return [_row(r) for r in rows]

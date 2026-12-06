@@ -1,0 +1,315 @@
+name: Image SBOM
+
+# WHAT THIS IS
+# ------------
+# The committed SBOM (docs/compliance/sbom/sbom-backend.json) and the one the
+# Security Scan uploads are written from requirements.txt: 40 direct
+# requirement lines, no transitive packages, no operating-system packages, no
+# hashes. This workflow builds the backend container image with the real
+# Dockerfile and has Syft read the SBOM out of the built image, then has Grype
+# scan that SBOM.
+#
+# WHAT IT IS NOT
+# --------------
+# The image is built on this runner, loaded into the runner's Docker engine and
+# thrown away with the job. It is NEVER pushed: there is no registry login, no
+# `docker push`, no Azure login and no deployment here. It is therefore not the
+# image DEV or Production runs. container-release.yml pushes a separate
+# server-side build (`az acr build`), and the base tag python:3.12-slim moves,
+# so the released image can differ from this one. See the job summary.
+#
+# FAIL-CLOSED RULES (same conventions as security-scan.yml)
+#   - no `|| true`, no continue-on-error: a tool that is missing, a download
+#     whose checksum differs, an empty SBOM or an unreadable report fails the job
+#   - a step that did not run is reported as NOT EXECUTED, never as a pass
+#   - Syft and Grype are pinned by version AND by the sha256 of the release
+#     archive, written here rather than read from the release at run time
+#   - actions are pinned by commit SHA
+#   - no secret is read anywhere in this file
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements*.txt'
+      - 'app/**'
+      - '.github/workflows/image-sbom.yml'
+      - '.github/security-exceptions.json'
+      - 'scripts/ci/image_sbom_check.py'
+      - 'scripts/ci/scanner_exceptions.py'
+      # A scanner configuration file must never appear unnoticed (see the scan steps).
+      - '.syft*'
+      - '.grype*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image-sbom-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Verified 2026-12-06 against the GitHub release pages (asset digest reported
+  # by the releases API and the release's own checksums file agree).
+  SYFT_VERSION: '1.57.2'
+  SYFT_SHA256: 'ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b'    # syft_1.57.2_linux_amd64.tar.gz
+  GRYPE_VERSION: '0.122.1'
+  GRYPE_SHA256: 'f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538'   # grype_0.122.1_linux_amd64.tar.gz
+  SYFT_CHECK_FOR_APP_UPDATE: 'false'
+  GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+  BASE_IMAGE_REF: 'python:3.12-slim'   # the Dockerfile's FROM line; asserted below
+  ATTESTATION_NOTE: 'NOT EXECUTED - this workflow has no signing or attestation step'
+
+jobs:
+  image-sbom:
+    name: Build image, SBOM from image, scan SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # The pull request's own head commit, not the synthetic merge commit,
+          # so the SHA baked into the image is a commit that exists in the repo.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Required tools are present
+        run: |
+          set -euo pipefail
+          for tool in docker python3 curl sha256sum tar jq; do
+            command -v "$tool" > /dev/null || { echo "::error::NOT EXECUTED - required tool '$tool' is missing on the runner"; exit 1; }
+          done
+          docker version --format 'docker engine {{.Server.Version}}'
+          docker buildx version
+          python3 --version
+          mkdir -p "$RUNNER_TEMP/image-sbom" "$RUNNER_TEMP/scanner-cwd"
+          # No scanner configuration may exist in the repository or the runner's home.
+          found=$(find . "$HOME" -maxdepth 1 \( -name '.syft*' -o -name '.grype*' \))
+          test -z "$found" || { echo "::error::scanner configuration present, refusing to run: $found"; exit 1; }
+          echo "OUT=$RUNNER_TEMP/image-sbom" >> "$GITHUB_ENV"
+
+      - name: Install Syft and Grype (pinned version, pinned sha256)
+        run: |
+          set -euo pipefail
+          install_tool() {
+            name="$1"; version="$2"; want="$3"
+            tarball="${name}_${version}_linux_amd64.tar.gz"
+            curl -sSfL -o "$RUNNER_TEMP/$tarball" "https://github.com/anchore/${name}/releases/download/v${version}/${tarball}"
+            echo "${want}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/bin"
+            tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/bin" "$name"
+          }
+          install_tool syft "$SYFT_VERSION" "$SYFT_SHA256"
+          install_tool grype "$GRYPE_VERSION" "$GRYPE_SHA256"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          got=$("$RUNNER_TEMP/bin/syft" version -o json | jq -r .version)
+          test "$got" = "$SYFT_VERSION" || { echo "::error::syft reports version '$got', expected $SYFT_VERSION"; exit 1; }
+          got=$("$RUNNER_TEMP/bin/grype" version -o json | jq -r .version)
+          test "$got" = "$GRYPE_VERSION" || { echo "::error::grype reports version '$got', expected $GRYPE_VERSION"; exit 1; }
+          echo "syft $SYFT_VERSION and grype $GRYPE_VERSION installed, archives match the pinned sha256"
+
+      - name: Derive image identity from the commit
+        id: identity
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "image=sbom-candidate:$SHORT" >> "$GITHUB_OUTPUT"
+          echo "commit $SHA -> local image sbom-candidate:$SHORT"
+          # The base image named in this file must be the one the Dockerfile uses.
+          from_lines=$(grep -E '^FROM ' Dockerfile)
+          test "$from_lines" = "FROM $BASE_IMAGE_REF" || { echo "::error::Dockerfile FROM is '$from_lines', this workflow records '$BASE_IMAGE_REF' - update BASE_IMAGE_REF"; exit 1; }
+
+      - name: Resolve the base image tag at the registry (public, anonymous)
+        id: base
+        run: |
+          set -euo pipefail
+          # Read-only and unauthenticated. This is the tag's index digest just
+          # before the build; the digest the build actually used is taken from
+          # BuildKit's own record afterwards and both are written down.
+          digest=$(docker buildx imagetools inspect "$BASE_IMAGE_REF" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::could not resolve $BASE_IMAGE_REF to a digest (got '$digest')"; exit 1; }
+          echo "index_digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$BASE_IMAGE_REF -> $digest"
+
+      - name: Build the container image (BuildKit, loaded locally, not pushed)
+        id: build
+        env:
+          GIT_SHA_ARG: ${{ steps.identity.outputs.sha }}
+          IMAGE: ${{ steps.identity.outputs.image }}
+          # Ask buildx to write BuildKit's provenance record (materials with
+          # digests, build parameters) into the metadata file.
+          BUILDX_METADATA_PROVENANCE: max
+        run: |
+          set -euo pipefail
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          # Same recipe as container-release.yml: the repository's Dockerfile and
+          # .dockerignore, context `.`, no target, the same two build args.
+          docker buildx build --load --build-arg "GIT_SHA=$GIT_SHA_ARG" --build-arg "BUILD_TIME=$BUILD_TIME" --metadata-file "$OUT/buildx-metadata.json" -t "$IMAGE" -f Dockerfile .
+          test -s "$OUT/buildx-metadata.json" || { echo "::error::buildx wrote no metadata file"; exit 1; }
+          docker image inspect "$IMAGE" > "$OUT/image-inspect.json"
+          image_id=$(jq -r '.[0].Id' "$OUT/image-inspect.json")
+          echo "$image_id" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::image ID is not a sha256 digest: '$image_id'"; exit 1; }
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "image ID: $image_id"
+          echo "buildx containerimage.digest: $(jq -r '."containerimage.digest"' "$OUT/buildx-metadata.json")"
+          # The image's config digest, read from the image itself. On the classic
+          # Docker image store it equals the image ID; on the containerd store the
+          # image ID is the digest of the image index and the config is one level
+          # down. Syft names the image by this value, so it is what ties the SBOM
+          # to this build.
+          config_digest="sha256:$(docker save "$IMAGE" | tar -xO manifest.json | jq -r '.[0].Config' | grep -Eo '[0-9a-f]{64}')"
+          echo "$config_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::could not read the image config digest (got '$config_digest')"; exit 1; }
+          echo "config_digest=$config_digest" >> "$GITHUB_OUTPUT"
+          echo "image config digest: $config_digest"
+
+      - name: List Python distributions inside the image (pip list)
+        id: piplist
+        env:
+          IMAGE: ${{ steps.identity.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint python "$IMAGE" -m pip list --format=json --disable-pip-version-check > "$OUT/pip-list.json"
+          count=$(jq 'length' "$OUT/pip-list.json")
+          test "$count" -gt 0 || { echo "::error::pip list inside the image returned nothing"; exit 1; }
+          docker run --rm --network none --entrypoint python "$IMAGE" -c "import sys, platform; print(sys.version); print(platform.platform())"
+          echo "pip list: $count distributions"
+          # Installed operating-system packages as dpkg itself reports them.
+          docker run --rm --network none --entrypoint dpkg-query "$IMAGE" -W -f '${db:Status-Abbrev}\t${Package}\t${Version}\n' > "$OUT/dpkg-list.tsv"
+          test -s "$OUT/dpkg-list.tsv" || { echo "::error::dpkg-query inside the image returned nothing"; exit 1; }
+          echo "dpkg: $(wc -l < "$OUT/dpkg-list.tsv") lines"
+
+      - name: Generate the SBOM from the image (Syft)
+        id: sbom
+        # Run from an empty directory, not the checkout: Syft and Grype load a
+        # .syft.yaml / .grype.yaml from the working directory, and a pull request
+        # must not be able to add excludes or ignore rules that way.
+        working-directory: ${{ runner.temp }}/scanner-cwd
+        env:
+          IMAGE: ${{ steps.identity.outputs.image }}
+          IMAGE_ID: ${{ steps.build.outputs.image_id }}
+          CONFIG_DIGEST: ${{ steps.build.outputs.config_digest }}
+        run: |
+          set -euo pipefail
+          # `docker:` reads the image this job just built from the local engine.
+          # Nothing is pulled from or sent to a registry.
+          syft scan "docker:$IMAGE" -o "cyclonedx-json=$OUT/image-sbom.cdx.json" -o "spdx-json=$OUT/image-sbom.spdx.json" -o "syft-json=$OUT/image-sbom.syft.json"
+          for f in image-sbom.cdx.json image-sbom.spdx.json image-sbom.syft.json; do
+            test -s "$OUT/$f" || { echo "::error::Syft did not write $f"; exit 1; }
+          done
+          # The SBOM must describe the image that was built: Syft names the image
+          # by its config digest, which the build step read from the same image.
+          described=$(jq -r '.source.metadata.imageID' "$OUT/image-sbom.syft.json")
+          test "$described" = "$CONFIG_DIGEST" || { echo "::error::SBOM describes image config '$described'; the build produced '$CONFIG_DIGEST' (image ID '$IMAGE_ID')"; exit 1; }
+          echo "SBOM describes image $described"
+
+      - name: SBOM completeness (count, OS packages, pip list, removed packages)
+        id: sbomcheck
+        if: ${{ !cancelled() && steps.sbom.outcome == 'success' && steps.piplist.outcome == 'success' }}
+        run: python3 scripts/ci/image_sbom_check.py sbom --cdx "$OUT/image-sbom.cdx.json" --spdx "$OUT/image-sbom.spdx.json" --pip-list "$OUT/pip-list.json" --dpkg "$OUT/dpkg-list.tsv" --out "$OUT/sbom-check.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan the SBOM for known vulnerabilities (Grype)
+        id: scan
+        if: ${{ !cancelled() && steps.sbom.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/scanner-cwd
+        run: |
+          set -euo pipefail
+          # The input is the CycloneDX file uploaded below, not the image: the
+          # findings are tied to that SBOM by its sha256 in the gate report.
+          # No --fail-on here, so a non-zero exit means the scan itself failed.
+          # The vulnerability database is downloaded now; its build time and
+          # checksum are recorded in the report and in grype-db-status.json.
+          grype "sbom:$OUT/image-sbom.cdx.json" -o json --file "$OUT/image-vulnerabilities.grype.json"
+          test -s "$OUT/image-vulnerabilities.grype.json" || { echo "::error::Grype wrote no report"; exit 1; }
+          # Cross-check: the same scanner and database over Syft's native SBOM of
+          # the same image. The gate fails on anything either scan blocks.
+          grype "sbom:$OUT/image-sbom.syft.json" -o json --file "$OUT/image-vulnerabilities.cross-check.grype.json"
+          test -s "$OUT/image-vulnerabilities.cross-check.grype.json" || { echo "::error::Grype wrote no cross-check report"; exit 1; }
+          grype db status -o json > "$OUT/grype-db-status.json"
+          cat "$OUT/grype-db-status.json"
+
+      - name: Vulnerability gate (High/Critical with a fix fail, unless in the register)
+        id: gate
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
+        run: python3 scripts/ci/image_sbom_check.py gate --report "$OUT/image-vulnerabilities.grype.json" --sbom "$OUT/image-sbom.cdx.json" --cross-check "$OUT/image-vulnerabilities.cross-check.grype.json" --exceptions .github/security-exceptions.json --expect-scanner-version "$GRYPE_VERSION" --out "$OUT/vulnerability-gate.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the build record (unsigned provenance)
+        id: provenance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          COMMIT: ${{ steps.identity.outputs.sha }}
+          IMAGE: ${{ steps.identity.outputs.image }}
+          BUILD_TIME: ${{ steps.build.outputs.build_time }}
+          BASE_INDEX_DIGEST: ${{ steps.base.outputs.index_digest }}
+          CONFIG_DIGEST: ${{ steps.build.outputs.config_digest }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/image_sbom_check.py provenance \
+            --metadata "$OUT/buildx-metadata.json" --inspect "$OUT/image-inspect.json" \
+            --commit "$COMMIT" --tag "$IMAGE" --dockerfile Dockerfile \
+            --input .dockerignore --input requirements.txt \
+            --build-arg "GIT_SHA=$COMMIT" --build-arg "BUILD_TIME=$BUILD_TIME" \
+            --base-ref "$BASE_IMAGE_REF" --base-index-digest "$BASE_INDEX_DIGEST" --config-digest "$CONFIG_DIGEST" \
+            --docker-version "$(docker version --format '{{.Server.Version}}')" \
+            --buildx-version "$(docker buildx version)" \
+            --tool "syft=$SYFT_VERSION sha256:$SYFT_SHA256" --tool "grype=$GRYPE_VERSION sha256:$GRYPE_SHA256" \
+            --attestation "$ATTESTATION_NOTE" \
+            --out "$OUT/build-provenance.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Checksums and summary
+        id: sums
+        if: ${{ !cancelled() }}
+        env:
+          SBOM_OUTCOME: ${{ steps.sbom.outcome }}
+          SBOMCHECK_OUTCOME: ${{ steps.sbomcheck.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          PROVENANCE_OUTCOME: ${{ steps.provenance.outcome }}
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          files=$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)
+          test -n "$files" || { echo "::error::NOT EXECUTED - no output file was produced"; exit 1; }
+          # shellcheck disable=SC2086
+          sha256sum $files > SHA256SUMS
+          word() { case "$1" in success) echo PASS ;; failure) echo FAIL ;; *) echo "NOT EXECUTED" ;; esac; }
+          {
+            echo "### Step results"
+            echo ""
+            echo "| step | result |"
+            echo "|---|---|"
+            echo "| SBOM generated from the image | $(word "$SBOM_OUTCOME") |"
+            echo "| SBOM completeness checks | $(word "$SBOMCHECK_OUTCOME") |"
+            echo "| Vulnerability scan of the SBOM | $(word "$SCAN_OUTCOME") |"
+            echo "| Vulnerability gate | $(word "$GATE_OUTCOME") |"
+            echo "| Build record (unsigned) | $(word "$PROVENANCE_OUTCOME") |"
+            echo "| Signed attestation | $ATTESTATION_NOTE |"
+            echo ""
+            echo "### Uploaded files (artifact \`backend-image-sbom\`, kept 90 days)"
+            echo ""
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+            echo ""
+            echo "This image was built on a CI runner and never pushed. It is not the image"
+            echo "DEV or Production runs; the result describes this commit's Dockerfile and"
+            echo "requirements as resolved today, against today's vulnerability database."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS
+
+      - name: Upload SBOM, vulnerability report, build record and checksums
+        id: upload
+        if: ${{ !cancelled() && steps.sums.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backend-image-sbom
+          path: ${{ runner.temp }}/image-sbom/
+          retention-days: 90
+          if-no-files-found: error

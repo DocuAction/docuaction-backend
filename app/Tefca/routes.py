@@ -3058,6 +3058,30 @@ async def pecos_retry_plan(
     }
 
 
+#: QA audit trail: the four optional filters, in the order their clauses appear.
+_QA_AUDIT_FILTERS = (("rid", "review_id = :rid"), ("gn", "gate_name = :gn"),
+                     ("gt", "gate_type = :gt"), ("p", "passed = :p"))
+
+
+def _qa_audit_statement(present: tuple) -> str:
+    clauses = [clause for name, clause in _QA_AUDIT_FILTERS if name in present]
+    return "".join((
+        "SELECT id, review_id, gate_name, gate_type, old_state, new_state, passed, score, "
+        "threshold, failures, triggered_by, created_at FROM tefca_qa_audit",
+        " WHERE " if clauses else "", " AND ".join(clauses),
+        " ORDER BY created_at DESC LIMIT :lim"))
+
+
+#: Every statement the audit trail can run (2^4 filter combinations), built at
+#: import time from the fixed clauses above. The route only chooses which one;
+#: filter values and the limit are bound parameters.
+_QA_AUDIT_SQL = {
+    present: _qa_audit_statement(present)
+    for present in (tuple(name for bit, (name, _) in enumerate(_QA_AUDIT_FILTERS) if mask & (1 << bit))
+                    for mask in range(1 << len(_QA_AUDIT_FILTERS)))
+}
+
+
 @tefca_dashboard_router.get("/qa/audit", summary="QA audit trail (filters: review_id, gate_name, gate_type, passed)")
 async def qa_audit_trail(
     review_id: Optional[str] = Query(None), gate_name: Optional[str] = Query(None),
@@ -3065,20 +3089,17 @@ async def qa_audit_trail(
     limit: int = Query(100),
     db: AsyncSession = Depends(get_db), user=Depends(require_role("viewer")),
 ):
-    clauses, params = [], {"lim": min(max(limit, 1), 500)}
+    params = {"lim": min(max(limit, 1), 500)}
     if review_id:
-        clauses.append("review_id = :rid"); params["rid"] = review_id
+        params["rid"] = review_id
     if gate_name:
-        clauses.append("gate_name = :gn"); params["gn"] = gate_name
+        params["gn"] = gate_name
     if gate_type:
-        clauses.append("gate_type = :gt"); params["gt"] = gate_type
+        params["gt"] = gate_type
     if passed is not None:
-        clauses.append("passed = :p"); params["p"] = passed
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = (await db.execute(text(
-        "SELECT id, review_id, gate_name, gate_type, old_state, new_state, passed, score, "
-        "threshold, failures, triggered_by, created_at FROM tefca_qa_audit" + where +
-        " ORDER BY created_at DESC LIMIT :lim"), params)).mappings().all()
+        params["p"] = passed
+    present = tuple(name for name, _ in _QA_AUDIT_FILTERS if name in params)
+    rows = (await db.execute(text(_QA_AUDIT_SQL[present]), params)).mappings().all()
     return {"total": len(rows), "audit": [
         {**dict(r), "id": str(r["id"]), "review_id": str(r["review_id"]) if r["review_id"] else None,
          "created_at": r["created_at"].isoformat() if r["created_at"] else None} for r in rows]}

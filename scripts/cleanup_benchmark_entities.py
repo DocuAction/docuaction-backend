@@ -36,7 +36,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_BASE_URL = "https://docuaction-dev.azurewebsites.net"
+# No default host: the target must be named with --base-url or DOCUACTION_BASE_URL.
+# A default would let a run with no arguments reach a deployed environment.
+DEFAULT_BASE_URL = None
 REGISTRY = "/api/tefca/registry"
 
 # Synthetic-entity TEFCAID prefixes from the Block 6 benchmark.
@@ -170,6 +172,8 @@ def main():
     p.add_argument("--allow-nondev", action="store_true",
                    help="Required to target a host whose name does not contain 'dev'.")
     args = p.parse_args()
+    if not args.base_url:
+        p.error("--base-url (or DOCUACTION_BASE_URL) is required: this script has no default host")
 
     base_url = args.base_url.rstrip("/")
     host = urllib.parse.urlparse(base_url).hostname or ""

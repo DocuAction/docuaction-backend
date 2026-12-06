@@ -148,6 +148,13 @@ jobs:
           PY
 
       - name: Run the PDF-gated tests
+        env:
+          # Network isolation (2026-12-06): record every non-loopback attempt these tests
+          # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
+          PYTHONPATH: scripts/ci
+          PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_REFUSE_NON_LOOPBACK: '1'
+          OUTBOUND_RECORD_FILE: outbound-attempts-pdf-render.tsv
         run: |
           # requirements.txt carries the runtime only, so this step exited 127
           # with "pytest: command not found" - and had done since it was
@@ -161,10 +168,20 @@ jobs:
       - name: Delivery report layout (rendered by WeasyPrint on Linux)
         env:
           LAYOUT_OUT_DIR: layout-out
+          # Network isolation (2026-12-06): record every non-loopback attempt these tests
+          # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
+          PYTHONPATH: scripts/ci
+          PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_REFUSE_NON_LOOPBACK: '1'
+          OUTBOUND_RECORD_FILE: outbound-attempts-pdf-render.tsv
         run: |
           # Renders the real delivery_processing template for five scenarios and asserts per-page layout
           # (no overlapping words, no near-blank page, no stranded headings, one-page cover, no raw booleans).
           python -m pytest tests/test_delivery_report_layout_2026_10_07.py -q -rs
+
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-pdf-render.tsv
 
       - name: Upload the rendered layout-check PDFs
         if: always()
@@ -279,6 +296,16 @@ jobs:
         run: python -m alembic upgrade head
 
       - name: Record-review render, preservation and download-path tests
+        env:
+          # Network isolation (2026-12-06): record every non-loopback attempt these tests
+          # make and refuse the project's own deployed hosts. See scripts/ci/pytest_outbound_recorder.py.
+          PYTHONPATH: scripts/ci
+          PYTEST_ADDOPTS: -p pytest_outbound_recorder
+          OUTBOUND_REFUSE_NON_LOOPBACK: '1'
+          # This job runs in a container beside its database service: allow only the private
+          # address the name `postgres` resolves to, on port 5432.
+          OUTBOUND_SERVICE_NAMES: postgres:5432
+          OUTBOUND_RECORD_FILE: outbound-attempts-record-review-export.tsv
         run: |
           python -m pytest \
             tests/test_record_review_pdf_render_2026_11_13.py \
@@ -293,6 +320,10 @@ jobs:
         if: always()
         run: python scripts/ci_skip_guard.py record-review-results.xml
 
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-record-review-export.tsv
+
       - name: Upload the rendered PDFs, engine facts and results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -301,5 +332,6 @@ jobs:
           path: |
             record-review-out/
             record-review-results.xml
+            outbound-attempts-record-review-export.tsv
           if-no-files-found: warn
           retention-days: 14

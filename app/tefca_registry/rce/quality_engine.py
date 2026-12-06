@@ -118,6 +118,27 @@ def snapshot_date_from_metadata(intake):
         return None
 
 
+def snapshot_date_is_audited(intake) -> bool:
+    """True only when the snapshot date carries what the audited route writes with it
+    (`snapshot_date.record_snapshot_date`: the stated basis and who recorded it). The
+    FMT-003 version gate trusts a period only on that evidence; a bare key is not it."""
+    from app.tefca_registry.rce import snapshot_date as sd
+    meta = getattr(intake, "source_metadata", None) or {}
+    return bool(str(meta.get(sd.BASIS_KEY) or "").strip()
+                and str(meta.get(sd.RECORDED_BY_KEY) or "").strip())
+
+
+def resolve_fmt_003_for_run(intake, assessment_date: date):
+    """The FMT-003 version this run of this delivery uses (`quality_rules.
+    resolve_fmt_003_version`), from the delivery's audited snapshot date and the run's
+    assessment date. Reads nothing else and writes nothing."""
+    from app.tefca_registry.rce.quality_rules import resolve_fmt_003_version
+    return resolve_fmt_003_version(
+        snapshot_date=snapshot_date_from_metadata(intake),
+        assessment_date=assessment_date,
+        snapshot_audited=snapshot_date_is_audited(intake))
+
+
 async def _build_dataset_context(db, intake_id) -> Dict[str, Any]:
     """Cross-record facts, computed in one pass over the delivery."""
     rows = (await db.execute(
@@ -283,13 +304,45 @@ async def run_quality_engine(
     if intake is None:
         raise ValueError(f"No intake {intake_id}")
 
-    config_hash = rule_config_hash()
+    # ── effective-dated rule variants (FMT-003 1.1.0: PROPOSED, INERT) ──
+    # WHILE NO EFFECTIVE DATE IS SET (the shipped state) this block does
+    # nothing: `variant` stays None, `rule_versions` stays empty, and every
+    # statement below runs in the order main runs it, with main's values.
+    #
+    # ONCE A DATE IS SET the version is resolved here, before the run row
+    # exists, because `rule_config_hash` is written at INSERT and is not
+    # updatable afterwards (20260830_run_lifecycle_grant). Resolving it needs
+    # the assessment date, so in that state only, the future-date refusal and
+    # the D-12 env read happen here instead of after the dataset is built.
+    # The run's hash, its per-rule history, every issue it writes and the
+    # summary it returns then carry the one resolved value. Validation is here
+    # and not in the rule: a rule that raised per record would be swallowed
+    # below and the delivery would lose its findings.
+    from app.tefca_registry.rce.quality_rules import (
+        FMT_003_V1_1_EFFECTIVE, RULE_VERSIONS_KEY, run_rule_versions,
+        validate_rule_versions)
+    rule_versions: Dict[str, str] = {}
+    variant = None
+    if FMT_003_V1_1_EFFECTIVE is not None:
+        if (assessment_as_of is not None
+                and assessment_as_of > datetime.now(timezone.utc).date()):
+            raise ValueError(
+                f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
+                f"a run cannot be assessed as of a date that has not happened.")
+        variant = {"started_at": datetime.utcnow(),
+                   "pinned": assessment_as_of or _proposed_assessment_as_of()}
+        variant["fmt_003"] = resolve_fmt_003_for_run(
+            intake, variant["pinned"] or variant["started_at"].date())
+        rule_versions = run_rule_versions(variant["fmt_003"])
+        validate_rule_versions(rule_versions)
+
+    config_hash = rule_config_hash(rule_versions)
     run = m.RceIngestionRun(
         source_intake_id=intake.id,
         rule_set_version=RULE_SET_VERSION,
         rule_config_hash=config_hash,
         field_map_version=FIELD_MAP_VERSION,
-        started_at=datetime.utcnow(),
+        started_at=variant["started_at"] if variant else datetime.utcnow(),
         run_status="RUNNING",
         executed_by=executed_by,
     )
@@ -308,8 +361,13 @@ async def run_quality_engine(
         raise ValueError(
             f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
             f"a run cannot be assessed as of a date that has not happened.")
-    pinned = assessment_as_of or _proposed_assessment_as_of()
+    if variant:
+        pinned = variant["pinned"]      # read once, above; never read twice
+    else:
+        pinned = assessment_as_of or _proposed_assessment_as_of()
     dataset["assessment_date"] = pinned or run.started_at.date()
+    if rule_versions:
+        dataset[RULE_VERSIONS_KEY] = dict(rule_versions)
 
     # D-12: record what date this run assessed as of, where it came from, and
     # which date-gated rule bases were active — on every run, so historical
@@ -324,6 +382,20 @@ async def run_quality_engine(
         "br_npi_trtmnt_basis_active": _assessed >= BR_NPI_TRTMNT_EFFECTIVE,
         "six_case_logic_active": _assessed >= NPI_CASES_EFFECTIVE,
     }
+    if variant:
+        # Only once an effective date exists: which FMT-003 version this run
+        # used and why, so a 1.0.0 result after activation is never silent
+        # (e.g. reason "snapshot_date_absent"). Absent while the variant is
+        # inert, so such a run's metadata is what it was before.
+        run.assessment_metadata = {
+            **run.assessment_metadata,
+            "fmt_003": {
+                **variant["fmt_003"].as_dict(),
+                "duplicate_of_intake_id": (
+                    str(intake.duplicate_of_intake_id)
+                    if getattr(intake, "duplicate_of_intake_id", None) else None),
+            },
+        }
     # The population (snapshot) date comes ONLY from authoritative, auditable delivery metadata
     # (source_metadata.snapshot_date, recorded by an authorised operator with its basis; see
     # delivery_routes snapshot-date). `received_at` is the registrant-stated RECEIPT date and
@@ -363,7 +435,7 @@ async def run_quality_engine(
     for finding in _dataset_level_findings(intake):
         sequence += 1
         pending.append(_issue_row(finding, intake.id, None, run.id, sequence,
-                                  stamp, now))
+                                  stamp, now, rule_versions))
         per_rule_issues[finding.rule_id] = per_rule_issues.get(finding.rule_id, 0) + 1
 
     # ── per-record evaluation, in line order for determinism ──
@@ -408,7 +480,8 @@ async def run_quality_engine(
                     severity = rule.severity() if finding.severity is None else finding.severity
                     finding.severity = severity
                     pending.append(_issue_row(finding, intake.id, record.id,
-                                              run.id, sequence, stamp, now))
+                                              run.id, sequence, stamp, now,
+                                              rule_versions))
                     per_rule_issues[rule.rule_id] += 1
             if record_results_on:
                 # Validated before it is persisted: closed codes, rule ids
@@ -434,7 +507,7 @@ async def run_quality_engine(
         history = m.RceRuleExecutionHistory(
             run_id=run.id,
             rule_id=rule.rule_id,
-            rule_version=rule.version,
+            rule_version=rule_versions.get(rule.rule_id, rule.version),
             rule_category=rule.category,
             records_evaluated=per_rule_evaluated[rule.rule_id],
             issues_generated=per_rule_issues[rule.rule_id],
@@ -482,17 +555,22 @@ async def run_quality_engine(
 
 
 def _issue_row(finding: Finding, intake_id, record_id, run_id, sequence: int,
-               stamp: datetime, now: datetime) -> Dict[str, Any]:
+               stamp: datetime, now: datetime,
+               rule_versions: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """`rule_versions` is the run's resolved map (see run_quality_engine): a rule
+    in it is stamped with the version the run actually used; any other rule, and
+    every rule when it is empty or None, with its registry version."""
     from app.tefca_registry.rce.quality_rules import RULE_BY_ID
 
     rule = RULE_BY_ID.get(finding.rule_id)
+    registry_version = rule.version if rule else None
     return {
         "issue_code": issue_code(sequence, stamp, run_ref=run_id),
         "source_intake_id": intake_id,
         "source_record_id": record_id,
         "run_id": run_id,
         "rule_id": finding.rule_id,
-        "rule_version": rule.version if rule else None,
+        "rule_version": (rule_versions or {}).get(finding.rule_id, registry_version),
         "issue_type": finding.issue_type,
         "severity": finding.severity,
         "field_name": (finding.field_name or "")[:100] or None,

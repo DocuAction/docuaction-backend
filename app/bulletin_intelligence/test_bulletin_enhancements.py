@@ -142,9 +142,9 @@ def test_boolean_sections_intact():
 
 # ── Story Repository (persistence + retention) ────────────────────────────────
 def test_repository_persist_and_retention():
-    import os, story_repository as repo
+    import os, tempfile, story_repository as repo
     from datetime import datetime, timezone, timedelta
-    repo._db.path = "/tmp/test_repo_suite.db"
+    repo._db.path = os.path.join(tempfile.mkdtemp(prefix="bulletin_repo_"), "test_repo_suite.db")
     if os.path.exists(repo._db.path):
         os.remove(repo._db.path)
     repo._db._conn = None

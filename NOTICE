@@ -35,7 +35,7 @@ Pydantic                     MIT                         © Pydantic Services In
                                                          and contributors
 pydantic-settings            MIT                         © Pydantic Services Inc.
                                                          and contributors
-python-jose                  MIT                         © Michael Davis and
+PyJWT                        MIT                         © José Padilla and
                                                          contributors
 passlib                      BSD (BSD-2-Clause)          © Assurance Technologies
                                                          / Eli Collins

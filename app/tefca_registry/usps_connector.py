@@ -145,13 +145,24 @@ class USPSConnector:
         return result
 
     def _parse(self, body: str, original: str) -> USPSResult:
+        # defusedxml ONLY (Bandit B314, 2026-12-05). This parses XML fetched from
+        # a remote endpoint, and the stdlib parser is open to entity-expansion
+        # attacks. There used to be a fallback to the stdlib parser when
+        # defusedxml could not be imported, so a missing dependency quietly
+        # became an unsafe parse. Now it fails closed: nothing is parsed and the
+        # result is the unverified code-normalization fallback. defusedxml is
+        # pinned in requirements.txt. The log line carries no response body and
+        # no user id.
         try:
-            try:
-                from defusedxml import ElementTree as ET
-            except Exception:  # pragma: no cover
-                import xml.etree.ElementTree as ET
+            from defusedxml import ElementTree as ET
+        except Exception as exc:  # noqa: BLE001
+            logger.error("USPS: defusedxml is not available (%s) — the response was "
+                         "not parsed and the address is unverified",
+                         type(exc).__name__)
+            return self._fallback(original, "XML parser unavailable")
+        try:
             root = ET.fromstring(body)
-        except Exception:
+        except Exception:  # noqa: BLE001 — malformed or hostile XML alike
             return self._fallback(original, "unparseable USPS response")
 
         err = root.find(".//Error")

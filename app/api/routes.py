@@ -5,7 +5,6 @@ Updated: proper document text extraction for PDF, DOCX, XLSX, images, TXT
 Updated: Context Box fix — Intelligence Mode focus instructions now reach AI engine
 """
 import os
-import re
 import uuid
 import time
 import hashlib
@@ -14,12 +13,16 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request, Query  # ← CONTEXT FIX: added Request, Query
-from jose import jwt, JWTError
+from app.core.jwt_codec import JWTError
+from app.core.token_purpose import (
+    EMAIL_VERIFICATION, TokenPurposeError, decode_for_purpose, mint,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import hash_password, verify_password, create_token, create_token_pair, get_current_user, ADMIN_EMAILS
+from app.core.security import hash_password, verify_password, create_token_pair, get_current_user, ADMIN_EMAILS
+from app.core.security import wait_out_revocation_second
 from app.core.email import send_verification_email, app_url
 from app.core.upload_security import safe_upload_path
 from app.services.file_scanner import FileScanner
@@ -54,7 +57,8 @@ async def _scan_upload_or_reject(db, user, request, content, filename, ext, reso
     written to disk or processed. Records a `file_scan` audit event (pass/fail
     with the SHA-256 checksum) and, on failure, raises a GENERIC 422 that never
     discloses which check tripped. Returns the SHA-256 checksum on success."""
-    result = FileScanner().scan(content, filename, ext, max_size=50 * 1024 * 1024)
+    from app.services.pdf_text import max_bytes_for
+    result = FileScanner().scan(content, filename, ext, max_size=max_bytes_for("other"))
     await log_audit_event(
         db, user=user, action="file_scan", resource_type=resource_type,
         result="pass" if result.ok else "fail", ip_address=_client_ip(request),
@@ -100,7 +104,18 @@ SIGNUP_IP_WINDOW = 3600         # 1 hour
 # not exist — defeats the user-enumeration timing oracle (always run one bcrypt op).
 _DUMMY_PW_HASH = hash_password("docuaction-constant-time-login-equalizer")
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+def _email_shape_ok(email: str) -> bool:
+    """Shape check for a sign-up address: no white space, exactly one "@" with
+    text before it, and after it a domain with a "." that is neither its first
+    nor its last character. Accepts the same addresses as the pattern it
+    replaces; done with plain string operations so the time is linear in the
+    length of the input. `SignupRequest.email` is also capped at 254."""
+    if not email or any(ch.isspace() for ch in email):
+        return False
+    local, sep, domain = email.partition("@")
+    if not sep or not local or "@" in domain:
+        return False
+    return "." in domain[1:-1]
 
 # Optional server-side disposable-email blocking (anti-abuse). Enforced server-side so
 # it cannot be bypassed by calling the API directly (the frontend check is advisory).
@@ -175,12 +190,12 @@ def _create_verification_token(user_id: str, email: str, password_hash: str) -> 
     payload = {
         "sub": user_id,
         "email": email,
-        "type": "email_verification",
+        "type": EMAIL_VERIFICATION,
         "jti": str(uuid.uuid4()),
         "vfp": _verification_fingerprint(user_id, password_hash, False),
         "exp": datetime.utcnow() + VERIFICATION_TOKEN_EXPIRE,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return mint(payload, settings.SECRET_KEY, EMAIL_VERIFICATION)
 
 
 async def _audit_auth(db, user_id, action, details=None, request=None, correlation_id=None):
@@ -239,7 +254,7 @@ async def signup(data: SignupRequest, request: Request, db: AsyncSession = Depen
         raise HTTPException(429, "Too many registration attempts. Please try again later.")
 
     # Server-side input validation (never trust the client).
-    if not _EMAIL_RE.match(email):
+    if not _email_shape_ok(email):
         raise HTTPException(400, "Please enter a valid email address")
     if _is_disposable_email(email):
         await _audit_auth(db, None, "signup_rejected", {"email": email, "reason": "disposable_email"}, request, cid)
@@ -304,10 +319,14 @@ async def verify_email(data: VerifyEmailRequest, request: Request, db: AsyncSess
     if not token:
         raise HTTPException(400, "Verification token is required")
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-        if payload.get("type") != "email_verification":
-            raise HTTPException(400, "Invalid verification token")
+        payload = decode_for_purpose(token, settings.SECRET_KEY, EMAIL_VERIFICATION)
         user_id = payload.get("sub")
+    except TokenPurposeError:
+        # A genuine token issued for another purpose. Same response as before;
+        # the attempt is now recorded like every other refused token.
+        await _audit_auth(db, None, "email_verification_failed",
+                          {"reason": "wrong_token_purpose"}, request, cid)
+        raise HTTPException(400, "Invalid verification token")
     except JWTError:
         # Covers expired, tampered, and malformed tokens.
         await _audit_auth(db, None, "email_verification_failed",
@@ -415,6 +434,7 @@ async def login(data: LoginRequest, request: Request, db: AsyncSession = Depends
     await db.commit()
 
     await _audit_auth(db, user.id, "login_success", {"email": user.email, "reason": "credentials_valid"}, request, cid)
+    await wait_out_revocation_second(user)
     tokens = create_token_pair(str(user.id), user.role, user.email)
     # Return the WHOLE pair. The refresh token (rotated + revocation-checked by
     # /api/auth/refresh) was being minted and dropped, which made 15-minute
@@ -482,8 +502,17 @@ async def process_file(
     # the body (client filename never touches the path — see app/core/upload_security).
     fpath, ext = safe_upload_path(UPLOAD_DIR / "documents", file.filename, allowed=ALLOWED_DOCS)
     content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(400, "File too large (max 50MB)")
+    # Refuse here, before anything is stored, what processing would always
+    # refuse: a file over the size limit for its type, or an image while image
+    # reading is off. Same code and message as processing gives.
+    from app.services.document_extractor import (
+        DocumentExtractionError, PdfStatus, check_upload_size, external_ocr_enabled, extraction_error_response,
+    )
+    try:
+        if check_upload_size(ext, len(content), content[:1024]) == "image" and not external_ocr_enabled():
+            raise DocumentExtractionError(PdfStatus.OCR_DISABLED)
+    except DocumentExtractionError as e:
+        return extraction_error_response(e)
     # Malware/file security scan (SSP §4.2 Stage 2) — BEFORE writing or processing.
     checksum = await _scan_upload_or_reject(db, user, request, content, file.filename, ext.replace(".", ""), "document")
     fpath.write_bytes(content)
@@ -496,13 +525,25 @@ async def process_file(
     await db.commit()
     await db.refresh(doc)
     # Extract text properly
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+    )
     try:
-        text = await extract_text(str(fpath), ext.replace(".", ""))
+        text = await extract_text(str(fpath), ext.replace(".", ""),
+                                  transfer_audit=make_transfer_audit(db, user, doc), user_key=str(user.id))
+    except DocumentExtractionError as e:
+        # Known outcome (encrypted, scanned, damaged, over a limit): a clear
+        # answer with a machine code, never a 500 and never the file as text.
+        # A transient outcome (reader busy / unavailable) says nothing about
+        # the document, so the document stays available for another attempt.
+        doc.status = "uploaded" if e.transient else "failed"
+        await db.commit()
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
         doc.status = "failed"
         await db.commit()
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         doc.status = "failed"
         await db.commit()
@@ -614,8 +655,17 @@ async def upload_document(
     # app/core/upload_security) — the client filename is never used to build the path.
     fpath, ext = safe_upload_path(UPLOAD_DIR / "documents", file.filename, allowed=(ALLOWED_DOCS | ALLOWED_AUDIO))
     content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(400, "File too large (max 50MB)")
+    # The size limit of the file's type is the one processing applies, so a
+    # file is not accepted here that processing always refuses for size. (The
+    # page limit of a PDF is only known once it is parsed: that refusal comes
+    # from processing. Images are stored; reading them is refused there too.)
+    from app.services.document_extractor import (
+        DocumentExtractionError, check_upload_size, extraction_error_response,
+    )
+    try:
+        check_upload_size(ext, len(content), content[:1024])
+    except DocumentExtractionError as e:
+        return extraction_error_response(e)
     # Malware/file security scan (SSP §4.2 Stage 2) — BEFORE writing to disk.
     checksum = await _scan_upload_or_reject(db, user, request, content, file.filename, ext.replace(".", ""), "document")
     fpath.write_bytes(content)
@@ -669,11 +719,17 @@ async def generate_output(
     from app.services.plan_enforcement import check_ai_action_limit
     await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
     # Extract text PROPERLY using document_extractor
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+    )
     try:
-        text = await extract_text(doc.file_path, doc.file_type)
+        text = await extract_text(doc.file_path, doc.file_type,
+                                  transfer_audit=make_transfer_audit(db, user, doc), user_key=str(user.id))
+    except DocumentExtractionError as e:
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         raise HTTPException(400, "Could not extract readable text from this document. Try uploading a text-based PDF or DOCX file.")
 

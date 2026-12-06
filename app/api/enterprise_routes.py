@@ -123,7 +123,10 @@ async def create_job(
     if req.document_id:
         try:
             from app.models.database import Document
-            doc = await db.execute(select(Document).where(Document.id == req.document_id))
+            # Only the caller's own document: another user's document id is
+            # treated like an id that does not exist (no context row is made).
+            doc = await db.execute(select(Document).where(
+                Document.id == req.document_id, Document.user_id == user.id))
             doc = doc.scalar_one_or_none()
             if doc:
                 ctx = Context(

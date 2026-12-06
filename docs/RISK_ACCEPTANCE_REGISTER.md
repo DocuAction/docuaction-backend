@@ -126,6 +126,17 @@ auditing `requirements.txt` reports 1. The virtualenv accumulates packages that
 were never shipped. **Always audit `-r requirements.txt`** — the venv number is
 not a measure of deployed risk.
 
+**Note added 2026-12-05 (the entry above is kept as the record of the decision
+made at the time).** `ecdsa` was installed only because `python-jose` required
+it. `python-jose` was replaced by `PyJWT` on 2026-12-05 (see
+`docs/architecture/adr/ADR-004-jwt-authentication.md`, amendment of the same
+date), and a clean install of `requirements.txt` no longer contains `ecdsa`,
+`python-jose`, `rsa` or `pyasn1`. This acceptance therefore no longer describes
+a component of a build made from that manifest. It continues to apply to any
+environment still running a build that predates the replacement, until that
+environment is redeployed. Closing the entry is an owner decision and is not
+made by this note.
+
 ---
 
 ## RA-005 — Geo-redundant backup disabled on the primary production database

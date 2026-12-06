@@ -147,13 +147,15 @@ def titles_match(a: str, b: str, threshold: float = MATCH_THRESHOLD) -> bool:
 # ── RSS parsing ──────────────────────────────────────────────────────────────
 
 def _ET():
-    # defusedxml, not stdlib: this parses XML fetched from a remote host.
+    # defusedxml, not stdlib: this parses XML fetched from a remote host. There is
+    # no stdlib fallback; if the pinned dependency is ever absent the caller's
+    # handler skips the feed instead of parsing it unsafely.
     try:
         from defusedxml import ElementTree as ET
-        return ET
-    except Exception:  # pragma: no cover — only when defusedxml is absent
-        import xml.etree.ElementTree as ET
-        return ET
+    except ImportError:
+        logger.error("Google News: feed skipped, defusedxml is not installed")
+        raise
+    return ET
 
 
 def unwrap_google_news_url(link: str, source_url: str = "") -> str:

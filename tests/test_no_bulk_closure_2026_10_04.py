@@ -44,11 +44,21 @@ IDENTITY_CONFLICT = {"sources": {**CLEAN, "nppes": {"status": "not_found"}},
                      "fields": {}, "confidence_score": None}
 
 #: A deliberately over-permissive what-if candidate: everything becomes B1.
+#: The classifier refuses a rule that asserts nothing (a rule with only a
+#: `none_of` clause matches no input, so the B3 default cannot be overridden by
+#: accident). The candidate therefore carries a positive clause that is true
+#: for every record planted here: NPPES answered, either way. It still ignores
+#: the exclusion screen and the identity result, which is what makes it
+#: over-permissive.
 EVERYTHING_B1 = [{
     "rule_code": "RULE-901", "name": "what-if: everything is B1", "bucket": "B1",
     "priority": 1, "version": 0,
     "description": "synthetic over-permissive candidate used only by this test",
-    "conditions": {"none_of": [{"field": "signal_that_never_exists", "status": True}]},
+    "conditions": {
+        "any_of": [{"source": "nppes", "status": "verified"},
+                   {"source": "nppes", "status": "not_found"}],
+        "none_of": [{"field": "signal_that_never_exists", "status": True}],
+    },
 }]
 
 
@@ -81,6 +91,18 @@ def test_risk_signals_does_not_flag_clean_screens_or_technical_variance():
     outage = {"sources": {"sam_gov": {"status": "unavailable"}}}
     assert risk_signals(outage) == []     # an outage is a limitation, not a finding
     assert risk_signals(None) == []
+
+
+def test_the_over_permissive_candidate_really_clears_every_planted_record():
+    """The database tests below are only about the guard if the candidate
+    would clear all three planted records to B1. Checked here without a
+    database, so a candidate that silently stops matching is caught on its
+    own rather than as a confusing delta kind further down."""
+    from app.tefca_registry.bucket_classifier import BucketClassifier
+
+    for inp in (OIG_EXCLUDED, IDENTITY_CONFLICT, TECHNICAL_B2):
+        got = BucketClassifier().classify(inp, rules=[dict(r) for r in EVERYTHING_B1])
+        assert (got.bucket, got.rule_code) == ("B1", "RULE-901"), (inp, got.bucket)
 
 
 # ── database: publication withholds them, individually ───────────────────────

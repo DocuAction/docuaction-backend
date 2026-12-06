@@ -132,8 +132,11 @@ async def get_document_outputs(
     from app.models.database import Output, Document
     import json
 
-    # Get document info
-    doc_result = await db.execute(select(Document).where(Document.id == document_id))
+    # Get document info (owner scope: a document that is not the caller's is
+    # answered exactly like one that does not exist)
+    doc_result = await db.execute(
+        select(Document).where(Document.id == document_id, Document.user_id == user.id)
+    )
     doc = doc_result.scalar_one_or_none()
 
     # Get all outputs for this document
@@ -177,6 +180,21 @@ async def get_document_outputs(
     }
 
 
+#: Automatic processing of a whole document is NOT available in this release.
+#: While this is False the route below reads nothing, calls no model, saves
+#: nothing and answers 409 AUTO_PROCESS_NOT_AVAILABLE. It is a constant in
+#: code on purpose (not an environment setting): turning it on makes the route
+#: send document text to the AI provider, once per missing output type, and
+#: that is a release decision for the owner, made by a reviewed code change.
+AUTO_PROCESS_AVAILABLE = False
+
+AUTO_PROCESS_NOT_AVAILABLE_CODE = "AUTO_PROCESS_NOT_AVAILABLE"
+AUTO_PROCESS_NOT_AVAILABLE_MESSAGE = (
+    "Automatic processing is not available in this release. "
+    "Generate each output from the document instead."
+)
+
+
 @router.post("/api/intelligence/auto-process/{document_id}")
 async def auto_process_document(
     document_id: str,
@@ -186,16 +204,36 @@ async def auto_process_document(
     """
     Auto-generate ALL 5 output types for a document.
     Skips any output type that already exists (no reprocessing).
+
+    Not available in this release (see AUTO_PROCESS_AVAILABLE): the caller's
+    own document gets a 409 with a fixed code and message; any other id gets
+    the same 404 as before. Nothing is read, sent or saved.
     """
     from app.models.database import Output, Document
     from app.services.ai_engine import process_document
     import json
 
-    # Check document exists
-    doc_result = await db.execute(select(Document).where(Document.id == document_id))
+    # Check document exists and belongs to the caller
+    doc_result = await db.execute(
+        select(Document).where(Document.id == document_id, Document.user_id == user.id)
+    )
     doc = doc_result.scalar_one_or_none()
     if not doc:
         raise HTTPException(404, "Document not found")
+
+    if AUTO_PROCESS_AVAILABLE is not True:
+        from app.core.error_handler import create_error_response
+        return create_error_response(
+            status_code=409,
+            error=AUTO_PROCESS_NOT_AVAILABLE_MESSAGE,
+            code=AUTO_PROCESS_NOT_AVAILABLE_CODE,
+            extra={
+                "document_id": document_id,
+                "status": "not_available",
+                "generated": [],
+                "all_complete": False,
+            },
+        )
 
     # Check existing outputs
     existing = await db.execute(
@@ -208,13 +246,51 @@ async def auto_process_document(
     generated = []
     skipped = []
 
+    # Read the document's text once, the same way POST /api/documents/{id}/generate
+    # does, and only when something is still to be generated. The engine takes
+    # text; it was being handed the database row, so every call ended in the
+    # engine's error result and that was saved as the output.
+    document_text = ""
+    if any(t not in existing_types for t in all_types):
+        from app.services.plan_enforcement import check_ai_action_limit
+        from app.services.document_extractor import (
+            DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+        )
+        await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
+        try:
+            text = await extract_text(doc.file_path, doc.file_type,
+                                      transfer_audit=make_transfer_audit(db, user, doc),
+                                      user_key=str(user.id))
+        except DocumentExtractionError as e:
+            return extraction_error_response(e, document_id=doc.id)
+        except Exception as e:
+            logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+            raise HTTPException(500, "Failed to read document.")
+        if not text or len(text.strip()) < 20:
+            raise HTTPException(400, "Could not extract readable text from this document. Try uploading a text-based PDF or DOCX file.")
+        document_text = text[:50000]
+
     for action_type in all_types:
         if action_type in existing_types:
             skipped.append(action_type)
             continue
 
         try:
-            result = await process_document(doc, action_type)
+            result = await process_document(
+                document_text=document_text,
+                action_type=action_type,
+                user_id=str(user.id),
+                document_id=str(doc.id),
+            )
+            meta = result.pop("_meta", {}) if isinstance(result, dict) else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            if meta.get("status") == "error":
+                # The engine could not produce this output. Saving its error
+                # result would count as "generated" and, because existing
+                # outputs are skipped, would never be replaced.
+                logger.error(f"Auto-process {action_type} produced no output for document {doc.id}")
+                continue
 
             output = Output(
                 user_id=user.id,
@@ -223,8 +299,8 @@ async def auto_process_document(
                 action_type=action_type,
                 content=json.dumps(result) if isinstance(result, dict) else str(result),
                 confidence=result.get("confidence", 0) if isinstance(result, dict) else 0,
-                model_used=result.get("model_used", "") if isinstance(result, dict) else "",
-                processing_time_ms=result.get("processing_time_ms", 0) if isinstance(result, dict) else 0,
+                model_used=meta.get("model_used", ""),
+                processing_time_ms=meta.get("processing_time_ms", 0),
             )
             db.add(output)
             await db.flush()

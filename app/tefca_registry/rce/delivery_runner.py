@@ -163,6 +163,9 @@ async def _run_stages(db, job, detail: Dict[str, Any]) -> str:
     job_id = job.id
     actor = job.registered_by or "SYSTEM"
     attempt = int(job.attempt_count or 1)
+    # Read now, before any stage writes to the job row.
+    from app.tefca_registry.rce import snapshot_date as _sd
+    registration_snapshot = (job.stage_detail or {}).get(_sd.REGISTRATION_KEY)
 
     # ── Area 1 — fatal if it does not land ───────────────────────────────────
     with request_context.bind(stage="PARSING"), \
@@ -220,8 +223,72 @@ async def _run_stages(db, job, detail: Dict[str, Any]) -> str:
                          records_processed=received.get("records_stored"),
                          detail={"PARSING": received})
 
+    # A snapshot date given at registration is recorded on the intake HERE,
+    # after Area 1 and before the quality stage, so the first quality run
+    # already has the delivery's period. Never fatal; no date given, no call.
+    if registration_snapshot:
+        applied = await _apply_registration_snapshot(
+            db, registration_snapshot, job=job, job_id=job_id, intake_id=intake_id,
+            actor=actor)
+        detail[_sd.APPLIED_KEY] = applied
+        await jobs.heartbeat(db, job_id, detail={_sd.APPLIED_KEY: applied})
+
     with request_context.bind(intake_id=intake_id):
         return await _run_after_area1(db, job, detail, intake_id, received, actor)
+
+
+async def _apply_registration_snapshot(db, carrier: Dict[str, Any], *, job_id, intake_id,
+                                       actor: str, job=None) -> Dict[str, Any]:
+    """Record the snapshot date the registrant gave, through THE writer
+    (`snapshot_date.record_snapshot_date`): same refusals, same four metadata
+    keys, same `source_snapshot_date_recorded` audit row, one commit.
+
+    The audit row is attributed to the registrant (who stated the date and its
+    basis in the registration request, which has its own audit row with their
+    id and IP) and names this worker as the executor, the job, and
+    `recorded_via: registration`.
+
+    NEVER fails the job: a refusal or any error is settled, reported in the
+    stage detail, and the delivery goes on with no snapshot date - which is
+    what it would have had before this existed. Skipped if the intake already
+    carries a snapshot date.
+
+    A rollback expires every object in the session, and the stages that follow
+    read `job.id` and `job.attempt_count`; an expired attribute read outside a
+    greenlet raises. So after settling, `job` is reloaded here.
+    """
+    from types import SimpleNamespace
+
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    try:
+        intake = await db.get(m.RceSourceIntake, intake_id)
+        if intake is None:
+            return {"applied": False, "reason": "intake_not_found"}
+        if (intake.source_metadata or {}).get(sd.SNAPSHOT_DATE_KEY):
+            return {"applied": False, "reason": "snapshot_date_already_recorded"}
+        value = sd.parse_strict_iso_date(carrier.get("snapshot_date"))
+        registrant = SimpleNamespace(id=None, email=carrier.get("recorded_by") or actor,
+                                     role=carrier.get("actor_role"))
+        sd.record_snapshot_date(
+            db, intake, snapshot_date=value, basis=carrier.get("basis") or "", user=registrant,
+            recorded_via=sd.VIA_REGISTRATION,
+            audit_extra={"job_id": str(job_id), "executor": "delivery_worker",
+                         "stated_at_registration": carrier.get("recorded_at")})
+        await db.commit()
+        return {"applied": True, "snapshot_date": value.isoformat()}
+    except sd.SnapshotDateRefused as exc:
+        await _settle_and_reload(db, job)
+        logger.warning("delivery job %s: snapshot date given at registration was refused "
+                       "at ingest; the delivery proceeds without one", job_id)
+        return {"applied": False, "reason": "refused", "refusal": str(exc)[:300]}
+    except Exception as exc:  # noqa: BLE001 - never fatal
+        await _settle_and_reload(db, job)
+        logger.warning("delivery job %s: snapshot date given at registration could not be "
+                       "recorded (%s); the delivery proceeds without one", job_id,
+                       type(exc).__name__, exc_info=True)
+        return {"applied": False, "reason": type(exc).__name__}
 
 
 async def _run_after_area1(db, job, detail: Dict[str, Any], intake_id,
@@ -798,6 +865,18 @@ class _Heartbeat:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("delivery job %s heartbeat failed: %s",
                                self.job_id, type(exc).__name__, exc_info=True)
+
+
+async def _settle_and_reload(db, job) -> None:
+    """`_settle`, then reload `job`, which the rollback expired. Never raises."""
+    await _settle(db)
+    if job is None:
+        return
+    try:
+        await db.refresh(job)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("job reload after rollback failed: %s", type(exc).__name__,
+                       exc_info=True)
 
 
 async def _settle(db) -> None:

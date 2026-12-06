@@ -638,8 +638,13 @@ async def sandbox_engine(db_required):
     engine = create_async_engine(
         url, poolclass=NullPool,
         connect_args={"server_settings": {"search_path": SCHEMA}})
+    # Every table `finalize_plan` reads or writes must exist in the sandbox, or
+    # both finalisers fail before the race is reached. `rce_ingestion_runs` is
+    # read to resolve the delivery's assessment date (the frame excludes
+    # records already reviewed on submitted values).
     tables = [Base.metadata.tables[t] for t in
               ("rce_source_intakes", "rce_source_records", "rce_curated_records",
+               "rce_ingestion_runs",
                "tefca_reg_entities", "tefca_entity_relationships",
                "review_samples", "sample_entities", "review_records",
                "review_decision_events", "tefca_reg_audit_log")]

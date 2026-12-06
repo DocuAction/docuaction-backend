@@ -1293,18 +1293,51 @@ logger.info(
 )
 
 
+def _is_google_news_url(url: str) -> bool:
+    """True only when the URL's HOST is news.google.com (or a subdomain of it).
+
+    The host is parsed out of the URL rather than searched for in the whole
+    string, so the name appearing in a path, query or look-alike host does not
+    count. Only http(s) links qualify.
+    """
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit((url or "").strip())
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    return host == "news.google.com" or host.endswith(".news.google.com")
+
+
+def _is_google_host_url(url: str) -> bool:
+    """True when the URL's HOST is google.com or any subdomain of it.
+
+    A Google News redirect that ends on another Google page (a consent or
+    rate-limit interstitial) has not reached the publisher.
+    """
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "google.com" or host.endswith(".google.com")
+
+
 async def _resolve_google_news_url(client, url: str) -> str:
     """Google News RSS items link to a news.google.com redirect, not the publisher.
     Follow it so dedup keys off the REAL article URL — otherwise the same story
     counts twice (once via a Google News query, once via its direct feed). Falls
     back to the original URL on any failure (incl. Google's JS interstitial, which
     returns 200 without an HTTP redirect — in that case the link stays as-is)."""
-    if "news.google.com" not in (url or ""):
+    if not _is_google_news_url(url):
         return url
     try:
         r = await client.head(url, headers=HTTP_HEADERS, follow_redirects=True, timeout=5.0)
         final = str(r.url)
-        if final and "news.google.com" not in final:
+        # Still on a Google host = not resolved; keep the original link.
+        if final and not _is_google_host_url(final):
             return final
     except Exception:
         pass
@@ -1320,13 +1353,14 @@ async def ingest_rss(agency: AgencyConfig, lookback_hours: int = 24) -> list:
     # defusedxml, not stdlib ElementTree: these parse XML fetched from remote
     # feeds we do not control. stdlib ET is vulnerable to entity-expansion
     # (billion-laughs / quadratic blowup), which on the unattended scheduler
-    # would hang the collector rather than fail a request. Falls back to the
-    # stdlib parser if defusedxml is somehow absent, so a missing dependency
-    # degrades collection instead of breaking it.
+    # would hang the collector rather than fail a request. There is no stdlib
+    # fallback: defusedxml is a pinned requirement, and if it is ever absent
+    # RSS collection is skipped (and logged) instead of parsing feeds unsafely.
     try:
         from defusedxml import ElementTree as ET
     except ImportError:  # pragma: no cover
-        import xml.etree.ElementTree as ET
+        logger.error("RSS ingest skipped: defusedxml is not installed")
+        return []
 
     articles = []
     # Collect anything at/after the business-day window start (ET). The precise
@@ -1405,7 +1439,7 @@ async def ingest_rss(agency: AgencyConfig, lookback_hours: int = 24) -> list:
                         (item.find("atom:link", ns).get("href") if item.find("atom:link", ns) is not None else "") or ""
                     ).strip())
                 _link_map = {}
-                if any("news.google.com" in (lk or "") for lk in _raw_links):
+                if any(_is_google_news_url(lk) for lk in _raw_links):
                     _resolved = await asyncio.gather(*[_resolve_google_news_url(client, lk) for lk in _raw_links])
                     _link_map = {raw: res for raw, res in zip(_raw_links, _resolved)}
 
@@ -3752,8 +3786,21 @@ async def _ingest_broadcast_tv_articles(agency: AgencyConfig, lookback_hours: in
 async def run_daily_cycle(
     agency_id: str,
     auto_deliver: bool = False,
-    lookback_hours: int = 24
+    lookback_hours: int = 24,
+    *,
+    scheduled_slot: Optional[str] = None,
+    send_if_claim_unavailable: bool = False,
 ) -> Dict[str, Any]:
+    """Collect, build and (optionally) e-mail one briefing.
+
+    `scheduled_slot` is passed only by the scheduler: the Eastern date
+    (YYYY-MM-DD) this delivery belongs to. With it, the e-mail is sent only by
+    the one caller that wins the delivery claim for that agency and date, so a
+    second scheduler cannot send a second bulletin. Operator calls leave it
+    unset and are never gated. `send_if_claim_unavailable` says what to do when
+    the claim cannot be asked for at all (database unreachable): send anyway, or
+    hold the e-mail.
+    """
     agency = get_agency(agency_id)
     if not agency:
         return {"error": f"Agency {agency_id} not registered"}
@@ -3771,7 +3818,20 @@ async def run_daily_cycle(
             "message": "A collection cycle is already in progress for this agency. Please wait for it to finish.",
         }
     _running_cycles[agency_id] = now_ts
+    # Released in `finally`. It used to be released only on the success path, so
+    # a cycle that raised left the guard set for CYCLE_LOCK_TTL; the scheduler's
+    # retry 90 s later was then answered "already_running", which it reads as
+    # success, and the failed morning ended with no retry and no alert.
+    try:
+        return await _run_daily_cycle(agency, agency_id, auto_deliver, lookback_hours,
+                                      now_ts, scheduled_slot, send_if_claim_unavailable)
+    finally:
+        _running_cycles.pop(agency_id, None)
 
+
+async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_hours: int,
+                           now_ts: float, scheduled_slot: Optional[str],
+                           send_if_claim_unavailable: bool) -> Dict[str, Any]:
     briefing_date = _us_date(datetime.now())
     briefing_id = f"{agency_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     # Phase 1: tag this task's Claude calls with the run id so cost rows attribute to
@@ -4180,13 +4240,11 @@ async def run_daily_cycle(
     # send_briefing_email / POST /send). auto_deliver still exists for the
     # scheduler and also emails the briefing, but an email failure NEVER makes the
     # briefing unavailable — it stays live regardless.
-    delivery = {}
-    delivered_at = ""
-    if auto_deliver:
-        delivery = await deliver_briefing(agency, html, briefing_date)
-        if delivery.get("status") in ("delivered", "dry_run"):
-            delivered_at = _now()
-
+    #
+    # ORDER (2026-12-06): the briefing is saved BEFORE the e-mail goes out. It
+    # used to be saved after, so a process stopped between the two had sent a
+    # bulletin that no later process could see - and the start-up catch-up sent
+    # it again.
     status = "delivered"
     briefing = Briefing(
         briefing_id=briefing_id,
@@ -4197,7 +4255,7 @@ async def run_daily_cycle(
         article_count=article_count,
         topic_counts=topic_counts,
         generated_at=_now(),
-        delivered_at=delivered_at,
+        delivered_at="",
         delivery_recipients=len(agency.distribution_list),
         docx_b64=docx_b64,
     )
@@ -4210,6 +4268,18 @@ async def run_daily_cycle(
         await bulletin_store.save_briefing(asdict(briefing))
     except Exception as e:
         logger.warning(f"Persist after daily cycle failed: {e}")
+
+    delivery = {}
+    if auto_deliver:
+        delivery = await _deliver_once(agency, briefing, html, briefing_date,
+                                       scheduled_slot, send_if_claim_unavailable)
+        if delivery.get("status") in ("delivered", "dry_run"):
+            briefing.delivered_at = _now()
+            try:
+                from app.bulletin_intelligence import bulletin_store
+                await bulletin_store.save_briefing(asdict(briefing))
+            except Exception as e:
+                logger.warning(f"Persist after delivery failed: {e}")
 
     # ── Editor audit (REPORTING ONLY): after the bulletin is finalized, render the
     #    collect / remove-with-reason / high-priority / coverage-gap / editorial-queue
@@ -4247,9 +4317,7 @@ async def run_daily_cycle(
     except Exception:
         pass
 
-    # Release the cost guard so a fresh cycle can run once this one is done.
-    _running_cycles.pop(agency_id, None)
-
+    # The cost guard is released by run_daily_cycle's `finally`.
     return {
         "agency_id": agency_id,
         "briefing_id": briefing_id,
@@ -4267,6 +4335,61 @@ async def run_daily_cycle(
     }
 
 
+async def _deliver_once(agency, briefing, html: str, briefing_date: str,
+                        scheduled_slot: Optional[str],
+                        send_if_claim_unavailable: bool) -> Dict[str, Any]:
+    """E-mail a freshly built briefing, at most once per scheduled slot.
+
+    Without a slot (an operator's run) this is deliver_briefing, unchanged.
+    With one, the send happens only if this caller wins the claim for the
+    agency and Eastern date. The result's "status" is then one of the
+    deliver_briefing values, or:
+      skipped_empty              nothing to send; the claim is not used up
+      skipped_duplicate          another scheduler already claimed today
+      skipped_claim_unavailable  the claim could not be asked for, and the
+                                 caller chose to hold the e-mail
+    """
+    if not scheduled_slot:
+        return await deliver_briefing(agency, html, briefing_date)
+
+    from app.bulletin_intelligence import bulletin_store
+    agency_id, briefing_id = briefing.agency_id, briefing.briefing_id
+
+    if (briefing.article_count or 0) < 1:
+        # An empty bulletin is not the day's delivery. Sending it would also use
+        # up the claim, and the retry that finds articles could then not send.
+        logger.warning(f"Scheduled delivery {scheduled_slot}/{agency_id}: briefing "
+                       f"{briefing_id} has no articles - not sent")
+        return {"status": "skipped_empty", "scheduled_slot": scheduled_slot}
+
+    claim = "claimed"
+    try:
+        if not await bulletin_store.claim_scheduled_delivery(
+                agency_id, scheduled_slot, briefing_id):
+            logger.warning(f"Scheduled delivery {scheduled_slot}/{agency_id} is already "
+                           f"claimed - briefing {briefing_id} is live but not e-mailed")
+            return {"status": "skipped_duplicate", "scheduled_slot": scheduled_slot}
+    except bulletin_store.StoreUnavailable as e:
+        claim = "unavailable"
+        logger.error(f"Scheduled delivery {scheduled_slot}/{agency_id}: claim unavailable "
+                     f"({e}); send_if_claim_unavailable={send_if_claim_unavailable}")
+        if not send_if_claim_unavailable:
+            return {"status": "skipped_claim_unavailable", "scheduled_slot": scheduled_slot,
+                    "claim": claim}
+
+    try:
+        delivery = await deliver_briefing(agency, html, briefing_date)
+    except Exception as e:  # deliver_briefing reports errors itself; belt and braces
+        delivery = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+    await bulletin_store.finish_scheduled_delivery(
+        agency_id, scheduled_slot, briefing_id, str(delivery.get("status") or "error"),
+        recipients=delivery.get("recipients") or 0,
+        recipient_source=str(delivery.get("recipient_source") or ""))
+    delivery["scheduled_slot"] = scheduled_slot
+    delivery["claim"] = claim
+    return delivery
+
+
 async def approve_and_deliver(briefing_id: str) -> Dict[str, Any]:
     briefing = _briefings.get(briefing_id)
     if not briefing:
@@ -4278,7 +4401,14 @@ async def approve_and_deliver(briefing_id: str) -> Dict[str, Any]:
     result = await deliver_briefing(agency, briefing.html_content, briefing.briefing_date)
     briefing.status = "delivered" if result.get("status") in ("delivered", "dry_run") else "error"
     briefing.approved_at = _now()
-    briefing.delivered_at = _now()
+    # A delivery time is recorded only when the e-mail went out. It used to be
+    # stamped whatever the send did, so a failed send was stored and shown as
+    # delivered (B-1, 2026-12-06). A dry run (no mail key) sends nothing, so it
+    # leaves the time unset too, as send_briefing_email does; the status stays
+    # "delivered", which here means live and viewable, not e-mailed. A time
+    # already there from an earlier send that did go out is kept.
+    if result.get("status") == "delivered":
+        briefing.delivered_at = _now()
 
     # Persist the updated status (best-effort)
     try:

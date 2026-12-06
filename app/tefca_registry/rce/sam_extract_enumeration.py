@@ -87,7 +87,11 @@ _LATEST_CTE = """
         FROM rows_all WHERE rn = 1)
 """
 
-_SUMMARY_SQL = _LATEST_CTE + """
+# The statements below are assembled at import time from string literals only
+# (`"".join` of constants; no f-string, no runtime value); every value is bound.
+# The candidate list has two prebuilt forms (`_CANDIDATES_SQL_BY_NAME_ONLY_STORE`),
+# chosen by whether the name-only store exists.
+_SUMMARY_SQL = "".join((_LATEST_CTE, """
     SELECT (SELECT count(*) FROM pop) AS eligible,
            count(*) AS entities_with_row,
            count(*) FILTER (WHERE outcome = 'candidate') AS candidate,
@@ -105,9 +109,9 @@ _SUMMARY_SQL = _LATEST_CTE + """
            (SELECT count(*) FROM pop p
             WHERE p.eid::text NOT IN (SELECT entity_id FROM latest)) AS missing_independent
     FROM latest
-"""
+"""))
 
-_EDITIONS_SQL = _LATEST_CTE + """
+_EDITIONS_SQL = "".join((_LATEST_CTE, """
     SELECT coalesce(dataset_version_anchor, 'not recorded') AS anchor,
            coalesce(original_values->>'publication_date', 'not recorded') AS publication_date,
            coalesce(original_values->>'extract_sha256', 'not recorded') AS extract_sha256,
@@ -115,13 +119,13 @@ _EDITIONS_SQL = _LATEST_CTE + """
     FROM latest
     GROUP BY 1, 2, 3
     ORDER BY entities DESC
-"""
+"""))
 
 #: One representative curated row per candidate entity (earliest line_number,
 #: `source_record_id` tiebreak — `verification_drilldown._entity_rows_cte`'s
 #: rule), with the entity's latest-ledger-finding state alongside so the list
 #: itself shows which candidates still lack an EXC-001 worklist row.
-_CANDIDATES_SQL = _LATEST_CTE + """,
+_CANDIDATES_SQL = "".join((_LATEST_CTE, """,
     reps AS (
         SELECT l.entity_id, l.id AS evidence_row_id, l.created_at,
                l.generation_timestamp, l.query_timestamp,
@@ -158,15 +162,22 @@ _CANDIDATES_SQL = _LATEST_CTE + """,
     WHERE r.rep_rn = 1
     ORDER BY r.line_number NULLS LAST, r.entity_id
     LIMIT :limit OFFSET :offset
-"""
+"""))
 
 #: Applied only when the name-only store exists (before its migration no name-only finding can exist).
 _NAME_ONLY_ISSUE_EXCLUSION = (
     "AND i.id NOT IN (SELECT s.issue_id FROM rce_record_sam_screenings s WHERE s.issue_id IS NOT NULL)")
 
-_CANDIDATES_COUNT_SQL = _LATEST_CTE + """
+#: The candidate statement as executed: with the name-only exclusion when that
+#: store exists (True), with the placeholder removed when it does not (False).
+_CANDIDATES_SQL_BY_NAME_ONLY_STORE = {
+    True: _CANDIDATES_SQL.replace("/*NAME_ONLY_EXCLUSION*/", _NAME_ONLY_ISSUE_EXCLUSION),
+    False: _CANDIDATES_SQL.replace("/*NAME_ONLY_EXCLUSION*/", ""),
+}
+
+_CANDIDATES_COUNT_SQL = "".join((_LATEST_CTE, """
     SELECT count(*) FROM latest WHERE outcome = 'candidate'
-"""
+"""))
 
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
@@ -272,9 +283,7 @@ async def list_candidates(db, intake_id, *, limit: int = DEFAULT_PAGE_SIZE,
     total = int((await db.execute(
         text(_CANDIDATES_COUNT_SQL),
         {"i": str(intake_id), "src": EXTRACT_SOURCE})).scalar() or 0)
-    sql = _CANDIDATES_SQL.replace(
-        "/*NAME_ONLY_EXCLUSION*/",
-        _NAME_ONLY_ISSUE_EXCLUSION if await vf._name_only_store_exists(db) else "")
+    sql = _CANDIDATES_SQL_BY_NAME_ONLY_STORE[bool(await vf._name_only_store_exists(db))]
     rows = (await db.execute(text(sql), params)).all()
     items = [{
         "entity_id": str(r.entity_id),

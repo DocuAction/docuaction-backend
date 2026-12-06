@@ -521,7 +521,7 @@ async def summary(db, intake_id) -> dict[str, Any]:
     # (or, for delivery-level codes, a later completed run) superseded it.
     row = (
         await db.execute(
-            text(f"""
+            text("""
         SELECT
           count(*) FILTER (WHERE f.state = 'RECEIVED')   AS received,
           count(*) FILTER (WHERE f.state = 'QUEUED')     AS queued,
@@ -529,14 +529,14 @@ async def summary(db, intake_id) -> dict[str, Any]:
           min(f.received_at) FILTER (
             WHERE f.state IN ('RECEIVED','QUEUED','PROCESSING'))  AS oldest,
           count(*) FILTER (WHERE f.state = 'FAILED' AND NOT EXISTS (
-            SELECT 1 FROM {fm.TABLE} n
+            SELECT 1 FROM rce_disposition_followups n
             WHERE n.intake_id = f.intake_id AND n.received_at > f.received_at
               AND n.state <> 'FAILED'
               AND (n.issue_id = f.issue_id
                    OR (f.error_code IN ('PROCESSING_ERROR','RETRIES_EXHAUSTED','WORKER_LOST')
                        AND n.state = 'COMPLETED'))))               AS failed
-        FROM {fm.TABLE} f
-        WHERE f.intake_id = CAST(:i AS uuid)"""),  # noqa: S608 - constant table name
+        FROM rce_disposition_followups f
+        WHERE f.intake_id = CAST(:i AS uuid)"""),
             {"i": str(iid)},
         )
     ).one()

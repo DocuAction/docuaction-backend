@@ -17,19 +17,32 @@ and the rest of the app is unaffected):
   AZURE_AD_CLIENT_ID, AZURE_AD_CLIENT_SECRET, AZURE_AD_TENANT_ID   (required)
   AZURE_AD_DEFAULT_ROLE           default 'viewer' (least privilege on first login)
   AZURE_AD_POST_LOGIN_REDIRECT    default 'https://app.docuaction.io/auth/callback'
-  AZURE_AD_ID_TOKEN_VALIDATION    'audit' (default) or 'enforce'. In both modes the
-                                  ID token is validated (RS256 signature against the
-                                  tenant JWKS, iss, aud, exp/nbf, tid, nonce).
-                                  AUDIT MODE IS OBSERVATION, NOT REMEDIATION: 'audit'
-                                  only logs a failure and still ACCEPTS a token with a
-                                  bad or absent signature, so the signature-validation
-                                  gap stays exploitable. Only 'enforce' rejects the
-                                  sign-in (403; 502 if JWKS is unreachable). Any
-                                  unrecognised value is treated as 'audit' with a
-                                  startup warning (length/shape only, never the value).
-                                  Moving to 'enforce' is an operator decision (no flag
-                                  is changed here); see
-                                  docs/SSO_ID_TOKEN_ENFORCEMENT_PROPOSAL.md.
+  AZURE_AD_ID_TOKEN_VALIDATION    Read for compatibility only; it grants nothing.
+                                  The ID token is ALWAYS validated (RS256 signature
+                                  against the tenant JWKS, iss, aud, exp/nbf, tid,
+                                  nonce) and a sign-in proceeds only on the validated
+                                  claims: 403 on any validation failure, 502 if the
+                                  JWKS cannot be fetched. The former 'audit' mode, which
+                                  logged a failure and then signed the user in on
+                                  UNVERIFIED claims, no longer exists. Unset, blank or
+                                  'enforce' are silent; 'audit' or any other value logs
+                                  one fixed startup warning saying it is ignored
+                                  (nothing derived from the value is logged).
+
+LOCKOUT RISK (explicit, not yet retired): enforcement means every SSO sign-in
+depends on the tenant's published signing keys passing jwt_codec's key rules (RSA,
+>= 2048 bits, `use` absent or sig, `alg` absent or RS256, no private members). The
+live tenant JWKS has never been checked against those rules. Before this code
+reaches an environment, an operator must save the tenant JWKS and run
+scripts/entra_jwks_key_check.py on it; a FAIL there means SSO users would be
+locked out. That check covers the keys ONLY. Enforcement also depends on real
+tokens carrying an acceptable iss, aud, exp/nbf, tid, nonce and sub, and on the
+JWKS endpoint being reachable at sign-in when no key is cached; none of that has
+been observed against the live tenant. The first proof is a real SSO sign-in on
+DEV, with the revision to roll back to named beforehand. There is no configuration
+switch back: rollback is reactivating the previous revision. Accounts created by
+SSO have no usable password, so only accounts with a real password can still
+sign in during such an outage.
 """
 import os
 import asyncio
@@ -43,13 +56,16 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from jose import jwt, JWTError
+from app.core.jwt_codec import (
+    JWTError, decode_rs256_jwk, unverified_alg_and_kid,
+)
+from app.core.token_purpose import OAUTH_STATE, TokenPurposeError, decode_for_purpose, mint
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import create_token_pair, hash_password, ROLE_HIERARCHY
+from app.core.security import create_token_pair, hash_password, ROLE_HIERARCHY, wait_out_revocation_second
 from app.models.database import User
 
 logger = logging.getLogger("docuaction.azure_auth")
@@ -64,43 +80,42 @@ POST_LOGIN_REDIRECT = os.getenv(
 ).strip()
 
 AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
-# AUDIT MODE IS OBSERVATION, NOT REMEDIATION. In 'audit' (the default) the ID token
-# is validated and a failure is only LOGGED; the sign-in still proceeds on the
-# unverified claims, so a token with a bad or absent signature is still accepted and
-# the signature-validation gap remains exploitable. Only 'enforce' remediates it.
-# An unrecognised value (e.g. a typo such as 'enforced') can look like neither a
-# deliberate enforce nor a deliberate audit, so it is treated as 'audit' (the
-# non-breaking default) and a loud warning is logged at import time carrying only the
-# value's length and character shape, never the value itself.
-VALID_ID_TOKEN_VALIDATION_MODES = ("audit", "enforce")
+# ID-token validation is ALWAYS enforced. AZURE_AD_ID_TOKEN_VALIDATION used to select
+# between 'audit' (log a validation failure, then sign in on the unverified claims)
+# and 'enforce'. The audit path is gone: there is no code that reads the claims of a
+# token that failed validation. The variable is still read so that a deployment which
+# sets it is told, once, at startup, that the value has no effect; nothing it can
+# contain changes what the callback accepts. The warning is a fixed sentence: nothing
+# derived from the value (not even its length) is logged.
+ID_TOKEN_VALIDATION_MODE = "enforce"         # the only mode; logged as mode=enforce
 
 
 def resolve_id_token_validation_mode(raw) -> str:
-    """Return 'audit' or 'enforce' for the raw AZURE_AD_ID_TOKEN_VALIDATION value.
+    """Always 'enforce'. Reports, once, a configured value that no longer does anything.
 
-    Unset/blank -> 'audit'. Case/whitespace-insensitive match on the two valid
-    values. Any other value -> 'audit' PLUS a warning (CWE-1188 guard) that records
-    only len() and a redacted shape (letters->a, digits->9, other->_), so a mistyped
-    value never silently looks like enforcement or like a deliberate audit choice.
+    Unset, blank or 'enforce' (any case, surrounding whitespace ignored) -> silent.
+    'audit' -> a warning that audit mode no longer admits a sign-in. Any other value
+    -> a warning that the value is not recognised. Both are fixed sentences with no
+    arguments, so a secret pasted into this setting by mistake cannot reach the log.
     """
     value = (raw or "").strip().lower()
-    if not value:
-        return "audit"
-    if value in VALID_ID_TOKEN_VALIDATION_MODES:
-        return value
-    shape = "".join("a" if c.isalpha() else "9" if c.isdigit() else "_" for c in value[:32])
-    logging.getLogger("docuaction.azure_auth").warning(
-        "AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value (length=%d, shape=%s); "
-        "falling back to 'audit', which does NOT enforce ID-token signature validation. "
-        "Valid values: 'audit', 'enforce'.", len(value), shape)
-    return "audit"
+    if not value or value == ID_TOKEN_VALIDATION_MODE:
+        return ID_TOKEN_VALIDATION_MODE
+    log = logging.getLogger("docuaction.azure_auth")
+    if value == "audit":
+        log.warning(
+            "AZURE_AD_ID_TOKEN_VALIDATION=audit is IGNORED: audit mode no longer exists. "
+            "ID-token validation is always enforced and a sign-in never proceeds on "
+            "unverified claims. Remove the setting.")
+        return ID_TOKEN_VALIDATION_MODE
+    log.warning(
+        "AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value; it is IGNORED. "
+        "ID-token validation is always enforced. Remove the setting.")
+    return ID_TOKEN_VALIDATION_MODE
 
 
-ID_TOKEN_VALIDATION = resolve_id_token_validation_mode(os.getenv("AZURE_AD_ID_TOKEN_VALIDATION", "audit"))
-if ID_TOKEN_VALIDATION == "audit":
-    logging.getLogger("docuaction.azure_auth").info(
-        "SSO ID-token validation mode=audit: failures are logged but sign-in is NOT "
-        "blocked (observation only; set AZURE_AD_ID_TOKEN_VALIDATION=enforce to remediate).")
+# Kept as a module attribute for anything that reads it; assigning to it changes nothing.
+ID_TOKEN_VALIDATION = resolve_id_token_validation_mode(os.getenv("AZURE_AD_ID_TOKEN_VALIDATION"))
 JWKS_TTL_SECONDS = 3600          # cached signing keys are reused for up to an hour
 JWKS_REFRESH_COOLDOWN = 60       # unknown-kid (key rotation) refetch at most once a minute
 # Separate backoff for a FAILED fetch attempt (Microsoft's discovery endpoint
@@ -161,22 +176,21 @@ def _make_state(redirect_uri: str, nonce: str = None) -> str:
     state's nonce is also sent to Microsoft as the OIDC nonce so the returned
     ID token can be tied to this sign-in attempt."""
     payload = {
-        "typ": "oauth_state",
+        "typ": OAUTH_STATE,
         "nonce": nonce or _secrets.token_urlsafe(16),
         "ru": redirect_uri,
         "exp": datetime.utcnow() + STATE_TTL,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return mint(payload, settings.SECRET_KEY, OAUTH_STATE)
 
 
 def _check_state(state: str) -> dict:
     try:
-        payload = jwt.decode(state, settings.SECRET_KEY, algorithms=["HS256"])
+        return decode_for_purpose(state, settings.SECRET_KEY, OAUTH_STATE)
+    except TokenPurposeError:
+        raise HTTPException(400, "Invalid SSO state.")
     except JWTError:
         raise HTTPException(400, "Invalid or expired SSO state.")
-    if payload.get("typ") != "oauth_state":
-        raise HTTPException(400, "Invalid SSO state.")
-    return payload
 
 
 class IdTokenError(Exception):
@@ -187,6 +201,22 @@ class IdTokenError(Exception):
         super().__init__(reason)
         self.reason = reason
         self.status = status
+
+
+#: Every reason code validate_id_token can raise. The rejection log line is looked
+#: up here, whole, so the line is one of these fixed sentences and nothing else:
+#: no part of a token, a claim or an exception message can be formatted into it.
+ID_TOKEN_REJECTION_REASONS = (
+    "malformed", "bad_alg", "no_kid", "unknown_kid", "jwks_unavailable",
+    "invalid_jwterror", "invalid_expiredsignatureerror", "invalid_jwtclaimserror",
+    "tid_mismatch", "nonce_mismatch",
+)
+_REJECTION_LOG_LINES = {
+    reason: "Azure ID token validation failed: reason=" + reason + " mode=" + ID_TOKEN_VALIDATION_MODE
+    for reason in ID_TOKEN_REJECTION_REASONS
+}
+_REJECTION_LOG_LINE_UNLISTED = ("Azure ID token validation failed: reason=unlisted mode="
+                                + ID_TOKEN_VALIDATION_MODE)
 
 
 def _issuer() -> str:
@@ -287,21 +317,24 @@ async def validate_id_token(id_token: str, expected_nonce: str = None) -> dict:
     leeway), tid == the configured tenant, and the nonce when one is expected.
     Raises IdTokenError on any failure."""
     try:
-        header = jwt.get_unverified_header(id_token)
+        # The ONLY unverified read: two header strings, used to refuse early and to
+        # pick which tenant key to verify with. Nothing else from the unverified
+        # token is available here, and no claim is read until verification passes.
+        alg, kid = unverified_alg_and_kid(id_token)
     except JWTError:
         raise IdTokenError("malformed")
-    if header.get("alg") != "RS256":
+    if alg != "RS256":
         raise IdTokenError("bad_alg")
-    kid = header.get("kid")
     if not kid:
         raise IdTokenError("no_kid")
     key = await _get_signing_key(kid)
     try:
-        claims = jwt.decode(
-            id_token, key, algorithms=["RS256"],
-            audience=CLIENT_ID, issuer=_issuer(),
-            options={"require_exp": True, "require_iss": True, "require_aud": True,
-                     "require_sub": True, "leeway": CLOCK_LEEWAY_SECONDS},
+        # RS256 is the only algorithm decode_rs256_jwk verifies; the JWKS entry is
+        # turned into an RSA public-key object first (kty must be RSA, >= 2048 bits,
+        # no private members), so it can never be used as an HMAC secret.
+        claims = decode_rs256_jwk(
+            id_token, key, audience=CLIENT_ID, issuer=_issuer(),
+            leeway=CLOCK_LEEWAY_SECONDS, require=("exp", "iss", "aud", "sub"),
         )
     except JWTError as e:
         raise IdTokenError("invalid_" + type(e).__name__.lower())
@@ -406,27 +439,17 @@ async def callback_azure(
         raise HTTPException(400, "No ID token returned by Microsoft.")
     # The id_token arrives directly from Microsoft's token endpoint over TLS in the
     # confidential (client-secret) code flow. It is nevertheless validated in full
-    # (signature, iss, aud, exp/nbf, tid, nonce). In the default 'audit' mode a
-    # validation failure is logged and the legacy behaviour (unverified claims plus
-    # the tid/aud checks below) is kept; 'enforce' rejects the sign-in.
+    # (signature, iss, aud, exp/nbf, tid, nonce), and the sign-in proceeds ONLY on
+    # the claims validate_id_token returns. There is no other source of claims and
+    # no setting that changes this: a failure ends the request here, before any
+    # database read or write and before any token is minted.
     try:
         claims = await validate_id_token(id_token, st.get("nonce"))
     except IdTokenError as e:
-        # Stable log signature for the pre-flight counter; in audit mode this line
-        # means the token WOULD have been rejected under 'enforce' but was accepted.
-        logger.warning("Azure ID token validation failed: reason=%s mode=%s",
-                       e.reason, ID_TOKEN_VALIDATION)
-        if ID_TOKEN_VALIDATION == "enforce":
-            raise HTTPException(e.status, "ID token validation failed.")
-        try:
-            claims = jwt.get_unverified_claims(id_token)
-        except JWTError:
-            raise HTTPException(400, "Could not read Microsoft ID token.")
-
-    if claims.get("tid") and claims["tid"] != TENANT_ID:
-        raise HTTPException(403, "Sign-in is restricted to the organization tenant.")
-    if claims.get("aud") and claims["aud"] != CLIENT_ID:
-        raise HTTPException(403, "ID token audience mismatch.")
+        # Stable log signature. The whole line is a fixed sentence chosen by reason
+        # code; a code that is not on the list is logged as reason=unlisted.
+        logger.warning(_REJECTION_LOG_LINES.get(e.reason, _REJECTION_LOG_LINE_UNLISTED))
+        raise HTTPException(e.status, "ID token validation failed.")
 
     email = (claims.get("preferred_username") or claims.get("email") or claims.get("upn") or "").strip().lower()
     if not email:
@@ -461,6 +484,7 @@ async def callback_azure(
 
     logger.info("Azure SSO login: %s (%s, role=%s)", email, "new" if created else "existing", user.role)
 
+    await wait_out_revocation_second(user)
     tokens = create_token_pair(str(user.id), user.role, user.email)
     # Deliver the token to the frontend via URL fragment (not query) so it never lands
     # in server logs or Referer headers. Frontend wiring to read it is a follow-up

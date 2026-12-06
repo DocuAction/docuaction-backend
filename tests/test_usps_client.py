@@ -37,6 +37,7 @@ def _client(handler, **kw) -> USPSClient:
     client = USPSClient(client_id="cid", client_secret=SECRET,
                         transport=httpx.MockTransport(handler), **kw)
     client._sleep = _record_sleep(client)
+    client._jitter = lambda ceiling: ceiling   # deterministic: assert the ceilings
     return client
 
 

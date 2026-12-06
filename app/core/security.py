@@ -2,11 +2,17 @@
 Enterprise IAM — Admin accounts get 24h tokens, unlimited access
 Admin emails: admin@docuaction.io, imran@docuaction.io, imran@agtbi.com
 """
+import asyncio
+import re
+import time
 import uuid
 import bcrypt
 import logging
 from datetime import datetime, timedelta
-from jose import JWTError, jwt
+from app.core.jwt_codec import JWTError
+from app.core.token_purpose import (
+    ACCESS, REFRESH, TokenPurposeError, decode_for_purpose, mint,
+)
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -124,23 +130,24 @@ def create_access_token(data, is_admin=False):
     expire = ACCESS_EXPIRE_ADMIN if is_admin else ACCESS_EXPIRE_NORMAL
     payload["exp"] = datetime.utcnow() + expire
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
-    payload["type"] = "access"
+    payload["type"] = ACCESS             # kept here for claim order; mint() stamps it again
     payload["jti"] = str(uuid.uuid4())
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return mint(payload, settings.SECRET_KEY, ACCESS)
 
 def create_refresh_token(data):
     payload = data.copy()
     payload["exp"] = datetime.utcnow() + REFRESH_EXPIRE
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
-    payload["type"] = "refresh"
+    payload["type"] = REFRESH            # kept here for claim order; mint() stamps it again
     payload["jti"] = str(uuid.uuid4())
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return mint(payload, settings.SECRET_KEY, REFRESH)
 
 
 def _token_revoked(user, payload) -> bool:
-    """True if this token was issued before the user's revocation epoch (logout /
-    disable / password reset). Tokens minted at/after the epoch remain valid. Users
-    who never revoked (tokens_revoked_at is NULL) are unaffected — grandfathered."""
+    """True if this token was issued before, or in the same second as, the user's
+    revocation epoch (logout / disable / password reset). Tokens issued in a later
+    second remain valid. Users who never revoked (tokens_revoked_at is NULL) are
+    unaffected — grandfathered."""
     revoked_at = getattr(user, "tokens_revoked_at", None)
     if not revoked_at:
         return False
@@ -152,11 +159,42 @@ def _token_revoked(user, payload) -> bool:
         issued = datetime.utcfromtimestamp(int(iat))
     except (TypeError, ValueError, OSError):
         return True
-    # Compare at whole-second granularity (JWT iat is integer seconds). Flooring the
-    # revocation timestamp avoids a sub-second boundary where a token minted in the
-    # SAME second as the revocation (e.g. immediate re-login after logout) would be
-    # wrongly rejected because iat lost the fractional part.
-    return issued < revoked_at.replace(microsecond=0)
+    # Compare at whole-second granularity (JWT iat is integer seconds). A token
+    # issued in the SAME second as the revocation cannot be placed before or after
+    # it, so it is treated as revoked: the revocation covers its whole second. A
+    # sign-in during that second waits for it to end before tokens are issued
+    # (wait_out_revocation_second), so the new session is not caught by this.
+    return issued <= revoked_at.replace(microsecond=0)
+
+
+#: Upper bound, in seconds, on the total time a sign-in may wait below, and on
+#: the number of times it may sleep.
+REVOCATION_WAIT_LIMIT = 1.1
+REVOCATION_WAIT_MAX_SLEEPS = 20
+
+
+async def wait_out_revocation_second(user) -> None:
+    """Call before issuing tokens at sign-in. If the account's sessions were
+    revoked during the current wall-clock second, wait until that second has
+    ended, so the tokens about to be issued are dated after the revocation.
+
+    The clock is read again after every sleep (a sleep can return early), and
+    the function returns only when the second has ended, or REVOCATION_WAIT_LIMIT
+    seconds have passed, or it has slept REVOCATION_WAIT_MAX_SLEEPS times. No
+    wait happens in any other case."""
+    revoked_at = getattr(user, "tokens_revoked_at", None)
+    if not revoked_at:
+        return
+    revoked_second = revoked_at.replace(microsecond=0)
+    started = time.monotonic()
+    for _ in range(REVOCATION_WAIT_MAX_SLEEPS):
+        now = datetime.utcnow()
+        if now.replace(microsecond=0) > revoked_second:
+            return
+        remaining = REVOCATION_WAIT_LIMIT - (time.monotonic() - started)
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(remaining, max(0.005, 1.0 - now.microsecond / 1_000_000 + 0.002)))
 
 def create_token_pair(user_id, role, email=""):
     is_admin = email in ADMIN_EMAILS or role == "admin"
@@ -168,14 +206,45 @@ def create_token_pair(user_id, role, email=""):
         "expires_in": int((ACCESS_EXPIRE_ADMIN if is_admin else ACCESS_EXPIRE_NORMAL).total_seconds()),
     }
 
-def create_token(data, expires=None):
-    payload = data.copy()
-    payload["exp"] = datetime.utcnow() + (expires or ACCESS_EXPIRE_NORMAL)
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+#: Event code for a correctly signed bearer presented for the wrong purpose.
+PURPOSE_REJECTION_EVENT = "AUTH-PURPOSE-MISMATCH"
+_CORRELATION_ID_SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def _fixed_word(value, allowed):
+    """`value` if it is one of the fixed names in `allowed`, else 'unlisted'.
+    The returned word is the member of `allowed`, not the caller's object."""
+    for name in allowed:
+        if name == value:
+            return name
+    return "unlisted"
+
+
+def _log_purpose_rejection(exc):
+    """One line per rejected request: an event code, two fixed category names
+    and the request's correlation id. Never the bearer, its claims or the
+    subject. The category names are re-checked against the closed sets here, so
+    this line cannot carry a claim value even if a caller built the error from
+    one; the correlation id is cut to 64 characters of a safe alphabet."""
+    from app.core.token_purpose import PRESENTED_CATEGORIES, PURPOSES
+    try:
+        from app.core import request_context
+        cid = _CORRELATION_ID_SAFE.sub("", request_context.correlation_id())[:64]
+    except Exception:  # noqa: BLE001 - logging must not change the outcome
+        cid = ""
+    logger.warning("%s expected=%s presented=%s correlation_id=%s", PURPOSE_REJECTION_EVENT,
+                   _fixed_word(getattr(exc, "expected", None), PURPOSES),
+                   _fixed_word(getattr(exc, "presented", None), sorted(PRESENTED_CATEGORIES)), cid)
+
 
 def decode_token(token):
+    """Verify a bearer token. Only the access profile is accepted here; every
+    other purpose has its own verifier (see app/core/token_purpose.py)."""
     try:
-        return jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        return decode_for_purpose(token, settings.SECRET_KEY, ACCESS)
+    except TokenPurposeError as exc:
+        _log_purpose_rejection(exc)
+        raise HTTPException(401, "Invalid or expired token")
     except JWTError:
         raise HTTPException(401, "Invalid or expired token")
 
@@ -333,9 +402,13 @@ async def _record_denied_access(db, request, exc, creds, *, resource_type: str,
 
 
 async def refresh_access_token(refresh_token, db):
-    payload = decode_token(refresh_token)
-    if payload.get("type") != "refresh":
+    try:
+        payload = decode_for_purpose(refresh_token, settings.SECRET_KEY, REFRESH)
+    except TokenPurposeError as exc:
+        _log_purpose_rejection(exc)
         raise HTTPException(400, "Not a refresh token")
+    except JWTError:
+        raise HTTPException(401, "Invalid or expired token")
     user_id = payload.get("sub")
     from app.models.database import User
     result = await db.execute(select(User).where(User.id == user_id))

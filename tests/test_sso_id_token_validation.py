@@ -5,6 +5,7 @@ Microsoft token endpoint are replaced by in-process fakes.
 """
 import base64
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -14,7 +15,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwk, jwt
+import jwt  # PyJWT: raw minting of test tokens, deliberately not via the app codec
+from jwt.algorithms import RSAAlgorithm
 
 from app.api import azure_auth_routes as sso
 from app.core.database import get_db
@@ -30,9 +32,7 @@ def _keypair():
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption()).decode()
-    pub_pem = key.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-    pub = jwk.construct(pub_pem, "RS256").to_dict()
+    pub = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
     pub["kid"] = KID
     return pem, pub
 
@@ -339,6 +339,8 @@ class _FakeDB:
 
 
 def _client(monkeypatch, id_token, mode):
+    # `mode` is what a deployment might still have configured. It must make no
+    # difference: the attribute is forced here to prove that it grants nothing.
     monkeypatch.setattr(sso, "ID_TOKEN_VALIDATION", mode)
 
     class FakeClient:
@@ -370,7 +372,7 @@ def _cb(c, **params):
     return c.get("/api/auth/callback/azure", params=params)
 
 
-def test_callback_valid_login_identical_in_both_modes(monkeypatch):
+def test_callback_valid_login_identical_whatever_the_old_setting_says(monkeypatch):
     for mode in ("audit", "enforce"):
         c, db = _client(monkeypatch, _token(), mode)
         r = _cb(c, code="c", state=_state())
@@ -399,10 +401,11 @@ def test_callback_enforce_rejects_nonce_from_other_flow(monkeypatch):
     assert r.status_code == 403 and not db.added
 
 
-def test_callback_audit_mode_keeps_legacy_behaviour(monkeypatch):
+def test_callback_old_audit_setting_no_longer_admits_a_wrongly_signed_token(monkeypatch):
     c, db = _client(monkeypatch, _token(pem=OTHER_PEM), "audit")
     r = _cb(c, code="c", state=_state())
-    assert r.status_code == 302 and db.added      # unchanged until the operator enforces
+    assert r.status_code == 403 and not db.added
+    assert "access_token" not in r.text and "location" not in r.headers
 
 
 def test_callback_has_no_browser_supplied_token_path(monkeypatch):
@@ -425,44 +428,175 @@ def test_login_sends_nonce_matching_state(monkeypatch):
 
 # --- AZURE_AD_ID_TOKEN_VALIDATION mode resolution (CWE-1188 guard) ---------------
 
-@pytest.mark.parametrize("raw,expected", [
-    (None, "audit"), ("", "audit"), ("   ", "audit"), ("audit", "audit"),
-    ("AUDIT", "audit"), ("enforce", "enforce"), (" Enforce ", "enforce"),
-])
-def test_mode_valid_values_resolve_without_warning(raw, expected, caplog):
+@pytest.mark.parametrize("raw", [None, "", "   ", "enforce", " Enforce ", "ENFORCE"])
+def test_setting_unset_or_enforce_is_silent_and_enforces(raw, caplog):
     with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
-        assert sso.resolve_id_token_validation_mode(raw) == expected
+        assert sso.resolve_id_token_validation_mode(raw) == "enforce"
     assert not caplog.records
 
 
-@pytest.mark.parametrize("raw", ["enforced", "enforce!", "true", "1", "off", "enfroce"])
-def test_mode_unrecognised_value_is_audit_with_redacted_warning(raw, caplog):
+@pytest.mark.parametrize("raw", ["audit", "AUDIT", " Audit "])
+def test_setting_audit_still_enforces_and_says_it_is_ignored(raw, caplog):
     with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
-        assert sso.resolve_id_token_validation_mode(raw) == "audit"
+        assert sso.resolve_id_token_validation_mode(raw) == "enforce"
     assert len(caplog.records) == 1
     msg = caplog.records[0].getMessage()
-    assert "UNRECOGNISED" in msg and f"length={len(raw)}" in msg
-    assert "does NOT enforce" in msg
-    assert raw not in msg.replace(f"length={len(raw)}", "")  # offending value is not echoed
+    assert "IGNORED" in msg and "always enforced" in msg
 
 
-def test_mode_warning_never_echoes_a_token_shaped_value(caplog):
+@pytest.mark.parametrize("raw", ["enforced", "enforce!", "true", "1", "off", "enfroce"])
+def test_setting_unrecognised_value_still_enforces_with_redacted_warning(raw, caplog):
+    with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
+        assert sso.resolve_id_token_validation_mode(raw) == "enforce"
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    msg = record.getMessage()
+    assert "UNRECOGNISED" in msg and "IGNORED" in msg and "always enforced" in msg
+    # a fixed sentence: no arguments, so nothing derived from the value is logged
+    assert record.args in ((), None)
+    assert msg == ("AZURE_AD_ID_TOKEN_VALIDATION has an UNRECOGNISED value; it is IGNORED. "
+                   "ID-token validation is always enforced. Remove the setting.")
+
+
+def test_setting_warning_never_echoes_a_token_shaped_value(caplog):
     secret = "eyJhbGciOiJSUzI1NiJ9.SECRETPAYLOAD.SIG"
     with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
-        assert sso.resolve_id_token_validation_mode(secret) == "audit"
+        assert sso.resolve_id_token_validation_mode(secret) == "enforce"
     assert "SECRETPAYLOAD" not in caplog.text and "eyJ" not in caplog.text
 
 
-def test_audit_mode_accepts_bad_signature_and_logs_would_reject(monkeypatch, caplog):
-    """Audit = observation, NOT remediation: a wrongly signed token is still accepted
-    (302 + user created) and only a value-free log line records the would-reject."""
+def test_bad_signature_is_rejected_and_logged_without_token_text(monkeypatch, caplog):
+    """The log line that used to mean "would have been rejected" now records a
+    rejection: 403, no user, reason code only."""
     c, db = _client(monkeypatch, _token(pem=OTHER_PEM), "audit")
     with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
         r = _cb(c, code="c", state=_state())
-    assert r.status_code == 302 and db.added
-    assert any("Azure ID token validation failed: reason=" in m and "mode=audit" in m
+    assert r.status_code == 403 and not db.added
+    assert any("Azure ID token validation failed: reason=" in m and "mode=enforce" in m
                for m in caplog.messages)
+    assert not any("mode=audit" in m for m in caplog.messages)
     assert "eyJ" not in caplog.text
+
+
+def test_every_rejection_reason_has_a_fixed_log_line_and_no_other_can_be_logged(monkeypatch, caplog):
+    """The line is looked up whole; a reason that is not on the list, however it
+    got there, is logged as 'unlisted' and its text never reaches the log."""
+    import inspect
+
+    src = inspect.getsource(sso)
+    raised = set(re.findall(r'IdTokenError\("([a-z_]+)"', src)) - {"invalid_"}     # prefix of the three below
+    assert raised <= set(sso.ID_TOKEN_REJECTION_REASONS)
+    from app.core import jwt_codec
+    for cls in (jwt_codec.JWTError, jwt_codec.ExpiredSignatureError, jwt_codec.JWTClaimsError):
+        assert "invalid_" + cls.__name__.lower() in sso.ID_TOKEN_REJECTION_REASONS
+    for reason in sso.ID_TOKEN_REJECTION_REASONS:
+        assert sso._REJECTION_LOG_LINES[reason] == f"Azure ID token validation failed: reason={reason} mode=enforce"
+
+    async def boom(id_token, nonce):
+        raise sso.IdTokenError("eyJhbGciOi-SECRET-CLAIM user@example.com")
+    c, db = _client(monkeypatch, _token(), "audit")
+    monkeypatch.setattr(sso, "validate_id_token", boom)
+    with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
+        assert _cb(c, code="c", state=_state()).status_code == 403
+    lines = [r for r in caplog.records if "validation failed" in r.getMessage()]
+    assert [r.getMessage() for r in lines] == ["Azure ID token validation failed: reason=unlisted mode=enforce"]
+    assert all(r.args in ((), None) for r in lines)
+    assert "SECRET" not in caplog.text and "eyJ" not in caplog.text and not db.added
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("wrong_key", "invalid_jwterror"), ("expired", "invalid_expiredsignatureerror"),
+    ("other_audience", "invalid_jwtclaimserror"), ("alg_none", "bad_alg"), ("no_kid", "no_kid"),
+    ("unknown_kid", "unknown_kid"), ("malformed", "malformed"), ("nonce_mismatch", "nonce_mismatch"),
+])
+def test_rejection_log_line_keeps_its_signature(monkeypatch, caplog, case, reason):
+    c, _ = _client(monkeypatch, _bad_tokens()[case], "audit")
+    with caplog.at_level("WARNING", logger="docuaction.azure_auth"):
+        assert _cb(c, code="c", state=_state()).status_code == 403
+    assert f"Azure ID token validation failed: reason={reason} mode=enforce" in caplog.messages
+
+
+# --- No sign-in on unverified claims, whatever is configured (2026-12-06) ---------
+
+def _bad_tokens():
+    """name -> a token that must never sign anyone in."""
+    return {
+        "wrong_key": _token(pem=OTHER_PEM),
+        "alg_none": f"{_b64({'alg': 'none', 'kid': KID, 'typ': 'JWT'})}.{_b64(_claims())}.",
+        "hs256": jwt.encode(_claims(), "s" * 40, algorithm="HS256", headers={"kid": KID}),
+        "expired": _token(_claims(exp=int(time.time()) - 3600)),
+        "missing_aud": _token(_claims(aud=None)),
+        "missing_tid": _token(_claims(tid=None)),
+        "other_tenant": _token(_claims(tid="33333333-3333-3333-3333-333333333333")),
+        "other_audience": _token(_claims(aud="someone-else")),
+        "nonce_mismatch": _token(_claims(nonce="OTHER")),
+        "malformed": "not-a-jwt-at-all",
+        "unknown_kid": _token(kid="no-such-kid"),
+        "no_kid": f"{_b64({'alg': 'RS256', 'typ': 'JWT'})}.{_b64(_claims())}.sig",
+        "kid_not_a_string": f"{_b64({'alg': 'RS256', 'kid': 7, 'typ': 'JWT'})}.{_b64(_claims())}.sig",
+        "kid_is_a_list": f"{_b64({'alg': 'RS256', 'kid': [KID], 'typ': 'JWT'})}.{_b64(_claims())}.sig",
+        "unsigned_admin_claims": f"{_b64({'alg': 'RS256', 'kid': KID})}."
+                                 f"{_b64(_claims(roles=['admin'], preferred_username='admin@example.com'))}.",
+    }
+
+
+@pytest.mark.parametrize("configured", [None, "", "audit", "AUDIT", "enforce", "enforced", "off"])
+@pytest.mark.parametrize("case", sorted(_bad_tokens()))
+def test_no_configuration_lets_an_invalid_token_sign_in(monkeypatch, configured, case):
+    monkeypatch.setenv("AZURE_AD_ID_TOKEN_VALIDATION", configured or "")
+    resolved = sso.resolve_id_token_validation_mode(configured)
+    assert resolved == "enforce"
+    # Force the legacy attribute to the raw configured value as well: it must grant nothing.
+    c, db = _client(monkeypatch, _bad_tokens()[case], configured or "audit")
+    r = _cb(c, code="c", state=_state())
+    assert r.status_code == 403, (case, configured, r.status_code)
+    assert not db.added
+    assert "access_token" not in r.text and "access_token" not in r.headers.get("location", "")
+
+
+def test_jwks_unavailable_is_502_and_signs_nobody_in(monkeypatch):
+    c, db = _client(monkeypatch, _token(), "audit")
+
+    async def down():
+        raise sso.IdTokenError("jwks_unavailable", 502)
+    monkeypatch.setattr(sso, "_get_signing_key", lambda kid: down())
+    r = _cb(c, code="c", state=_state())
+    assert r.status_code == 502 and not db.added
+
+
+def test_rejection_happens_before_any_database_access(monkeypatch):
+    c, db = _client(monkeypatch, _token(pem=OTHER_PEM), "audit")
+    touched = []
+
+    async def execute(*a, **k):
+        touched.append("execute")
+        raise AssertionError("database read after a failed validation")
+    monkeypatch.setattr(db, "execute", execute)
+    assert _cb(c, code="c", state=_state()).status_code == 403
+    assert touched == []
+
+
+def test_callback_has_no_branch_on_the_setting_and_no_unverified_claim_read():
+    """Structural: the callback cannot be configured into accepting a failed token."""
+    import ast
+    import inspect
+
+    src = inspect.getsource(sso)
+    tree = ast.parse(src)
+    callback = next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.AsyncFunctionDef) and n.name == "callback_azure")
+    names = {n.id for n in ast.walk(callback) if isinstance(n, ast.Name)}
+    assert "ID_TOKEN_VALIDATION" not in names, "the callback must not read the legacy mode attribute"
+    # every `claims` binding in the callback comes from validate_id_token
+    for node in ast.walk(callback):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "claims" for t in node.targets):
+            call = node.value.value if isinstance(node.value, ast.Await) else node.value
+            assert isinstance(call, ast.Call) and getattr(call.func, "id", "") == "validate_id_token"
+    assert "verify_signature" not in src and "unverified_claims" not in src
+    # the except-branch for a failed validation always raises
+    handler = next(h for n in ast.walk(callback) if isinstance(n, ast.Try) for h in n.handlers
+                   if getattr(h.type, "id", "") == "IdTokenError")
+    assert isinstance(handler.body[-1], ast.Raise)
 
 
 def test_catalog_sql_header_and_column_privileges_query():

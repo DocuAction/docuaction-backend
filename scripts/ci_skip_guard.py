@@ -24,6 +24,10 @@ from __future__ import annotations
 
 import sys
 import xml.etree.ElementTree as ET
+
+# JUnit files are parsed with defusedxml (pinned in requirements.txt), not the
+# standard-library parser. `ET` above is kept for type names only.
+from defusedxml.ElementTree import parse as _parse_xml
 from typing import Dict, Iterable, List, Tuple
 
 #: test id (as "<module path>::<test name>") -> why this skip is currently accepted.
@@ -76,7 +80,7 @@ def main(argv: List[str]) -> int:
     if len(argv) != 2:
         print("usage: ci_skip_guard.py <junit.xml>", file=sys.stderr)
         return 2
-    skips = find_skips(ET.parse(argv[1]).getroot())
+    skips = find_skips(_parse_xml(argv[1]).getroot())
     bad, stale = evaluate(skips)
     for tid, msg in skips:
         if tid in PERMITTED_SKIPS:

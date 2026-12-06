@@ -39,7 +39,8 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from app.tefca_registry.rce.field_map import (
     NON_PROVIDER_HL7_ROLES,
@@ -651,6 +652,10 @@ def _fmt_003(ctx: RecordContext) -> List[Finding]:
     REPORTS a disagreement. It does NOT correct one: a ZIP-to-state table would
     let a typo in a ZIP rewrite the state, or vice versa, and there is no basis
     in the data for deciding which of the two is wrong.
+
+    The prefix table is the 1.0.0 table unless the RUN resolved FMT-003 to the
+    proposed 1.1.0 variant (`resolve_fmt_003_version`, inert by default) and
+    said so in `ctx.dataset[RULE_VERSIONS_KEY]`. See `_fmt_003_table`.
     """
     zip_value = ctx.get("address_postalCode")
     state = ctx.get("address_state").upper()
@@ -660,7 +665,7 @@ def _fmt_003(ctx: RecordContext) -> List[Finding]:
     if not digits.isdigit():
         return []
     prefix = int(digits.zfill(5)[:3])
-    expected = _ZIP3_TO_STATES.get(prefix)
+    expected = _fmt_003_table(ctx).get(prefix)
     if expected is None or state in expected:
         return []
     return [Finding(
@@ -1387,16 +1392,22 @@ def next_available_rule_ids() -> Dict[str, str]:
 _assert_rule_ids_unique()
 
 
-def rule_config_hash() -> str:
+def rule_config_hash(versions: Optional[Mapping[str, str]] = None) -> str:
     """SHA-256 over the rule set's identity, versions and effective severities.
 
     Recorded on every ingestion run. Two runs with different hashes produced
     their issue counts under different configurations, which is the difference
     between "the data changed" and "we changed the rules".
+
+    `versions` is the run's resolved per-rule version map (`run_rule_versions`),
+    for a run in which a rule ran as an effective-dated variant. A rule absent
+    from it hashes at its registry version, so `rule_config_hash()` and
+    `rule_config_hash({})` are the registry's own hash.
     """
+    versions = versions or {}
     payload = json.dumps(
-        [{"rule_id": r.rule_id, "version": r.version, "severity": r.severity(),
-          "category": r.category} for r in RULES],
+        [{"rule_id": r.rule_id, "version": versions.get(r.rule_id, r.version),
+          "severity": r.severity(), "category": r.category} for r in RULES],
         sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -1458,3 +1469,163 @@ def _load_zip3() -> None:
 
 
 _load_zip3()
+
+
+# ── FMT-003 effective-dated variant (PROPOSED, INERT) ────────────────────────
+#
+# PROPOSED 2026-12-05, NOT APPROVED AND NOT ACTIVE. No approval reference
+# exists yet; none is invented here. While `FMT_003_V1_1_EFFECTIVE` is None
+# every run of every delivery evaluates FMT-003 exactly as 1.0.0 does: the
+# registry entry, the table above and `rule_config_hash()` are unchanged.
+#
+# WHAT 1.1.0 IS: the 1.0.0 table with ONE entry changed, prefix 201 from DC to
+# VA. 201 sat inside the 200-205 "DC" range, which reported valid Northern
+# Virginia addresses (20152 Chantilly / VA) and accepted 20152 / DC. USPS DMM
+# labeling list L002 (effective 2026-12-01) labels 201 "DULLES VA 201"; Census
+# 2020 ZCTA-to-county relationships put all 45 ZCTAs of 201 in Virginia and none
+# in DC. West Virginia is NOT admitted (ruling relayed 2026-12-05: Census ZCTA
+# boundaries are not authoritative USPS assignments). Severity, authority,
+# NON_CORRECTABLE_RULES, the B-bucket mapping and HELD logic are untouched.
+#
+# WHICH RUNS GET IT: decided once per run by `resolve_fmt_003_version`, from the
+# DELIVERY'S PERIOD (its audited snapshot date), never from the day the run
+# happens. This is deliberately NOT the NPI-001 doctrine (`assessment_date`: "a
+# re-run of an old delivery is assessed as of today"): a ZIP table correction
+# must not reach back into a delivery of an earlier period because someone
+# re-ran it. A delivery whose snapshot date is absent or unaudited keeps 1.0.0.
+#
+# HOW IT IS ACTIVATED: by a reviewed one-line change to the constant below,
+# carrying the owner's approval reference. It is a code constant and not an
+# environment setting on purpose: the commit alone then decides behaviour, two
+# environments at one commit cannot disagree, and removing a setting cannot
+# silently move later re-runs back to 1.0.0.
+
+FMT_003_RULE_ID = "FMT-003"
+FMT_003_V1_0 = "1.0.0"
+FMT_003_V1_1 = "1.1.0"
+#: Closed set. Anything else is refused at run start (`validate_rule_versions`).
+FMT_003_VERSIONS = frozenset({FMT_003_V1_0, FMT_003_V1_1})
+
+#: First delivery period (snapshot date) evaluated under FMT-003 1.1.0.
+#: None = the variant is inert. OWNER DECISION; see the comment block above.
+FMT_003_V1_1_EFFECTIVE: Optional[date] = None
+
+# The variant is expressed RELATIVE to a 1.0.0 registry entry: `run_rule_versions`
+# reports only a difference from the registry, and `_fmt_003_table` selects the
+# 1.1.0 table only when told so. A registry entry bumped to 1.1.0 would stamp
+# 1.1.0 while evaluating the 1.0.0 table. Fail at import instead.
+assert RULE_BY_ID[FMT_003_RULE_ID].version == FMT_003_V1_0, (
+    "FMT-003's registry version must stay 1.0.0 while 1.1.0 is an effective-dated "
+    "variant; see the comment block above before changing either")
+
+#: Key of `RecordContext.dataset` carrying the run's resolved per-rule versions
+#: ({rule_id: version}). Absent, or without a rule, means the registry version.
+RULE_VERSIONS_KEY = "rule_versions"
+
+#: The 1.1.0 table: built ONCE at import from the 1.0.0 table, read-only. The
+#: 1.0.0 table is never modified, per run or otherwise.
+_ZIP3_TO_STATES_V1_1: Mapping[int, frozenset] = MappingProxyType({
+    **{prefix: frozenset(states) for prefix, states in _ZIP3_TO_STATES.items()},
+    201: frozenset({"VA"}),
+})
+
+# Why FMT-003 resolved to the version it did. Recorded on the run.
+FMT_003_REASON_NOT_ACTIVE = "no_effective_date"
+FMT_003_REASON_SNAPSHOT_ABSENT = "snapshot_date_absent"
+FMT_003_REASON_SNAPSHOT_UNAUDITED = "snapshot_date_unaudited"
+FMT_003_REASON_SNAPSHOT_BEFORE = "snapshot_date_before_effective_date"
+FMT_003_REASON_ASSESSMENT_BEFORE = "assessment_date_before_effective_date"
+FMT_003_REASON_EFFECTIVE = "snapshot_and_assessment_on_or_after_effective_date"
+
+
+@dataclass(frozen=True)
+class Fmt003Resolution:
+    """The FMT-003 version one run uses, and the facts that decided it."""
+
+    version: str
+    reason: str
+    effective_date: Optional[date]
+    snapshot_date: Optional[date]
+    assessment_date: Optional[date]
+
+    def as_dict(self) -> Dict[str, Any]:
+        def iso(value: Optional[date]) -> Optional[str]:
+            return value.isoformat() if value is not None else None
+        return {"version": self.version, "reason": self.reason,
+                "effective_date": iso(self.effective_date),
+                "snapshot_date": iso(self.snapshot_date),
+                "assessment_date": iso(self.assessment_date)}
+
+
+_FROM_MODULE = object()
+
+
+def resolve_fmt_003_version(*, snapshot_date: Optional[date],
+                            assessment_date: Optional[date],
+                            snapshot_audited: bool,
+                            effective: Any = _FROM_MODULE) -> Fmt003Resolution:
+    """Which FMT-003 version a run of one delivery uses. Pure.
+
+    `snapshot_audited` has no default on purpose: a caller must say whether the
+    snapshot date carries its audit fields. `effective` is for TESTS ONLY; the
+    engine never passes it, so the module constant alone decides in production.
+
+    1.1.0 only when ALL of these hold; otherwise 1.0.0, with the reason:
+      * an effective date is set (`FMT_003_V1_1_EFFECTIVE`);
+      * the delivery's snapshot date is known AND was recorded through the
+        audited route (`snapshot_audited`) - an unknown period is never "new";
+      * that snapshot date is on/after the effective date;
+      * the run's assessment date is on/after the effective date, so a pinned
+        as-of assessment of an earlier day also keeps the earlier rule.
+    """
+    if effective is _FROM_MODULE:
+        effective = FMT_003_V1_1_EFFECTIVE
+
+    def out(version: str, reason: str) -> Fmt003Resolution:
+        return Fmt003Resolution(version, reason, effective, snapshot_date, assessment_date)
+
+    if effective is None:
+        return out(FMT_003_V1_0, FMT_003_REASON_NOT_ACTIVE)
+    if snapshot_date is None:
+        return out(FMT_003_V1_0, FMT_003_REASON_SNAPSHOT_ABSENT)
+    if not snapshot_audited:
+        return out(FMT_003_V1_0, FMT_003_REASON_SNAPSHOT_UNAUDITED)
+    if snapshot_date < effective:
+        return out(FMT_003_V1_0, FMT_003_REASON_SNAPSHOT_BEFORE)
+    if assessment_date is None or assessment_date < effective:
+        return out(FMT_003_V1_0, FMT_003_REASON_ASSESSMENT_BEFORE)
+    return out(FMT_003_V1_1, FMT_003_REASON_EFFECTIVE)
+
+
+def run_rule_versions(resolution: Fmt003Resolution) -> Dict[str, str]:
+    """The run's per-rule version map: ONLY rules running as something other
+    than their registry version. Empty for every run while the variant is
+    inert, so such a run's stored versions and hash are the registry's."""
+    registry = RULE_BY_ID[FMT_003_RULE_ID].version
+    if resolution.version == registry:
+        return {}
+    return {FMT_003_RULE_ID: resolution.version}
+
+
+def validate_rule_versions(versions: Mapping[str, str]) -> None:
+    """Refuse a version map the rules cannot honour. Called ONCE at run start,
+    outside the per-record try block: a rule that raised on a bad version would
+    be swallowed there and the delivery would silently lose its findings."""
+    for rule_id, version in versions.items():
+        if rule_id != FMT_003_RULE_ID:
+            raise ValueError(
+                f"rule {rule_id!r} has no effective-dated variant; only "
+                f"{FMT_003_RULE_ID} may appear in a run's rule versions")
+        if version not in FMT_003_VERSIONS:
+            raise ValueError(
+                f"{FMT_003_RULE_ID} version {version!r} is not one of "
+                f"{sorted(FMT_003_VERSIONS)}")
+
+
+def _fmt_003_table(ctx: RecordContext) -> Mapping[int, Any]:
+    """The prefix table for this record's run. Never raises: anything other
+    than an explicit 1.1.0 from the run is the 1.0.0 table."""
+    versions = ctx.dataset.get(RULE_VERSIONS_KEY)
+    if isinstance(versions, Mapping) and versions.get(FMT_003_RULE_ID) == FMT_003_V1_1:
+        return _ZIP3_TO_STATES_V1_1
+    return _ZIP3_TO_STATES

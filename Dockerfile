@@ -29,7 +29,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libffi8 \
         shared-mime-info \
         fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends --only-upgrade libssl3t64 openssl openssl-provider-legacy \
     && rm -rf /var/lib/apt/lists/*
+
+# 2026-12-06: security floor for a base-image lag. python:3.12-slim still ships
+# OpenSSL 3.5.9-1~deb13u1; Debian has published 3.5.10-1~deb13u1 with security
+# fixes, and the line above upgrades exactly those three packages and nothing
+# else. `--only-upgrade` silently skips a package that is not installed, so the
+# check below fails the BUILD if any of the three is missing or older than the
+# floor. Once the base image carries 3.5.10 or later, the upgrade is a no-op and
+# both lines can be removed. Kept on ONE line for the same ACR Tasks reason as
+# the PDF check further down.
+RUN for p in libssl3t64 openssl openssl-provider-legacy; do v=$(dpkg-query -W -f '${Version}' "$p") && test -n "$v" && dpkg --compare-versions "$v" ge 3.5.10-1~deb13u1 || { echo "FAIL: $p is '$v', need >= 3.5.10-1~deb13u1"; exit 1; }; echo "$p $v OK"; done
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -49,10 +60,20 @@ RUN python -c "from weasyprint import HTML; pdf = HTML(string='<html><body><h1>b
 COPY . .
 
 # Run as a non-root user. Nothing in the application writes outside UPLOAD_DIR
-# and /tmp, and the build steps above are already complete by this point.
+# and /tmp. The one build step after this point is the read-only check below.
 RUN useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /app
 USER appuser
+
+# Fail the BUILD if the PDF text reader cannot run. The application reads an
+# uploaded PDF in a child process (app/services/pdf_text_worker.py) that refuses
+# to parse unless the installed pypdf accepts every limit it sets. This runs
+# that script's own self-test the way the application does: same interpreter
+# flags, as the runtime user, under the same address-space ceiling
+# (PDF_MAX_MEMORY_MB's default). The script always exits 0 and answers on
+# stdout, so the answer is what is checked. Kept on ONE line for the same ACR
+# Tasks reason as the PDF check above.
+RUN out="$(python -I app/services/pdf_text_worker.py --self-test '{"max_memory_mb": 1024}')"; echo "PDF text reader self-test: $out"; echo "$out" | grep -q '"status": "self_test_ok"' || { echo "FAIL: PDF text reader self-test did not pass"; exit 1; }
 
 # PORT ALIGNMENT - read this before changing it.
 #

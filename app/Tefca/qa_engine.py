@@ -279,7 +279,18 @@ class PlatformReadinessCheck:
             return {"name": "database", "passed": False, "detail": str(e)[:120]}
 
     async def check_api_endpoints(self) -> Dict[str, Any]:
-        base = os.getenv("QA_BASE_URL") or os.getenv("API_PUBLIC_URL") or "https://api-prod.docuaction.io"
+        # No default host (2026-12-06). This probe used to fall back to the
+        # Production API when neither variable was set, so any process that ran
+        # it unconfigured - a CI test job, a developer machine, DEV - sent
+        # requests to Production. Unconfigured now means NO request: the check is
+        # reported as not run (see run()), neither passed nor failed, because
+        # nothing was observed.
+        base = ((os.getenv("QA_BASE_URL") or "").strip()
+                or (os.getenv("API_PUBLIC_URL") or "").strip())
+        if not base:
+            return {"name": "api_endpoints", "not_run": True, "passed": None,
+                    "detail": "not configured: set QA_BASE_URL or API_PUBLIC_URL; no request made"}
+        base = base.rstrip("/")
         # Public endpoints only (QA-059). /api/tefca/dashboard/summary is
         # viewer-gated, so an unauthenticated probe answered 401 forever and
         # the check could never pass. /api/tefca/status is the public
@@ -297,9 +308,13 @@ class PlatformReadinessCheck:
 
     def check_auth(self) -> Dict[str, Any]:
         try:
-            from app.core.security import create_token, decode_token
-            tok = create_token({"sub": "qa-selftest", "role": "viewer"})
-            payload = decode_token(tok)
+            from datetime import datetime, timedelta
+            from app.core.config import settings
+            from app.core.token_purpose import SELF_TEST, decode_for_purpose, mint
+            tok = mint({"sub": "qa-selftest", "role": "viewer",
+                        "exp": datetime.utcnow() + timedelta(minutes=1)},
+                       settings.SECRET_KEY, SELF_TEST)
+            payload = decode_for_purpose(tok, settings.SECRET_KEY, SELF_TEST)
             return {"name": "auth", "passed": payload.get("sub") == "qa-selftest", "detail": "JWT round-trip OK"}
         except Exception as e:
             return {"name": "auth", "passed": False, "detail": str(e)[:120]}
@@ -406,8 +421,18 @@ class PlatformReadinessCheck:
         checks = []
         if db is not None:
             checks.append(await self.check_database(db))
+        # A check that could not run is listed under "not_run" and kept out of
+        # checks / score / ready / failures: every reader of "checks" treats a
+        # falsy "passed" as a failure, and a failure nobody observed would be a
+        # permanent false red.
+        not_run = []
         if not skip_http:
-            checks.append(await self.check_api_endpoints())
+            api = await self.check_api_endpoints()
+            if api.get("not_run"):
+                not_run.append({"name": api["name"], "detail": api["detail"]})
+                logger.warning("platform readiness: api_endpoints not run (%s)", api["detail"])
+            else:
+                checks.append(api)
         checks.append(self.check_auth())
         checks.append(await self.check_scheduler(db))
         checks.append(self.check_required_config())
@@ -415,11 +440,21 @@ class PlatformReadinessCheck:
         passed = sum(1 for c in checks if c["passed"])
         score = round(100.0 * passed / len(checks), 1) if checks else 0.0
         result = {"ready": all(c["passed"] for c in checks), "score": score, "checks": checks,
-                  "checked_at": datetime.utcnow().isoformat()}
+                  "not_run": not_run, "checked_at": datetime.utcnow().isoformat()}
+        # "ready" and "score" describe only the checks that ran. "complete" says
+        # whether every intended check ran, so a reader of the result or of the
+        # audit row can tell a ready/100 result with a skipped check from a full one.
+        result["complete"] = not not_run
         if db is not None:
+            details = result
+            if not_run:
+                names = [n["name"] for n in not_run]
+                details = dict(result, not_run_names=names, note=(
+                    "partial run, not a full pass: %d check(s) not run (%s); passed/score "
+                    "cover only the %d check(s) that ran" % (len(names), ", ".join(names), len(checks))))
             await log_qa_audit(db, gate_name="platform_readiness", gate_type="platform",
                                passed=result["ready"], score=score, threshold=100.0,
-                               failures=[c["name"] for c in checks if not c["passed"]], details=result,
+                               failures=[c["name"] for c in checks if not c["passed"]], details=details,
                                triggered_by="automatic")
             await db.commit()
         return result

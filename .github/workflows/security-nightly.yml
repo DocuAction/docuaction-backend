@@ -20,13 +20,28 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # Optional. The frontend is a separate repo, so without a token the nightly
-      # scans backend only - which is a smaller scope than the local scan, not a
-      # cleaner codebase. The generated CI config below drops the frontend target
-      # when this step does not produce a directory, so the run stays honest.
-      - name: Checkout frontend (optional second target)
+      # The frontend is a separate (private) repo and a REQUIRED second target.
+      # Until 2026-12-05 a missing FRONTEND_REPO_TOKEN silently dropped it and the
+      # run stayed green on half the scope (FS-15). Now: the backend is still
+      # scanned, the frontend target is reported BLOCKED in the step summary,
+      # and the final "Coverage and release-gate verdict" step fails the job.
+      - name: Check frontend checkout token
+        id: fe_token
+        env:
+          HAS_TOKEN: ${{ secrets.FRONTEND_REPO_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Frontend target BLOCKED - NOT EXECUTED: secret FRONTEND_REPO_TOKEN is not configured (owner action)."
+          fi
+
+      - name: Checkout frontend (required second target)
+        id: fe_checkout
+        if: steps.fe_token.outputs.present == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        continue-on-error: true
+        continue-on-error: true   # outcome is evaluated in the verdict step
         with:
           repository: DocuAction/docuaction-frontend
           token: ${{ secrets.FRONTEND_REPO_TOKEN }}
@@ -45,10 +60,27 @@ jobs:
           fi
           pip install semgrep bandit pip-audit
 
-      - name: Install Gitleaks
+      # 8.18.4 (pinned until 2026-12-05) has no `git`/`dir` subcommands; those
+      # arrived in 8.19. The platform's gitleaks plugin calls `gitleaks git` and
+      # `gitleaks dir`, so every call failed with "unknown command", the
+      # pre-created empty report file parsed as zero findings, and the nightly
+      # printed "gitleaks ran, 0 findings, 0.0s" (FS-15). Pin a version that has
+      # the subcommands, verify its checksum, and prove the subcommands exist.
+      - name: Install Gitleaks (checksum-verified)
+        env:
+          GITLEAKS_VERSION: '8.21.2'
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz | tar xz
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tar="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$tar" "$base/$tar"
+          curl -sSfL -o gitleaks_checksums.txt "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${tar}\$" gitleaks_checksums.txt | sha256sum -c -
+          tar xzf "$tar" gitleaks
           sudo mv gitleaks /usr/local/bin/
+          gitleaks version
+          gitleaks git --help > /dev/null
+          gitleaks dir --help > /dev/null
 
       - name: Generate CI project config
         run: |
@@ -74,7 +106,7 @@ jobs:
                       t["path"] = str(fe)
                       targets.append(t)
                   else:
-                      print("frontend checkout absent - dropping that target")
+                      print("frontend checkout absent - target BLOCKED (not scanned); the verdict step fails the job")
               else:
                   targets.append(t)
           cfg["targets"] = targets
@@ -85,13 +117,19 @@ jobs:
           print("targets in CI config:", [(t["name"], t["path"]) for t in targets])
           PY
 
+      # The scan step records the release-gate exit code instead of failing, so
+      # the coverage assertions and uploads below still run; the final verdict
+      # step turns that exit code into the job conclusion (FS-15: the report said
+      # "Release gate FAIL" while the job was green).
       - name: Run full security scan
+        id: scan
         run: |
           cd security-platform
-          set -o pipefail   # without this the exit code below is tee's, always 0
+          set +e
           python cli.py -p docuaction-ci full --all 2>&1 | tee scan-output.txt
-          echo "Exit code: ${PIPESTATUS[0]}"
-        continue-on-error: true
+          rc=${PIPESTATUS[0]}
+          echo "Release-gate exit code: $rc (0 PASS, 1 FAIL, 2 WARN --strict, 3 config error)"
+          echo "gate_rc=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Assert the scan actually scanned something
         run: |
@@ -109,6 +147,19 @@ jobs:
             exit 1
           fi
           grep -E "Findings \(|Security score|RESULT" scan-output.txt || true
+
+      - name: Assert Gitleaks actually ran
+        if: ${{ !cancelled() }}
+        run: |
+          # The plugin now treats a non-zero gitleaks exit as an error; a gitleaks
+          # line that is not "ran" means secrets coverage was NOT obtained.
+          cd security-platform
+          line=$(grep -E "^ +gitleaks +" scan-output.txt || true)
+          echo "gitleaks coverage line: ${line:-<absent>}"
+          if ! echo "$line" | grep -qE "^ +gitleaks +ran "; then
+            echo "::error::Gitleaks NOT EXECUTED (or errored) - secrets coverage not obtained"
+            exit 1
+          fi
 
       - name: Upload reports
         if: always()
@@ -130,3 +181,39 @@ jobs:
           # is docuaction-ci here, not docuaction.
           path: security-platform/reports/*/sbom-*.json
           retention-days: 365
+
+      - name: Coverage and release-gate verdict
+        if: always()
+        env:
+          GATE_RC: ${{ steps.scan.outputs.gate_rc }}
+          FE_TOKEN: ${{ steps.fe_token.outputs.present }}
+          FE_CHECKOUT: ${{ steps.fe_checkout.outcome }}
+        run: |
+          fail=0
+          {
+            echo "### Nightly security verdict"
+            echo
+            echo "| Item | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FE_TOKEN" != "true" ]; then
+            echo "| Frontend target | BLOCKED - NOT EXECUTED (FRONTEND_REPO_TOKEN not configured) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Frontend target BLOCKED: FRONTEND_REPO_TOKEN not configured"
+            fail=1
+          elif [ "$FE_CHECKOUT" != "success" ]; then
+            echo "| Frontend target | BLOCKED - checkout $FE_CHECKOUT (token invalid or lacks access?) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Frontend target BLOCKED: checkout outcome $FE_CHECKOUT"
+            fail=1
+          else
+            echo "| Frontend target | scanned |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          case "$GATE_RC" in
+            0) echo "| Release gate | PASS |" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "| Release gate | FAIL |" >> "$GITHUB_STEP_SUMMARY"
+               echo "::error::Release gate FAIL (see scan-output.txt / reports artifact)"; fail=1 ;;
+            "") echo "| Release gate | NOT EXECUTED (scan step did not run) |" >> "$GITHUB_STEP_SUMMARY"
+               echo "::error::Release gate NOT EXECUTED"; fail=1 ;;
+            *) echo "| Release gate | ERROR (exit $GATE_RC) |" >> "$GITHUB_STEP_SUMMARY"
+               echo "::error::security platform exited $GATE_RC"; fail=1 ;;
+          esac
+          exit "$fail"

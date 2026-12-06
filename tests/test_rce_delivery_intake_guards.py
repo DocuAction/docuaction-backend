@@ -136,7 +136,11 @@ def test_endpoint_exposes_received_date_and_refuses_a_malformed_one():
     if body is not None:
         src += inspect.getsource(body)
     assert "received_date" in src
-    assert "fromisoformat" in src
+    # 2026-12-06: was `"fromisoformat" in src`. The body no longer calls
+    # `datetime.fromisoformat` itself (that call passed an offset value to the
+    # database as an aware datetime, which the driver refused); it calls
+    # `receipt_time.normalise_received`, which parses strictly and normalises.
+    assert "normalise_received" in src
     assert "422" in src
     assert "received_at=received_at" in src
 

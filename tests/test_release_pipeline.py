@@ -172,7 +172,41 @@ def test_production_requires_its_own_authorisation():
 
 
 def test_production_is_gated_behind_a_successful_dev_deployment():
-    assert _job(DEPLOY, "deploy-prod")["needs"] == "deploy-dev"
+    """deploy-prod needs the DEV deployment AND the fail-closed Production preflight."""
+    assert set(_job(DEPLOY, "deploy-prod")["needs"]) == {"deploy-dev", "prod-preflight"}
+
+
+def test_production_preflight_is_read_only_and_binds_an_immutable_candidate():
+    """The preflight holds no cloud identity, no secrets and no database access; it
+    refuses unless the request names a full commit SHA that is on main, whose image
+    tag is a prefix, with DEV validation recorded and no migrations requested."""
+    job = _job(DEPLOY, "prod-preflight")
+    assert job["if"] == "inputs.environment == 'production'"
+    assert job["permissions"] == {"contents": "read"}
+    text = _text(DEPLOY)
+    pre = text[text.index("  prod-preflight:"):text.index("  deploy-dev:")]
+    for banned in ("azure/login", "secrets.", "az ", "psql", "alembic upgrade", "id-token"):
+        assert banned not in pre, f"preflight must stay read-only ({banned!r})"
+    for needle in ("refs/heads/main", "merge-base --is-ancestor", "dev_validation_ref is required",
+                   "run_migrations must be 'false'", "candidate Alembic head", "expected_schema_head"):
+        assert needle in pre, f"preflight must check: {needle}"
+    inputs = _dispatch_inputs(DEPLOY)
+    assert {"release_sha", "dev_validation_ref", "expected_schema_head"} <= inputs
+
+
+def test_production_release_path_runs_no_seed_import_fixture_or_backfill():
+    """Nothing in the Production job may migrate, seed, import, backfill or load fixtures
+    (the one `az acr import` is the image digest promotion)."""
+    text = _text(DEPLOY)
+    prod = text[text.index("  deploy-prod:"):]
+    lowered = prod.lower()
+    for banned in ("alembic upgrade", "alembic stamp", "psql ", "seed", "backfill", "fixture",
+                   "pg_restore", "pg_dump", "create_all", "run_migrations"):
+        assert banned not in lowered, f"Production job must not contain {banned!r}"
+    for needle in ("az acr import", "Capture the PROD rollback point BEFORE any change",
+                   "Verify the running build is the candidate", "release-manifest.json",
+                   "group: docuaction-prod-release", "cancel-in-progress: false"):
+        assert needle in prod, f"Production job must contain: {needle}"
 
 
 def test_both_deployments_are_bound_to_a_protected_environment():
@@ -639,13 +673,13 @@ def test_frontend_checkout_step_has_exactly_one_with_block_including_persist_cre
     "parsed fine". Raw-text check (not yaml.safe_load) because the loader
     itself can't detect the duplicate -- it would only let it keep winning."""
     text = _text(SECURITY_NIGHTLY)
-    assert text.count("Checkout frontend (optional second target)") == 1
-    idx = text.index("Checkout frontend (optional second target)")
+    assert text.count("Checkout frontend (required second target)") == 1
+    idx = text.index("Checkout frontend (required second target)")
     step_block = text[idx:idx + 400]
     assert step_block.count("with:") == 1, "the frontend checkout step must have exactly one with: block"
     doc = _doc(SECURITY_NIGHTLY)
     frontend_step = next(s for s in doc["jobs"]["security-scan"]["steps"]
-                         if s.get("name") == "Checkout frontend (optional second target)")
+                         if s.get("name") == "Checkout frontend (required second target)")
     assert frontend_step["with"]["persist-credentials"] is False
     assert frontend_step["with"]["repository"] == "DocuAction/docuaction-frontend"
 
@@ -788,3 +822,24 @@ def test_rollback_is_unaffected_by_the_health_wait_fix():
     rollback = _step_named(DEPLOY, "deploy-dev", "Roll back to the previous image")
     assert rollback.get("if", "").startswith("failure()")
     assert "${PREV}" in rollback["run"]
+
+
+def test_nightly_conclusion_follows_release_gate_and_frontend_coverage():
+    """FS-15 (2026-12-05): the nightly printed "Release gate FAIL" and dropped the
+    frontend target (no FRONTEND_REPO_TOKEN) while the job ended green. The scan
+    step must not be continue-on-error, and a final always() verdict step must
+    fail on a non-zero gate exit or a missing/failed frontend checkout."""
+    doc = _doc(SECURITY_NIGHTLY)
+    steps = doc["jobs"]["security-scan"]["steps"]
+    scan = next(s for s in steps if s.get("name") == "Run full security scan")
+    assert not scan.get("continue-on-error"), "the gate result must not be swallowed"
+    assert "gate_rc=" in scan["run"]
+    verdict = steps[-1]
+    assert verdict.get("name") == "Coverage and release-gate verdict"
+    assert verdict.get("if") == "always()"
+    assert "steps.scan.outputs.gate_rc" in verdict["env"]["GATE_RC"]
+    assert "steps.fe_token.outputs.present" in verdict["env"]["FE_TOKEN"]
+    assert "BLOCKED" in verdict["run"] and 'exit "$fail"' in verdict["run"]
+    install = next(s for s in steps if str(s.get("name", "")).startswith("Install Gitleaks"))
+    assert "8.18.4" not in install["run"] and "env" in install
+    assert "gitleaks git --help" in install["run"] and "sha256sum -c" in install["run"]

@@ -710,8 +710,10 @@ async def download_briefing_excel(briefing_id: str):
 
     date_tag = re.sub(r"[^0-9A-Za-z]+", "", str(briefing.get("briefing_date", "") or ""))[:16]
     fname = f"FCC_Briefing_QA_{date_tag or briefing_id}.xlsx"
-    total = sum(len(m) for m in clusters)
-    logger.info(f"Briefing Excel: id={briefing_id} rows={total} groups={len(clusters)}")
+    # This line used to count `clusters`, a name that stopped existing here when
+    # the QA workbook moved to the shared writer. It raised NameError after the
+    # workbook was built, so every request for this download answered 500.
+    logger.info(f"Briefing Excel (QA): id={briefing_id} rows={len(arts)}")
 
     return StreamingResponse(
         buffer,

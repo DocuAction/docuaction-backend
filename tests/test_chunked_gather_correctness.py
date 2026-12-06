@@ -15,6 +15,15 @@ rule/rule_version/evidence content must be byte-for-byte identical per
 entity; only identity/timestamp fields (review_id, created_at, UUIDs) are
 expected to differ between the two separate runs and are excluded from the
 comparison.
+
+Deterministic since 2026-12-06: the public sources are answered in-process by
+the synthetic fixtures (tests/synthetic_public_sources.py), not called live.
+Until then the two runs each asked NPPES, the OIG list and CMS over the
+network, so a source that answered differently between the first run and the
+second (an outage, a throttle, a data refresh) produced a mismatch that had
+nothing to do with chunking. The comparison itself is unchanged. So that it
+is not a comparison of 600 identical answers, NPPES is given an invented,
+NPI-derived mix: no match, an active organisation, a deactivated one.
 """
 from __future__ import annotations
 
@@ -25,11 +34,28 @@ from test_review_id_concurrency import _seed_promoted_delivery, _promoted_refs
 pytestmark = pytest.mark.asyncio
 
 
+def _synthetic_nppes_answer(npi: str):
+    """An invented NPPES answer chosen by the NPI alone, so both runs (and
+    every chunk) see the same thing for the same entity: one third no match,
+    one third an active organisation, one third a deactivated one."""
+    from synthetic_public_sources import nppes_record
+
+    kind = int(npi[:9]) % 3
+    if kind == 0:
+        return None
+    return nppes_record(
+        npi, organization_name=f"SYNTHETIC CHUNK-TEST REGISTRY ORG {npi}",
+        status="A" if kind == 1 else "D",
+        deactivation_date=None if kind == 1 else "2023-06-30", state="TX", city="TESTVILLE")
+
+
 async def test_chunked_and_unchunked_gather_produce_identical_classifications(
-        db_required, monkeypatch):
+        db_required, monkeypatch, synthetic_public_sources):
     monkeypatch.setenv("ENTITY_RESOLVER_SOURCE", "db")
     from app.core.database import async_session_maker
     from app.tefca_registry.rce import arc_pipeline
+
+    synthetic_public_sources.nppes_resolver = _synthetic_nppes_answer
 
     n = 600
     intake_id = await _seed_promoted_delivery(n=n)
@@ -72,6 +98,13 @@ async def test_chunked_and_unchunked_gather_produce_identical_classifications(
     assert not mismatches, (
         f"{len(mismatches)} field-level mismatch(es) between single-chunk and "
         f"multi-chunk classification (first 10): {mismatches[:10]}")
+
+    # The sources were asked for real (in-process), by both runs, and the
+    # population was not uniform -- otherwise "identical" would prove little.
+    import synthetic_public_sources as sps
+    assert len(synthetic_public_sources.calls_to(sps.NPPES_HOST)) >= n
+    assert len({o["rule_code"] for o in single_by_entity.values()}) > 1, (
+        "every entity matched the same rule; the synthetic NPPES mix did not reach the classifier")
 
     # Also diff the actual persisted ReviewRecord rows (not just the returned
     # outcomes dict) for a sample of entities, to prove persistence content
