@@ -1,4 +1,10 @@
-"""FMT-003 1.1.0: ZIP prefix 201 is Virginia, not DC.
+"""FMT-003 1.1.0 (PROPOSED variant, inert by default): ZIP prefix 201 is Virginia, not DC.
+
+Every case here evaluates the rule the way a run that RESOLVED to 1.1.0 does
+(`dataset[RULE_VERSIONS_KEY] = {"FMT-003": "1.1.0"}`). With no effective date
+approved no run resolves to it, and the rule behaves as 1.0.0 / main: that, the
+period gate and the version stamping are in
+tests/test_fmt003_effective_date_protection_2026_12_05.py.
 
 Defect (2026-12-05): the ZIP3 table put 201 inside a 200-205 "DC" range, so
 valid Northern Virginia addresses such as 20152 Chantilly / VA were reported as
@@ -38,22 +44,24 @@ MAIN_TABLE_DIGEST_WITHOUT_201 = "f4000eefcef91de3783088eab3cffeee09e23cee1370e0d
 def _fmt003(zip_value: str, state: str):
     ctx = qr.RecordContext(line_number=2, parse_status="ok", field_count=41,
                            values={"address_postalCode": zip_value,
-                                   "address_state": state})
+                                   "address_state": state},
+                           dataset={qr.RULE_VERSIONS_KEY: {"FMT-003": qr.FMT_003_V1_1}})
     return qr.RULE_BY_ID["FMT-003"].evaluate(ctx) or []
 
 
-def test_the_version_bump_changes_the_rule_config_hash(monkeypatch):
-    assert qr.RULE_BY_ID["FMT-003"].version == "1.1.0"
-    current = qr.rule_config_hash()
-    # Against main as it was when this changed ...
-    assert current != MAIN_RULE_CONFIG_HASH
-    # ... and, independent of any other rule moving later, the FMT-003 version
-    # alone moves the hash: the same rule set with FMT-003 at 1.0.0 hashes
-    # differently.
-    as_before = tuple(dataclasses.replace(r, version="1.0.0") if r.rule_id == "FMT-003" else r
-                      for r in qr.RULES)
-    monkeypatch.setattr(qr, "RULES", as_before)
-    assert qr.rule_config_hash() != current
+def test_a_1_1_0_run_has_its_own_rule_config_hash(monkeypatch):
+    # The registry is untouched (1.0.0, main's hash) ...
+    assert qr.RULE_BY_ID["FMT-003"].version == "1.0.0"
+    assert qr.rule_config_hash() == MAIN_RULE_CONFIG_HASH
+    # ... and a run that resolved FMT-003 to 1.1.0 hashes differently,
+    in_a_1_1_0_run = qr.rule_config_hash({"FMT-003": qr.FMT_003_V1_1})
+    assert in_a_1_1_0_run != MAIN_RULE_CONFIG_HASH
+    # exactly as a registry carrying FMT-003 at 1.1.0 would: the FMT-003
+    # version alone moves the hash.
+    bumped = tuple(dataclasses.replace(r, version="1.1.0") if r.rule_id == "FMT-003" else r
+                   for r in qr.RULES)
+    monkeypatch.setattr(qr, "RULES", bumped)
+    assert qr.rule_config_hash() == in_a_1_1_0_run
 
 
 def test_severity_authority_and_correctability_are_unchanged():
@@ -66,18 +74,21 @@ def test_severity_authority_and_correctability_are_unchanged():
 
 
 def test_every_prefix_other_than_201_is_unchanged_from_main():
-    table = {p: sorted(s) for p, s in qr._ZIP3_TO_STATES.items() if p != 201}
+    table = {p: sorted(s) for p, s in qr._ZIP3_TO_STATES_V1_1.items() if p != 201}
     digest = hashlib.sha256(json.dumps(sorted(table.items())).encode()).hexdigest()
     assert len(table) == 939
     assert digest == MAIN_TABLE_DIGEST_WITHOUT_201
 
 
 def test_prefix_201_is_virginia_only():
-    assert qr._ZIP3_TO_STATES[201] == {"VA"}
-    # The table stays set-typed, so a later opt-in is one entry; today no
-    # prefix has more than one state.
-    assert all(isinstance(s, set) for s in qr._ZIP3_TO_STATES.values())
-    assert sum(1 for s in qr._ZIP3_TO_STATES.values() if len(s) > 1) == 0
+    assert qr._ZIP3_TO_STATES_V1_1[201] == frozenset({"VA"})
+    # The 1.0.0 table is not touched by the variant.
+    assert qr._ZIP3_TO_STATES[201] == {"DC"}
+    # Set-typed and read-only; no prefix has more than one state.
+    assert all(isinstance(s, frozenset) for s in qr._ZIP3_TO_STATES_V1_1.values())
+    assert sum(1 for s in qr._ZIP3_TO_STATES_V1_1.values() if len(s) > 1) == 0
+    with pytest.raises(TypeError):
+        qr._ZIP3_TO_STATES_V1_1[201] = frozenset({"DC"})
 
 
 @pytest.mark.parametrize("zip_value", ["20152", "20151", "20166", "20171", "20190",
@@ -102,7 +113,7 @@ def test_consistent_pairs_at_the_boundaries_raise_nothing(zip_value, state):
     assert _fmt003(zip_value, state) == []
 
 
-def test_a_201_zip_recorded_as_dc_is_now_reported():
+def test_a_201_zip_recorded_as_dc_is_reported_under_1_1_0():
     """No ZCTA of 201 lies in DC and USPS labels 201 to Dulles, VA, so a DC
     state on a 201 ZIP is a disagreement for a person to look at. It is
     reported, not corrected, and both values are kept."""

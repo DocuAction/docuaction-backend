@@ -109,9 +109,10 @@ def test_the_rule_still_asks_for_human_review_and_is_listed_as_not_correctable()
     assert qr.NON_CORRECTABLE_RULES.isdisjoint(qr.AUTO_SAFE_RULES)
     # The emitted authority (HUMAN_REQUIRED) is pinned by
     # tests/test_rce_pipeline.py::test_zip_state_mismatch_is_reported_not_corrected.
-    # 1.0.0 -> 1.1.0 on 2026-12-05 for the prefix-201 table correction only;
-    # this change (2026-11-19) left the version alone.
-    assert qr.RULE_BY_ID["FMT-003"].version == "1.1.0"
+    # Still 1.0.0. The prefix-201 correction (2026-12-05) is a PROPOSED 1.1.0
+    # variant that is inert until an effective date is approved; it does not
+    # change the registry version (tests/test_fmt003_effective_date_protection_2026_12_05.py).
+    assert qr.RULE_BY_ID["FMT-003"].version == "1.0.0"
 
 
 async def _recompute_and_read_status(intake_id, issue_id):
@@ -133,14 +134,16 @@ async def _recompute_and_read_status(intake_id, issue_id):
 
 
 def test_a_201_zip_recorded_as_dc_is_medium_and_does_not_hold_the_record():
-    """FMT-003 1.1.0 (2026-12-05) newly reports 20152 / DC. The finding the rule
-    itself produces is MEDIUM, and a MEDIUM finding never holds a record: with
-    it as the record's only finding, the record is released from HELD, while a
-    record still carrying a HIGH finding stays HELD."""
+    """The PROPOSED FMT-003 1.1.0 variant (inert by default) reports 20152 / DC
+    in a run that resolved to it. The finding the rule itself produces is
+    MEDIUM, and a MEDIUM finding never holds a record: with it as the record's
+    only finding, the record is released from HELD, while a record still
+    carrying a HIGH finding stays HELD."""
     from app.tefca_registry.rce import quality_rules as qr
 
     ctx = qr.RecordContext(line_number=2, parse_status="ok", field_count=41,
-                           values={"address_postalCode": "20152", "address_state": "DC"})
+                           values={"address_postalCode": "20152", "address_state": "DC"},
+                           dataset={qr.RULE_VERSIONS_KEY: {"FMT-003": qr.FMT_003_V1_1}})
     (finding,) = qr.RULE_BY_ID["FMT-003"].evaluate(ctx)
     assert finding.severity == "MEDIUM"
 
@@ -151,7 +154,7 @@ def test_a_201_zip_recorded_as_dc_is_medium_and_does_not_hold_the_record():
         _set_issue(
             issue_id,
             rule_id=finding.rule_id,
-            rule_version=qr.RULE_BY_ID["FMT-003"].version,
+            rule_version=qr.FMT_003_V1_1,
             issue_type=finding.issue_type,
             severity=finding.severity,
             field_name=finding.field_name,
