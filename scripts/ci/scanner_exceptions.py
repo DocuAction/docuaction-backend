@@ -60,9 +60,34 @@ Two further rules make the register fail closed (2026-12-06):
                it. Bandit honours the first marker in a comment, so a second
                one, or another rule first, is rejected.
 
-  UNGOVERNED   An inline Semgrep suppression under app/ or scripts/, or a
-               Bandit configuration that skips tests or excludes paths, fails
-               validation. Both .py and .pyw files are checked.
+  UNGOVERNED   A Bandit configuration that skips tests or excludes paths
+               fails validation, and so does every inline Semgrep suppression
+               under app/ or scripts/ except the one governed form below. Both
+               .py and .pyw files are checked.
+
+  SEMGREP      One inline Semgrep suppression form is accepted, and only with
+               a `semgrep` entry in the register:
+
+                   <code>  # SGX-NN: <reason> | <keyword>: <full.rule.id>
+
+               where <keyword> is Semgrep's own inline keyword, spelled in
+               full. The rule id is the LAST thing on the line (Semgrep reads
+               everything after the keyword as rule ids), it must be the
+               complete dotted id recorded in the entry (Semgrep would also
+               accept a short suffix; this script does not), and the comment
+               must be the whole comment with the keyword appearing once on
+               the line. The marked statement must be a one-line statement
+               with code before the comment (a comment on its own line would
+               also act on the next line), and it must be the LAST statement
+               of an undecorated function defined once, directly at module
+               level, in a .py file under app/ or scripts/. The fingerprint is
+               the whole function (normalised as above) plus every same-file
+               definition it reads, with the same refusals as for Bandit
+               sites, so any change to the function fails `validate` until it
+               is re-reviewed. The entry carries purpose, justification,
+               invalidated_by, compensating_controls, owner, recorded_on,
+               expires (<= 90 days; renewal is the review) and the same
+               APPROVAL rule: recorded but unapproved is exit 3.
 
   LIMITS       This script cannot tell who edited the register. A change that
                alters a statement, its fingerprint and nothing else while the
@@ -70,6 +95,27 @@ Two further rules make the register fail closed (2026-12-06):
                review of every change to the register and to this script.
                pip_audit entries are not yet under the approval rule (the list
                is empty), and a missing register file means "no exceptions".
+               A fingerprint covers one file: it cannot see a NEW caller that
+               puts an excepted function to a different use, so a semgrep
+               entry states what would invalidate it and reviewers check that.
+               Only the PR Security Scan runs this script; any other workflow
+               that runs Semgrep honours the inline keyword without it.
+
+  COMPOSED     Bandit reports SQL text built with an f-string, `+`, `%` or
+               `.format`; it does not report `"".join((a, b))`. A statement
+               put together that way is NOT remediated and is NOT an
+               exception: it is recorded. The register's `composed_statements`
+               list names every such module constant (path, symbol,
+               fingerprint), `validate` finds them all again in app/ and
+               scripts/ and fails (exit 2) when one is new, gone, changed, not
+               a module-level constant, built by a helper that is also called
+               at request time, or reads a name that is not a module constant,
+               builtin, standard-library module or module-level import. An
+               imported fragment is hashed as its import line only, so each
+               recorded statement's evaluated text is also pinned by
+               tests/test_composed_sql_text_pins_2026_12_06.py. Detection is
+               by shape (a string-literal separator joined over a tuple or
+               list literal that looks like SQL); other spellings are a limit.
 
 Usage:
   python scripts/ci/scanner_exceptions.py validate [--file F] [--today YYYY-MM-DD]
@@ -131,6 +177,15 @@ _SEMGREP_TEXT_SUFFIXES = PYTHON_SUFFIXES + (".yml", ".yaml", ".json", ".toml", "
                                             ".sql", ".js", ".ts", ".html", ".txt", ".md")
 _SEMGREP_SUPPRESSION = re.compile("no" + "sem", re.I)        # spelled in two parts on purpose
 _BANDIT_NARROWING_KEYS = ("skips", "exclude", "exclude_dirs", "tests", "targets")
+SEMGREP_REQUIRED = ("id", "rule", "path", "occurrences", "purpose", "justification", "invalidated_by",
+                    "compensating_controls", "owner", "recorded_on", "expires", "sites")
+_SEMGREP_ID = re.compile(r"^SGX-\d{2,}$")
+#: A complete registry rule id: at least three dotted components. Semgrep also
+#: honours a dotted suffix of an id; the governed form does not.
+_SEMGREP_RULE = re.compile(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*){2,}$")
+#: The only accepted spelling, and it must be the WHOLE comment. The rule id is
+#: last because Semgrep reads everything after the keyword as rule ids.
+_SEMGREP_MARKER = re.compile(r"# (SGX-\d{2,}): ([^#|]{10,}) \| " + "no" + "semgrep" + r": ([a-z0-9._-]+)")
 
 
 class ExceptionFileError(ValueError):
@@ -197,32 +252,53 @@ def load_bandit(path: Path, today: dt.date) -> List[Dict[str, Any]]:
 
     The key is optional (absent means no inline suppression is sanctioned).
     """
+    return _load_inline(path, today, "bandit")
+
+
+def load_semgrep(path: Path, today: dt.date) -> List[Dict[str, Any]]:
+    """Return the valid `semgrep` entries, or raise ExceptionFileError listing every problem.
+
+    The key is optional (absent means no inline Semgrep suppression is sanctioned).
+    """
+    return _load_inline(path, today, "semgrep")
+
+
+def _load_inline(path: Path, today: dt.date, key: str) -> List[Dict[str, Any]]:
+    required = BANDIT_REQUIRED if key == "bandit" else SEMGREP_REQUIRED
     if not path.exists():
         return []
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ExceptionFileError(f"{path}: not valid JSON ({exc})") from exc
-    entries = doc.get("bandit", []) if isinstance(doc, dict) else None
+    entries = doc.get(key, []) if isinstance(doc, dict) else None
     if not isinstance(entries, list):
-        raise ExceptionFileError(f"{path}: top-level key 'bandit' must be a list")
+        raise ExceptionFileError(f"{path}: top-level key '{key}' must be a list")
 
     errors: List[str] = []
     seen = set()
     for n, e in enumerate(entries):
-        where = f"{path} bandit[{n}]"
+        where = f"{path} {key}[{n}]"
         if not isinstance(e, dict):
             errors.append(f"{where}: must be an object")
             continue
-        missing = [k for k in BANDIT_REQUIRED if not str(e.get(k) or "").strip()]
+        missing = [k for k in required if not str(e.get(k) or "").strip()]
         if missing:
             errors.append(f"{where}: missing {', '.join(missing)}")
             continue
-        m = _BANDIT_ID.match(str(e["id"]))
-        if not m:
-            errors.append(f"{where}: id '{e['id']}' is not of the form BEX-B608-01")
-        elif m.group(1) != e["rule"]:
-            errors.append(f"{where}: id '{e['id']}' does not match rule '{e['rule']}'")
+        if key == "bandit":
+            m = _BANDIT_ID.match(str(e["id"]))
+            if not m:
+                errors.append(f"{where}: id '{e['id']}' is not of the form BEX-B608-01")
+            elif m.group(1) != e["rule"]:
+                errors.append(f"{where}: id '{e['id']}' does not match rule '{e['rule']}'")
+        else:
+            if not _SEMGREP_ID.match(str(e["id"])):
+                errors.append(f"{where}: id '{e['id']}' is not of the form SGX-01")
+            if not _SEMGREP_RULE.match(str(e["rule"])):
+                errors.append(f"{where}: rule '{e['rule']}' is not a complete dotted Semgrep rule id")
+            if not str(e["path"]).endswith(".py"):
+                errors.append(f"{where}: path must be a .py file")
         if e["id"] in seen:
             errors.append(f"{where}: duplicate id '{e['id']}'")
         seen.add(e["id"])
@@ -240,7 +316,8 @@ def load_bandit(path: Path, today: dt.date) -> List[Dict[str, Any]]:
             errors.append(f"{where}: duplicate site symbol")
         if "\\" in str(e["path"]) or str(e["path"]).startswith(("/", ".")):
             errors.append(f"{where}: path must be repo-relative with forward slashes")
-        for field in ("justification", "compensating_controls"):
+        for field in [k for k in required if k in ("purpose", "justification", "invalidated_by",
+                                                   "compensating_controls")]:
             if len(str(e[field]).strip()) < MIN_JUSTIFICATION:
                 errors.append(f"{where}: {field} shorter than {MIN_JUSTIFICATION} characters")
         recorded = _date(e["recorded_on"], "recorded_on", where, errors)
@@ -464,7 +541,18 @@ def site_fingerprint(source: str, line: int) -> Tuple[str, str]:
         # site. Inside a function a fragment built on an earlier line would be
         # outside the fingerprint, so such a marker is refused, not half-covered.
         raise ValueError("marker is not on a module-level assignment that is the only binding of its name")
+    return symbol, _fingerprint(source, bindings, best, symbol)
 
+
+def _fingerprint(source: str, bindings: Dict[str, List[Tuple[str, Any]]], best: ast.stmt, symbol: str,
+                 import_leaves: Any = None, closure: Any = None) -> str:
+    """SHA-256 over `best` and, transitively, every same-file definition it reads.
+    Raises ValueError for a name that is not bound once and plainly.
+
+    `import_leaves` (composed statements only) is the module body: a name bound
+    once by a module-level import is then accepted, and the import statement's
+    text is hashed in place of the definition, which lives in another file.
+    `closure`, when given, receives every name followed."""
     import builtins
     parts = [("", _normalised(source, *_span(best)))]
     seen, queue = {symbol}, [best]
@@ -487,6 +575,12 @@ def site_fingerprint(source: str, line: int) -> Tuple[str, str]:
                 if hasattr(builtins, name):
                     continue
                 raise ValueError(f"'{name}' is not defined in this file")
+            if (import_leaves is not None and len(bound) == 1
+                    and isinstance(bound[0][1], (ast.Import, ast.ImportFrom))
+                    and any(bound[0][1] is top for top in import_leaves)):
+                seen.add(name)
+                parts.append((name, _normalised(source, *_span(bound[0][1]))))
+                continue
             if len(bound) != 1 or bound[0][0] == _OTHER:
                 raise ValueError(
                     f"'{name}' is not bound by exactly one plain module-level assignment or def in this "
@@ -501,7 +595,252 @@ def site_fingerprint(source: str, line: int) -> Tuple[str, str]:
     digest = hashlib.sha256()
     for name, text_ in [parts[0]] + sorted(parts[1:]):
         digest.update(f"\x00{name}\x00{text_}".encode("utf-8"))
-    return symbol, digest.hexdigest()
+    if closure is not None:
+        closure.update(seen)
+    return digest.hexdigest()
+
+
+_SQL_WORDS = re.compile(r"\b(SELECT|INSERT INTO|UPDATE|DELETE FROM|WITH|FROM|WHERE|ORDER BY|LIMIT)\b")
+_SQL_NAME = re.compile(r"SQL|CTE|QUERY|STATEMENT", re.I)
+
+
+def composed_sites(source: str) -> Tuple[Dict[str, str], List[str]]:
+    """Module constants whose SQL text is put together with `str.join`: ({name: fingerprint}, [problems]).
+
+    Bandit reports SQL built with an f-string, `+`, `%` or `.format`; it does
+    not report `"".join((a, b))`. Such a statement is therefore governed here
+    instead: it must be a module-level `NAME = ...` bound once (a mapping of
+    statements counts), or come from a module-level helper that is only ever
+    called from such assignments, and every name it reads must be a module
+    constant, a builtin, a standard-library module or a module-level import.
+    The register lists each one with its fingerprint.
+    """
+    tree = ast.parse(source)
+    parent: Dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+    bindings = _module_bindings(tree)
+    problems: List[str] = []
+
+    def top_of(node: ast.AST) -> Tuple[ast.AST, bool]:
+        """(module-level statement holding `node`, whether a nested scope lies between)."""
+        nested = False
+        while parent.get(node) is not tree:
+            node = parent[node]
+            if isinstance(node, _SCOPES) and parent.get(node) is not tree:
+                nested = True
+            elif isinstance(node, ast.Lambda):
+                nested = True
+        return node, nested
+
+    def constant_target(statement: ast.AST) -> Any:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 \
+                and isinstance(statement.targets[0], ast.Name):
+            name = statement.targets[0].id
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            name = statement.target.id
+        else:
+            return None
+        return name if bindings.get(name) == [(_PLAIN, statement)] else None
+
+    symbols: Dict[str, ast.AST] = {}
+    helpers: Dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+                and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
+                and node.args and isinstance(node.args[0], (ast.Tuple, ast.List))):
+            continue
+        literal = " ".join(c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str))
+        names = [c.id for c in ast.walk(node) if isinstance(c, ast.Name)]
+        if not (_SQL_WORDS.search(literal) or any(_SQL_NAME.search(n) for n in names)):
+            continue
+        top, nested = top_of(node)
+        name = None if nested else constant_target(top)
+        if name is not None:
+            symbols[name] = top
+        elif (not nested and isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and not top.decorator_list
+              and bindings.get(top.name) == [(_DEF, top)]):
+            helpers[top.name] = top
+        else:
+            problems.append(f"{node.lineno}: SQL text is joined outside a module-level constant "
+                            f"(or a module-level helper that only such constants call)")
+    for helper in sorted(helpers):
+        uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == helper]
+        if not uses:
+            problems.append(f"{helpers[helper].lineno}: helper '{helper}' joins SQL text and nothing uses it")
+        for use in uses:
+            top, nested = top_of(use)
+            name = None if nested else constant_target(top)
+            if name is None:
+                problems.append(f"{use.lineno}: helper '{helper}' joins SQL text and is used outside a "
+                                f"module-level constant, so its result is not fixed at import")
+            else:
+                symbols[name] = top
+    out: Dict[str, str] = {}
+    for name in sorted(symbols):
+        try:
+            out[name] = _fingerprint(source, bindings, symbols[name], name, import_leaves=tree.body)
+        except ValueError as exc:
+            problems.append(f"{symbols[name].lineno}: cannot fingerprint composed statement '{name}' ({exc})")
+    return out, problems
+
+
+def find_composed_statements(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, str]], List[str]]:
+    """Every composed SQL constant under `roots`: ([{path, symbol, fingerprint}], [problems])."""
+    found: List[Dict[str, str]] = []
+    problems: List[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in PYTHON_SUFFIXES):
+            if "__pycache__" in path.parts:
+                continue
+            rel = f"{root.name}/{path.relative_to(root).as_posix()}"
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                problems.append(f"{rel}: unreadable; cannot check for composed SQL statements")
+                continue
+            if ".join(" not in source:
+                continue
+            try:
+                sites, issues = composed_sites(source)
+            except SyntaxError as exc:
+                problems.append(f"{rel}: cannot parse ({exc.msg}); cannot check for composed SQL statements")
+                continue
+            problems += [f"{rel}:{issue}" for issue in issues]
+            found += [{"path": rel, "symbol": s, "fingerprint": f} for s, f in sites.items()]
+    return found, problems
+
+
+def load_composed(path: Path) -> List[Dict[str, str]]:
+    """The register's `composed_statements` list (absent means none), or raise."""
+    if not path.exists():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ExceptionFileError(f"{path}: not valid JSON ({exc})") from exc
+    entries = doc.get("composed_statements", []) if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not all(
+            isinstance(e, dict) and str(e.get("path") or "").strip() and str(e.get("symbol") or "").strip()
+            and _SHA256.match(str(e.get("fingerprint") or "")) for e in entries):
+        raise ExceptionFileError(f"{path}: 'composed_statements' must be a list of {{path, symbol, fingerprint}} "
+                                 f"with 64-character lowercase SHA-256 fingerprints")
+    keys = [(e["path"], e["symbol"]) for e in entries]
+    if len(set(keys)) != len(keys):
+        raise ExceptionFileError(f"{path}: duplicate composed_statements entry")
+    return entries
+
+
+def check_composed_statements(entries: List[Dict[str, str]], roots=SEMGREP_ROOTS) -> None:
+    """Raise ExceptionFileError unless the composed SQL constants in the code and
+    the register's list are the same set with the same fingerprints."""
+    found, errors = find_composed_statements(roots)
+    recorded = {(e["path"], e["symbol"]): e["fingerprint"] for e in entries}
+    for site in found:
+        want = recorded.pop((site["path"], site["symbol"]), None)
+        if want is None:
+            errors.append(f"{site['path']}: composed SQL statement '{site['symbol']}' is not in the register's "
+                          f"composed_statements list - review it, pin its text, then record it")
+        elif want != site["fingerprint"]:
+            errors.append(f"{site['path']}: composed SQL statement '{site['symbol']}' CHANGED since it was "
+                          f"recorded (fingerprint {site['fingerprint'][:12]}..., register {want[:12]}...) - "
+                          f"re-read it and what it is built from, then record the new fingerprint")
+    for path, symbol in sorted(recorded):
+        errors.append(f"{path}: the register lists composed SQL statement '{symbol}', which the code no longer has")
+    if errors:
+        raise ExceptionFileError("\n".join(errors))
+
+
+def semgrep_site_fingerprint(source: str, line: int) -> Tuple[str, str]:
+    """(function name, fingerprint) for a governed Semgrep marker on `line`.
+
+    Accepted only when the line holds one whole one-line statement that is the
+    last statement of an undecorated function defined once, directly at module
+    level. The fingerprint covers that whole function and what it reads.
+    """
+    tree = ast.parse(source)
+    owner = None
+    for node in tree.body:
+        if node.lineno <= line <= (node.end_lineno or node.lineno):
+            owner = node
+    if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise ValueError("marker is not inside a function defined directly at module level")
+    if owner.decorator_list:
+        raise ValueError(f"function '{owner.name}' is decorated")
+    bindings = _module_bindings(tree)
+    if bindings.get(owner.name) != [(_DEF, owner)]:
+        raise ValueError(f"function '{owner.name}' is not the only binding of its name")
+    last = owner.body[-1]
+    if not (last.lineno == line == (last.end_lineno or last.lineno)):
+        raise ValueError(f"marker is not on a one-line statement that is the last statement of '{owner.name}'")
+    if isinstance(last, _SCOPES) or any(isinstance(n, ast.stmt) for n in ast.walk(last) if n is not last):
+        raise ValueError("marked statement is not a simple statement")
+    return owner.name, _fingerprint(source, bindings, owner, owner.name)
+
+
+def semgrep_roots(source_root: Path) -> Tuple[Path, ...]:
+    """The trees the Semgrep step scans: the source root and the `scripts`
+    directory beside it (`app` and `scripts` in the workflow)."""
+    return source_root, source_root.parent / "scripts"
+
+
+def find_semgrep_markers(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Every inline Semgrep suppression under `roots`: ([governed sites], [problems]).
+
+    Semgrep honours its keyword anywhere on a line (a string literal included),
+    so every line of every scanned text file is checked. A line is a governed
+    site only in the one form the module docstring describes; anything else is
+    a problem.
+    """
+    found: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    refusal = "inline Semgrep suppression is not governed by the register and is not allowed"
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in _SEMGREP_TEXT_SUFFIXES):
+            if "__pycache__" in path.parts:
+                continue
+            rel = f"{root.name}/{path.relative_to(root).as_posix()}"
+            try:
+                text_ = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                if path.suffix in PYTHON_SUFFIXES:
+                    problems.append(f"{rel}: unreadable; cannot check for inline Semgrep suppressions")
+                continue
+            if not _SEMGREP_SUPPRESSION.search(text_):
+                continue
+            comments: Dict[int, List[Tuple[int, str]]] = collections.defaultdict(list)
+            if path.suffix == ".py":
+                try:
+                    for tok in tokenize.generate_tokens(io.StringIO(text_).readline):
+                        if tok.type == tokenize.COMMENT:
+                            comments[tok.start[0]].append((tok.start[1], tok.string))
+                except (tokenize.TokenError, SyntaxError):
+                    comments.clear()
+            for number, line in enumerate(text_.split("\n"), start=1):
+                if not _SEMGREP_SUPPRESSION.search(line):
+                    continue
+                here = comments.get(number, [])
+                m = _SEMGREP_MARKER.fullmatch(here[0][1].rstrip()) if len(here) == 1 else None
+                if (m is None or not _SEMGREP_RULE.match(m.group(3))
+                        or len(_SEMGREP_SUPPRESSION.findall(line)) != 1
+                        or not re.search(r"[A-Za-z0-9]", line[:here[0][0]])):
+                    problems.append(f"{rel}:{number}: {refusal} (the one accepted form is "
+                                    f"'<code>  # SGX-NN: reason | <keyword>: <full.rule.id>', as the whole "
+                                    f"comment, once on the line, after code)")
+                    continue
+                try:
+                    symbol, fingerprint = semgrep_site_fingerprint(text_, number)
+                except (SyntaxError, ValueError) as exc:
+                    problems.append(f"{rel}:{number}: {refusal}: cannot fingerprint the marked statement ({exc})")
+                    continue
+                found.append({"path": rel, "line": number, "rule": m.group(3), "id": m.group(1),
+                              "symbol": symbol, "fingerprint": fingerprint})
+    return found, problems
 
 
 def current_sites(root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -525,31 +864,17 @@ def current_sites(root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     return out, problems
 
 
-def ungoverned_suppressions(source_root: Path, semgrep_roots=SEMGREP_ROOTS) -> List[str]:
+def ungoverned_suppressions(source_root: Path, roots=None) -> List[str]:
     """Ways of silencing a scanner that the register does not govern.
 
-    - an inline Semgrep suppression in a path the Semgrep step scans;
+    - an inline Semgrep suppression in a path the Semgrep step scans, unless it
+      is in the one governed form (those are checked against the register by
+      `check_semgrep_markers`);
     - a Bandit configuration (`.bandit`, or a [bandit] / [tool.bandit] section in
       setup.cfg, tox.ini or pyproject.toml) that skips tests or excludes paths.
     None is sanctioned, so each one fails validation.
     """
-    problems: List[str] = []
-    for root in semgrep_roots:
-        if not root.is_dir():
-            continue
-        for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in _SEMGREP_TEXT_SUFFIXES):
-            if "__pycache__" in path.parts:
-                continue
-            try:
-                text_ = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                if path.suffix in PYTHON_SUFFIXES:
-                    problems.append(f"{path.as_posix()}: unreadable; cannot check for inline Semgrep suppressions")
-                continue
-            for number, line in enumerate(text_.split("\n"), start=1):
-                if _SEMGREP_SUPPRESSION.search(line):
-                    problems.append(f"{path.as_posix()}:{number}: inline Semgrep suppression is not governed "
-                                    f"by the register and is not allowed")
+    problems: List[str] = list(find_semgrep_markers(roots or semgrep_roots(source_root))[1])
     places = {source_root, source_root.parent}
     candidates = [p for place in places if place.is_dir() for p in place.rglob(".bandit")
                   if ".git" not in p.parts and "node_modules" not in p.parts] if source_root.is_dir() else []
@@ -584,23 +909,34 @@ def check_bandit_markers(entries: List[Dict[str, Any]], root: Path) -> None:
             raise ExceptionFileError(f"source root '{root}' not found, but the register has bandit entries")
         return
     found, errors = current_sites(root)
+    _check_sites(entries, found, errors, "bandit", "nosec")
+
+
+def check_semgrep_markers(entries: List[Dict[str, Any]], roots=SEMGREP_ROOTS) -> None:
+    """Raise ExceptionFileError unless governed Semgrep markers and `semgrep`
+    entries agree exactly: id, complete rule id, file, count, function, fingerprint."""
+    found, _ = find_semgrep_markers(roots)        # the problems are reported by ungoverned_suppressions
+    _check_sites(entries, found, [], "semgrep", "Semgrep marker")
+
+
+def _check_sites(entries, found, errors, kind, word) -> None:
     by_id = {e["id"]: e for e in entries}
     used: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for site in found:
         rel, line, rule, ex_id = site["path"], site["line"], site["rule"], site["id"]
         e = by_id.get(ex_id)
         if e is None:
-            errors.append(f"{rel}:{line}: nosec cites {ex_id}, which is not in the register")
+            errors.append(f"{rel}:{line}: {word} cites {ex_id}, which is not in the register")
             continue
         if rule != e["rule"]:
-            errors.append(f"{rel}:{line}: nosec {rule} cites {ex_id}, which covers {e['rule']}")
+            errors.append(f"{rel}:{line}: {word} {rule} cites {ex_id}, which covers {e['rule']}")
         if rel != str(e["path"]):
-            errors.append(f"{rel}:{line}: nosec cites {ex_id}, which covers {e['path']}")
+            errors.append(f"{rel}:{line}: {word} cites {ex_id}, which covers {e['path']}")
         used[ex_id].append(site)
     for e in entries:
         sites = used.get(e["id"], [])
         if len(sites) != e["occurrences"]:
-            errors.append(f"bandit entry {e['id']}: register records {e['occurrences']} marker(s) in "
+            errors.append(f"{kind} entry {e['id']}: register records {e['occurrences']} marker(s) in "
                           f"{e['path']}, the code has {len(sites)} - re-review and update both together")
             continue
         recorded = {s["symbol"]: s["fingerprint"] for s in e["sites"]}
@@ -615,54 +951,62 @@ def check_bandit_markers(entries: List[Dict[str, Any]], root: Path) -> None:
                               f"{want[:12]}...) - re-read the statement and what it interpolates, then "
                               f"record the new fingerprint and a new approval")
         for symbol in sorted(recorded):
-            errors.append(f"bandit entry {e['id']}: reviewed site '{symbol}' has no marker in {e['path']}")
+            errors.append(f"{kind} entry {e['id']}: reviewed site '{symbol}' has no marker in {e['path']}")
     if errors:
         raise ExceptionFileError("\n".join(errors))
 
 
-def unapproved(entries: List[Dict[str, Any]], today: dt.date) -> List[str]:
+def unapproved(entries: List[Dict[str, Any]], today: dt.date, kind: str = "bandit") -> List[str]:
     """One line per entry that is not explicitly, completely approved."""
     out = []
     for e in entries:
         status = e.get("approval_status")
         who = str(e.get("approved_by") or "").strip()
         if status != APPROVED:
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (approval_status="
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (approval_status="
                        f"{status if isinstance(status, str) and status else 'not recorded'!r}; "
                        f"only the exact value '{APPROVED}' counts)")
             continue
         if len(who) < 3 or _UNASSIGNED.search(who):
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (approved_by does not name a person)")
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_by does not name a person)")
             continue
         if _UNASSIGNED.search(str(e.get("owner") or "")):
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (owner is still a placeholder: an approved "
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (owner is still a placeholder: an approved "
                        f"exception needs a named accountable owner)")
             continue
         try:
             when = dt.date.fromisoformat(str(e.get("approved_on")))
         except ValueError:
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (approved_on is not an ISO date)")
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_on is not an ISO date)")
             continue
         if when > today:
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (approved_on is in the future)")
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_on is in the future)")
         elif when < dt.date.fromisoformat(str(e["recorded_on"])):
-            out.append(f"bandit entry {e['id']}: NOT APPROVED (approved_on is before recorded_on: the "
+            out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_on is before recorded_on: the "
                        f"approval predates what it approves)")
     return out
 
 
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=["validate", "pip-audit-args", "fingerprints"])
+    ap.add_argument("command", choices=["validate", "pip-audit-args", "fingerprints", "composed"])
     ap.add_argument("--file", type=Path, default=DEFAULT_FILE)
     ap.add_argument("--today", type=dt.date.fromisoformat, default=None)
     ap.add_argument("--source-root", type=Path, default=DEFAULT_SOURCE_ROOT,
                     help="tree whose `# nosec` markers must match the register's bandit entries")
     args = ap.parse_args(argv)
     today = args.today or dt.datetime.now(dt.timezone.utc).date()
+    if args.command == "composed":
+        sites, problems = find_composed_statements(semgrep_roots(args.source_root))
+        for site in sites:
+            print(f"{site['path']} symbol={site['symbol']} fingerprint={site['fingerprint']}")
+        for problem in problems:
+            print(f"::error::{problem}", file=sys.stderr)
+        return EXIT_INVALID if problems else 0
     if args.command == "fingerprints":
         sites, problems = current_sites(args.source_root)
-        for site in sites:
+        more, _ = find_semgrep_markers(semgrep_roots(args.source_root))     # problems are `validate`'s to report
+        for site in sites + more:
             print(f"{site['id']} {site['path']}:{site['line']} symbol={site['symbol']} "
                   f"fingerprint={site['fingerprint']}")
         for problem in problems:
@@ -676,12 +1020,16 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == "validate":
         try:
             bandit = load_bandit(args.file, today)
+            semgrep = load_semgrep(args.file, today)
             ungoverned = ungoverned_suppressions(args.source_root)
             if ungoverned:
                 raise ExceptionFileError("\n".join(ungoverned))
             check_bandit_markers(bandit, args.source_root)
+            check_semgrep_markers(semgrep, semgrep_roots(args.source_root))
+            composed = load_composed(args.file)
+            check_composed_statements(composed, semgrep_roots(args.source_root))
         except ExceptionFileError as exc:
-            print(f"::error::invalid Bandit exceptions (register vs inline nosec markers)\n{exc}",
+            print(f"::error::invalid scanner register (entries vs inline markers and composed statements)\n{exc}",
                   file=sys.stderr)
             return 2
         print(f"scanner exceptions: {len(bandit)} valid Bandit entr"
@@ -693,10 +1041,18 @@ def main(argv: List[str] | None = None) -> int:
               f"{'y' if len(entries) == 1 else 'ies'} in {args.file}")
         for e in entries:
             print(f"  {e['id']} ({e['package']}) owner={e['owner']} expires={e['expires']}")
-        pending = unapproved(bandit, today)
+        print(f"scanner exceptions: {len(semgrep)} valid Semgrep entr"
+              f"{'y' if len(semgrep) == 1 else 'ies'} covering "
+              f"{sum(e['occurrences'] for e in semgrep)} inline marker(s) under "
+              f"{' and '.join(str(r) for r in semgrep_roots(args.source_root))}")
+        for e in semgrep:
+            print(f"  {e['id']} {e['path']} x{e['occurrences']} owner={e['owner']} expires={e['expires']}")
+        print(f"scanner exceptions: {len(composed)} composed SQL statement(s) recorded and unchanged "
+              f"(not exceptions: built with str.join from constants, which Bandit does not report)")
+        pending = unapproved(bandit, today) + unapproved(semgrep, today, "semgrep")
         if pending:
             # Fail closed: a recorded exception that nobody has approved is not an exception.
-            print("::error::Bandit exceptions are recorded but NOT APPROVED - the scan fails until "
+            print("::error::scanner exceptions are recorded but NOT APPROVED - the scan fails until "
                   "each one is approved by a named person or its finding is fixed\n"
                   + "\n".join(pending), file=sys.stderr)
             return EXIT_NOT_APPROVED

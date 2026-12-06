@@ -227,11 +227,13 @@ def test_the_validator_has_no_way_to_write_an_approval():
         assert needle not in source
 
 
-def test_the_committed_register_passes_only_when_every_entry_is_approved(capsys):
+def test_the_committed_register_passes_only_when_every_entry_is_approved(capsys, monkeypatch):
     """Whatever the register's state, the exit code tells the truth about it."""
+    monkeypatch.chdir(REPO)
     reg = REPO / ".github/security-exceptions.json"
     today = _recorded_day(reg)
-    pending = se.unapproved(se.load_bandit(reg, today), today)
+    pending = (se.unapproved(se.load_bandit(reg, today), today)
+               + se.unapproved(se.load_semgrep(reg, today), today, "semgrep"))
     code = se.main(["validate", "--file", str(reg), "--today", today.isoformat(),
                     "--source-root", str(REPO / "app")])
     assert code == (3 if pending else 0)
@@ -540,11 +542,12 @@ def test_fingerprint_ignores_line_endings_and_trailing_whitespace():
     assert se.site_fingerprint(multi, 5) != se.site_fingerprint(multi.replace("  FROM", " FROM"), 5)
 
 
-def test_fingerprints_command_lists_every_committed_site(capsys):
+def test_fingerprints_command_lists_every_committed_site(capsys, monkeypatch):
+    monkeypatch.chdir(REPO)
     assert se.main(["fingerprints", "--source-root", str(REPO / "app")]) == 0
     out = capsys.readouterr().out.splitlines()
     reg = REPO / ".github/security-exceptions.json"
-    entries = se.load_bandit(reg, _recorded_day(reg))
+    entries = se.load_bandit(reg, _recorded_day(reg)) + se.load_semgrep(reg, _recorded_day(reg))
     recorded = {(e["id"], s["symbol"], s["fingerprint"]) for e in entries for s in e["sites"]}
     printed = {(line.split()[0], line.split("symbol=")[1].split()[0], line.split("fingerprint=")[1]) for line in out}
     assert printed == recorded

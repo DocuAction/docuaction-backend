@@ -398,7 +398,7 @@ def _stable_key(basis: str, members) -> str:
                     (m.get("state") or "").strip().upper(), (m.get("zip") or "").strip()[:5]])
     # SHA-1 here is a non-cryptographic fingerprint (a short, stable grouping label), not a security control.
     # `usedforsecurity=False` states that and leaves the digest, and so every existing key, byte-identical.
-    return "name_location:" + hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+    return "name_location:" + hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]  # SGX-01: grouping label only, not a security control | nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
 
 
 def group_identities(records: Iterable[Dict[str, str]], *, normalize_name) -> List[ExclusionIdentity]:
