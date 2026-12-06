@@ -536,3 +536,93 @@ async def test_archive_search_never_returns_another_agencys_articles(cycle):
     assert {a["agency_id"] for a in fcc["articles"]} == {"fcc"}
     assert {a["agency_id"] for a in other["articles"]} == {"synth_other"}
     assert fcc["total"] == 1 and other["total"] == 1
+
+
+# ── The same-outlet headline rule, and the fixture that tripped it ───────────
+# Found 2026-12-06: tests/test_bulletin_store_db_2026_12_06.py failed on about one
+# run in five. The synthetic titles ended "(<agency id> <n>)" and the agency id
+# was random, so for some ids two different headlines from the same outlet were
+# more than 85% similar and the pipeline merged them. These tests pin the rule
+# as it is, with the input that reproduced the failure.
+_COLLIDING_ID = "a21db_2dd272d137"
+_OLD_STYLE = ("FCC fines carrier over unlawful robocall traffic ({a} 1)",
+              "FCC chair testifies before Senate commerce panel ({a} 3)")
+
+
+def _pair(agency_id, outlets=("Synthetic Wire", "Synthetic Wire")):
+    return [{"title": t.format(a=agency_id), "outlet": o,
+             "url": f"https://news.feeds.test/{agency_id}/story-{i}"}
+            for i, (t, o) in enumerate(zip(_OLD_STYLE, outlets))]
+
+
+def test_same_outlet_headlines_over_85_percent_similar_are_merged():
+    from app.bulletin_intelligence import url_dedup
+
+    a, b = _pair(_COLLIDING_ID)
+    similarity = url_dedup.jaro_winkler_similarity(
+        url_dedup._norm_title(a["title"]), url_dedup._norm_title(b["title"]))
+    assert url_dedup.SAME_SOURCE_THRESHOLD < similarity < url_dedup.CROSS_SOURCE_THRESHOLD
+    duplicate, reason = url_dedup.is_duplicate(a, b)
+    assert duplicate and reason.startswith("same source, headline")
+    keepers, groups = url_dedup.find_duplicates([a, b])
+    assert keepers == [a] and groups[0].duplicates == [b], "first seen is kept"
+
+
+def test_the_same_two_headlines_from_different_outlets_are_not_merged():
+    from app.bulletin_intelligence import url_dedup
+
+    a, b = _pair(_COLLIDING_ID, outlets=("Synthetic Wire", "Other Wire"))
+    assert url_dedup.is_duplicate(a, b) == (False, "")
+
+
+def test_the_same_two_headlines_without_the_shared_tail_are_not_merged():
+    """Same headlines, same outlet, minus the "(<agency id> <n>)" tail: 0.76,
+    under the rule. The shared tail is what took the old fixture over it."""
+    from app.bulletin_intelligence import url_dedup
+
+    a, b = _pair(_COLLIDING_ID)
+    for article in (a, b):
+        article["title"] = article["title"].split(" (")[0]
+    assert url_dedup.is_duplicate(a, b) == (False, "")
+
+
+def test_distinct_same_outlet_stories_with_a_shared_frame_are_merged_today():
+    """CHARACTERISATION of current behaviour, reported as finding B-5 and not
+    changed here. Two different stories from one outlet whose headlines share
+    a frame score over 0.85 and the second is left out of the briefing. The
+    headlines are invented. If the rule is changed, this test changes with it."""
+    from app.bulletin_intelligence import url_dedup
+
+    def story(title, n, outlet="Synthetic Wire"):
+        return {"title": title, "outlet": outlet, "url": f"https://news.feeds.test/b5-{n}"}
+
+    first = story("FCC Opens Proceeding on Next Generation 911", 1)
+    second = story("FCC Opens Proceeding on Undersea Cable Security", 2)
+    assert url_dedup.is_duplicate(first, second)[0] is True
+    keepers, _groups = url_dedup.find_duplicates([first, second])
+    assert keepers == [first]
+    # From different outlets the same pair is kept apart...
+    second["outlet"] = "Other Wire"
+    assert url_dedup.is_duplicate(first, second)[0] is False
+    # ...but a pair that differs by one word is merged whatever the outlet.
+    january = story("FCC Chairman Announces Agenda for January Open Meeting", 3)
+    february = story("FCC Chairman Announces Agenda for February Open Meeting", 4, "Other Wire")
+    assert url_dedup.is_duplicate(january, february)[0] is True
+
+
+@pytest.mark.parametrize("agency_id", ["fcc", "synth_other", _COLLIDING_ID,
+                                       "a21db_1c17149d43", "a21db_4d8dbc7425",
+                                       "a21db_ffffffffff"])
+def test_the_ten_synthetic_articles_are_never_merged_whatever_the_agency_id(
+        bulletin_state, agency_id):
+    from app.bulletin_intelligence import url_dedup
+
+    articles = [make_article(bulletin_state, n, agency_id=agency_id) for n in range(10)]
+    assert all(agency_id not in a.title for a in articles), "nothing random in a title"
+    keepers, groups = url_dedup.find_duplicates(articles)
+    assert keepers == articles and not any(g.duplicates for g in groups)
+    worst = max(url_dedup.jaro_winkler_similarity(url_dedup._norm_title(x.title),
+                                                  url_dedup._norm_title(y.title))
+                for i, x in enumerate(articles) for y in articles[i + 1:])
+    # The closest pair scores 0.843. That is fixed: no part of a title varies.
+    assert worst < url_dedup.SAME_SOURCE_THRESHOLD, f"headlines reach the rule: {worst:.3f}"
