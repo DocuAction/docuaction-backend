@@ -106,7 +106,12 @@ def test_the_migration_chains_on_the_previous_head_and_the_chain_has_one_head():
         scripts.get_revision("20261130_iqvia_flg07_outcome").down_revision
         == "20261127_rce_record_sam_screen"
     )
-    assert scripts.get_heads() == ["20261130_iqvia_flg07_outcome"]
+    # 20261205_usps_call_quota (USPS shared call-budget state) follows 20261130_iqvia_flg07_outcome.
+    assert (
+        scripts.get_revision("20261205_usps_call_quota").down_revision
+        == "20261130_iqvia_flg07_outcome"
+    )
+    assert scripts.get_heads() == ["20261205_usps_call_quota"]
 
 
 async def _catalog():

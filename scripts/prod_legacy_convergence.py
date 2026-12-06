@@ -146,6 +146,10 @@ AREA1_OWNER_TABLES = {
     # 20261124_iqvia_reconciliation: exact-count job rows. App SELECT+INSERT+UPDATE
     # by grant, no DELETE; owner-owned so that grant still binds after FINALIZE.
     "iqvia_snapshot_reconciliation",
+    # 20261205_usps_call_quota: USPS shared call-budget state (a few rows, no
+    # evidence). App SELECT+INSERT+UPDATE by grant, no DELETE; owner-owned like
+    # the two tables above so the grant is what the app holds after FINALIZE.
+    "usps_call_quota",
 }
 
 
@@ -660,6 +664,10 @@ MANAGED_CHAIN_CREATES = {
     # 20261124_iqvia_reconciliation: exact-count job rows. App SELECT+INSERT+UPDATE
     # by grant, no DELETE; owner-owned so that grant still binds after FINALIZE.
     "iqvia_snapshot_reconciliation",
+    # 20261205_usps_call_quota: USPS shared call-budget state. App
+    # SELECT+INSERT+UPDATE by grant, no DELETE; owner-owned (AREA1_OWNER_TABLES),
+    # NOT moved to docuaction_app at FINALIZE. No FK to any table.
+    "usps_call_quota",
 }
 # Tables the 20260917 revision declares FOREIGN KEYS to that docuaction_app owns
 # in PROD and that no pending revision ALTERs (so they are not re-owned). CREATE
