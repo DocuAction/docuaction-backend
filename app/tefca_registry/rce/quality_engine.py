@@ -313,9 +313,21 @@ async def run_quality_engine(
     from app.tefca_registry.rce.quality_rules import (
         FMT_003_V1_1_EFFECTIVE, RULE_VERSIONS_KEY, run_rule_versions,
         validate_rule_versions)
+    # An explicit future date is a caller error and is refused rather than
+    # logged away (and before it could be used to resolve a version); the env
+    # path validates and logs inside its own reader.
+    if (assessment_as_of is not None
+            and assessment_as_of > datetime.now(timezone.utc).date()):
+        raise ValueError(
+            f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
+            f"a run cannot be assessed as of a date that has not happened.")
     started_at = datetime.utcnow()
     pinned = assessment_as_of or _proposed_assessment_as_of()
-    fmt_003 = resolve_fmt_003_for_run(intake, pinned or started_at.date())
+    #: The date this run assesses as of, for the version gate. It is the same
+    #: value the rules get below (`run.started_at` IS `started_at`; that line is
+    #: kept as main wrote it because an NPI test pins its text).
+    assessed_as_of = pinned or started_at.date()
+    fmt_003 = resolve_fmt_003_for_run(intake, assessed_as_of)
     rule_versions = run_rule_versions(fmt_003)
     validate_rule_versions(rule_versions)
 
@@ -336,15 +348,10 @@ async def run_quality_engine(
     # Effective-dated rules (BR-NPI-TRTMNT-001) read the run's own date, so a
     # re-run of an old delivery is assessed as of today and says so — UNLESS a
     # pinned assessment-as-of date was supplied (D-12 proposal; explicit
-    # parameter wins over the env override, both inactive by default). An
-    # explicit future date is a caller error and is refused rather than logged
-    # away; the env path validates and logs inside its own reader.
-    if (assessment_as_of is not None
-            and assessment_as_of > datetime.now(timezone.utc).date()):
-        raise ValueError(
-            f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
-            f"a run cannot be assessed as of a date that has not happened.")
+    # parameter wins over the env override, both inactive by default). The
+    # future-date refusal is above, before the run row is created.
     dataset["assessment_date"] = pinned or run.started_at.date()
+    assert dataset["assessment_date"] == assessed_as_of
     if rule_versions:
         dataset[RULE_VERSIONS_KEY] = dict(rule_versions)
 

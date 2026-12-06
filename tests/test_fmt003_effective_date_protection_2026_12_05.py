@@ -206,7 +206,7 @@ def _resolve(snapshot, assessment=date(2026, 12, 5), *, audited=True, effective=
 @pytest.mark.parametrize("snapshot", [None, date(2026, 9, 2), date(2026, 11, 3),
                                       date(2026, 12, 2), date(2027, 6, 1)])
 def test_with_no_effective_date_every_period_is_1_0_0(snapshot):
-    resolution = qr.resolve_fmt_003_version(snapshot_date=snapshot,
+    resolution = qr.resolve_fmt_003_version(snapshot_date=snapshot, snapshot_audited=True,
                                             assessment_date=date(2026, 12, 5))
     assert (resolution.version, resolution.reason) == ("1.0.0", "no_effective_date")
     assert qr.run_rule_versions(resolution) == {}
@@ -246,10 +246,27 @@ def test_the_period_selects_the_version(snapshot, assessment, audited, version, 
 
 def test_the_resolver_reads_the_module_constant_when_not_told_otherwise(monkeypatch):
     monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", EFFECTIVE)
-    assert qr.resolve_fmt_003_version(snapshot_date=date(2026, 12, 2),
+    assert qr.resolve_fmt_003_version(snapshot_date=date(2026, 12, 2), snapshot_audited=True,
                                       assessment_date=date(2026, 12, 5)).version == "1.1.0"
-    assert qr.resolve_fmt_003_version(snapshot_date=date(2026, 11, 3),
+    assert qr.resolve_fmt_003_version(snapshot_date=date(2026, 11, 3), snapshot_audited=True,
                                       assessment_date=date(2026, 12, 5)).version == "1.0.0"
+
+
+def test_the_caller_must_say_whether_the_snapshot_date_is_audited():
+    with pytest.raises(TypeError):
+        qr.resolve_fmt_003_version(snapshot_date=date(2026, 12, 2),
+                                   assessment_date=date(2026, 12, 5), effective=EFFECTIVE)
+
+
+def test_a_future_assessment_date_is_refused_before_anything_is_written(monkeypatch):
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", EFFECTIVE)
+    intake = types.SimpleNamespace(id=uuid.uuid4(), headers=[], source_metadata=dict(DECEMBER),
+                                   duplicate_of_intake_id=None)
+    db = _Session(intake, [])
+    with pytest.raises(ValueError, match="in the future"):
+        asyncio.run(qe.run_quality_engine(db, intake.id,
+                                          assessment_as_of=date.today() + timedelta(days=3)))
+    assert db.added == [] and db.issue_rows == [] and not db.committed
 
 
 def test_a_bad_version_map_is_refused_before_any_record_is_evaluated():

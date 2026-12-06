@@ -1510,6 +1510,14 @@ FMT_003_VERSIONS = frozenset({FMT_003_V1_0, FMT_003_V1_1})
 #: None = the variant is inert. OWNER DECISION; see the comment block above.
 FMT_003_V1_1_EFFECTIVE: Optional[date] = None
 
+# The variant is expressed RELATIVE to a 1.0.0 registry entry: `run_rule_versions`
+# reports only a difference from the registry, and `_fmt_003_table` selects the
+# 1.1.0 table only when told so. A registry entry bumped to 1.1.0 would stamp
+# 1.1.0 while evaluating the 1.0.0 table. Fail at import instead.
+assert RULE_BY_ID[FMT_003_RULE_ID].version == FMT_003_V1_0, (
+    "FMT-003's registry version must stay 1.0.0 while 1.1.0 is an effective-dated "
+    "variant; see the comment block above before changing either")
+
 #: Key of `RecordContext.dataset` carrying the run's resolved per-rule versions
 #: ({rule_id: version}). Absent, or without a rule, means the registry version.
 RULE_VERSIONS_KEY = "rule_versions"
@@ -1554,9 +1562,13 @@ _FROM_MODULE = object()
 
 def resolve_fmt_003_version(*, snapshot_date: Optional[date],
                             assessment_date: Optional[date],
-                            snapshot_audited: bool = True,
+                            snapshot_audited: bool,
                             effective: Any = _FROM_MODULE) -> Fmt003Resolution:
     """Which FMT-003 version a run of one delivery uses. Pure.
+
+    `snapshot_audited` has no default on purpose: a caller must say whether the
+    snapshot date carries its audit fields. `effective` is for TESTS ONLY; the
+    engine never passes it, so the module constant alone decides in production.
 
     1.1.0 only when ALL of these hold; otherwise 1.0.0, with the reason:
       * an effective date is set (`FMT_003_V1_1_EFFECTIVE`);
