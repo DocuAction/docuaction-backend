@@ -125,15 +125,24 @@ async def _upload_delivery_body(request, file, delivery_label, delimiter, receiv
     # Government delivery can arrive well before anyone is authorised to load it.
     # Parsed strictly — a malformed date is refused rather than silently falling
     # back to now(), which would record a receipt date that is simply wrong.
-    received_at = None
-    if received_date:
-        from datetime import datetime as _datetime
-        try:
-            received_at = _datetime.fromisoformat(received_date)
-        except ValueError:
-            raise HTTPException(
-                422, f"received_date {received_date!r} is not an ISO date "
-                     f"(expected e.g. 2026-08-21).")
+    #
+    # 2026-12-06: the same rules as the official registration route
+    # (`receipt_time.normalise_received`). A value with a UTC offset is
+    # converted to UTC and stored naive - before this it reached the driver as
+    # an aware value and the intake INSERT failed (HTTP 500). A value without an
+    # offset is stored as written, as before. Refused here, before
+    # `ingest_delivery`, so a refused value stores nothing.
+    from app.tefca_registry.rce import receipt_time
+    try:
+        received = receipt_time.normalise_received(received_date)
+    except receipt_time.ReceivedDateRefused as exc:
+        raise HTTPException(422, str(exc))
+    received_at = received.value if received else None
+    source_metadata = {"ip": _client_ip(request)}
+    if received is not None:
+        # What was submitted, kept on the intake's own row: this route has no
+        # job row, and its only audit row is written before this body runs.
+        source_metadata[receipt_time.SOURCE_METADATA_KEY] =             receipt_time.request_evidence(received)
 
     try:
         return await ingest_delivery(
@@ -141,7 +150,7 @@ async def _upload_delivery_body(request, file, delivery_label, delimiter, receiv
             delivery_label=delivery_label, declared_delimiter=declared or None,
             received_by=getattr(user, "email", None) or "SYSTEM",
             received_at=received_at,
-            source_metadata={"ip": _client_ip(request)})
+            source_metadata=source_metadata)
     except IntakeError as exc:
         raise HTTPException(422, str(exc))
 
