@@ -109,7 +109,64 @@ def test_the_rule_still_asks_for_human_review_and_is_listed_as_not_correctable()
     assert qr.NON_CORRECTABLE_RULES.isdisjoint(qr.AUTO_SAFE_RULES)
     # The emitted authority (HUMAN_REQUIRED) is pinned by
     # tests/test_rce_pipeline.py::test_zip_state_mismatch_is_reported_not_corrected.
-    assert qr.RULE_BY_ID["FMT-003"].version == "1.0.0"
+    # 1.0.0 -> 1.1.0 on 2026-12-05 for the prefix-201 table correction only;
+    # this change (2026-11-19) left the version alone.
+    assert qr.RULE_BY_ID["FMT-003"].version == "1.1.0"
+
+
+async def _recompute_and_read_status(intake_id, issue_id):
+    from sqlalchemy import select
+
+    from app.core.database import async_session_maker
+    from app.tefca_registry.rce import curation
+    from app.tefca_registry.rce import models as m
+
+    async with async_session_maker() as db:
+        issue = await db.get(m.RceIssue, uuid.UUID(issue_id))
+        run_id, record_id = issue.run_id, issue.source_record_id
+        await curation.recompute_hold_status(db, uuid.UUID(intake_id), run_id=run_id)
+    async with async_session_maker() as db:
+        rows = (await db.execute(
+            select(m.RceCuratedRecord.source_record_id, m.RceCuratedRecord.record_status)
+            .where(m.RceCuratedRecord.source_intake_id == uuid.UUID(intake_id)))).all()
+    return {str(r): s for r, s in rows}, str(record_id)
+
+
+def test_a_201_zip_recorded_as_dc_is_medium_and_does_not_hold_the_record():
+    """FMT-003 1.1.0 (2026-12-05) newly reports 20152 / DC. The finding the rule
+    itself produces is MEDIUM, and a MEDIUM finding never holds a record: with
+    it as the record's only finding, the record is released from HELD, while a
+    record still carrying a HIGH finding stays HELD."""
+    from app.tefca_registry.rce import quality_rules as qr
+
+    ctx = qr.RecordContext(line_number=2, parse_status="ok", field_count=41,
+                           values={"address_postalCode": "20152", "address_state": "DC"})
+    (finding,) = qr.RULE_BY_ID["FMT-003"].evaluate(ctx)
+    assert finding.severity == "MEDIUM"
+
+    d = fresh_delivery()  # every seeded record is HELD by one HIGH NPI finding
+    issue_id = d["issue_ids"][0]
+    run(_set_address(issue_id, postal_code="20152", state_code="DC"))
+    run(
+        _set_issue(
+            issue_id,
+            rule_id=finding.rule_id,
+            rule_version=qr.RULE_BY_ID["FMT-003"].version,
+            issue_type=finding.issue_type,
+            severity=finding.severity,
+            field_name=finding.field_name,
+            original_value=finding.original_value,
+            correction_authority=finding.correction_authority,
+            description=finding.description,
+        )
+    )
+
+    statuses, record_id = run(_recompute_and_read_status(d["intake_id"], issue_id))
+
+    assert statuses[record_id] != "HELD", statuses
+    others = [s for r, s in statuses.items() if r != record_id]
+    assert others and all(s == "HELD" for s in others), statuses
+    assert run(_address(issue_id)) == ("20152", "DC")  # nothing corrected
 
 
 def test_a_correction_is_refused_and_records_nothing(client, flag):
