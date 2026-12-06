@@ -1205,7 +1205,7 @@ RULES: Tuple[Rule, ...] = (
     Rule("FMT-001", CAT_FORMAT, "1.0.0",
          "ZIP leading zero preserved", _fmt_001, LOW),
     Rule("FMT-002", CAT_FORMAT, "1.0.0", "State is a USPS code", _fmt_002, MEDIUM),
-    # 1.1.0 (2026-12-05): prefix 201 corrected from DC to {VA, WV}; see _load_zip3.
+    # 1.1.0 (2026-12-05): prefix 201 corrected from DC to VA; see _load_zip3.
     Rule("FMT-003", CAT_FORMAT, "1.1.0", "ZIP/state consistency", _fmt_003, MEDIUM),
     Rule("FMT-004", CAT_FORMAT, "1.0.0", "No embedded tabs", _fmt_004, LOW),
     Rule("FMT-005", CAT_FORMAT, "1.0.0",
@@ -1462,8 +1462,10 @@ def _load_zip3() -> None:
     #   Northern Virginia addresses such as 20152 Chantilly. USPS DMM labeling
     #   list L002 (effective 2026-12-01) labels 201 "DULLES VA 201". Census 2020
     #   ZCTA-to-county relationships put all 45 ZCTAs of 201 in Virginia, one of
-    #   them (20135) also partly in West Virginia, and none in DC.
-    for prefix, states in {201: {"VA", "WV"}}.items():
+    #   them (20135) also partly in West Virginia, and none in DC. WV is NOT
+    #   listed: cross-border ZCTA evidence is not admitted for any other prefix
+    #   either; adding it is a CEO opt-in (one entry in the set below).
+    for prefix, states in {201: {"VA"}}.items():
         _ZIP3_TO_STATES[prefix] = set(states)
 
 
