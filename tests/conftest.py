@@ -178,6 +178,46 @@ def _reset_rate_limiter():
     yield
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Public sources are answered in-process, with SYNTHETIC data
+#
+# The connectors reach npiregistry.cms.hhs.gov, oig.hhs.gov and data.cms.gov
+# over httpx. Tests that run the real pipeline used to call them live, which
+# made results depend on those sources' data and availability on the day.
+# `synthetic_public_sources.install` wraps httpx's network transport for the
+# whole session, so application code runs unchanged and only the wire bytes are
+# supplied here. Every response is invented; see tests/synthetic_public_sources.py.
+#
+# Session scope on purpose: module-scoped fixtures seed deliveries through the
+# real pipeline, and they are set up before any function-scoped fixture.
+
+@pytest.fixture(scope="session", autouse=True)
+def _synthetic_public_sources_installed():
+    """Install the synthetic answers for the three public sources, session-wide."""
+    import synthetic_public_sources as sps
+
+    patcher = pytest.MonkeyPatch()
+    sps.install(patcher)
+    try:
+        yield sps.SOURCES
+    finally:
+        patcher.undo()
+
+
+@pytest.fixture
+def synthetic_public_sources(_synthetic_public_sources_installed):
+    """The controller for the synthetic public sources, for a test that needs a
+    particular answer (a found NPI, an excluded party, CMS rows, a fault).
+    Defaults are restored, and the exclusion-list cache emptied, afterwards."""
+    sources = _synthetic_public_sources_installed
+    sources.reset()
+    try:
+        yield sources
+    finally:
+        sources.reset()
+        sources.forget_leie_cache()
+
+
 @pytest.fixture(scope="session")
 def db_available() -> bool:
     return DB_AVAILABLE
