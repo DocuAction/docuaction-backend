@@ -143,9 +143,15 @@ def test_the_network_guard_actually_fires():
     a socket to a routable address and requires the AssertionError - so if the
     fixture is ever removed or weakened, this test says so directly rather than
     the suite going back to hanging.
+
+    The address is a literal (192.0.2.1, the RFC 5737 documentation range), not
+    a host name: the guard under test is on CONNECT, and a name would need a
+    real DNS answer before the connect is even attempted - so the proof would
+    depend on the very network this file must not use, and fails for an
+    unrelated reason wherever name resolution is unavailable or refused.
     """
     with pytest.raises(AssertionError, match="outbound connection to"):
-        socket.create_connection(("example.com", 80), timeout=1)
+        socket.create_connection(("192.0.2.1", 80), timeout=1)
 
 
 def test_bulletin_archive_route_exists(client):
