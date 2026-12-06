@@ -73,6 +73,98 @@ def test_a_labelled_tax_identifier_is_masked(text):
 
 
 @pytest.mark.parametrize("text", [
+    "EIN: 12 3456789",
+    "EIN 12 3456789.",
+    "EIN 12\u20133456789",
+    "EIN 12\u20143456789",
+    "EIN 12\u20113456789",
+    "EIN 12\u20103456789",
+    "EIN 12\u22123456789",
+    "TIN: 12\u20133456789;",
+    "TIN (123456789)",
+    "TIN [123456789]",
+    "TIN (12-3456789)",
+    'Employer Identification Number (EIN): 123456789"',
+    "Employer Identification Number (EIN) 12-3456789",
+    "Taxpayer Identification Number (TIN): 123456789",
+    "Federal Employer Identification Number (FEIN) - 12-3456789",
+    "E.I.N. 123456789)",
+    "E.I.N.: 12-3456789",
+    "F.E.I.N. 123456789",
+    "T.I.N. 123456789",
+    "E.I.N 123456789",
+    '"tax_id": "123456789"',
+    '"tax_id":"12-3456789"',
+    '"taxId": "123456789"',
+    '"tax-id": "123456789"',
+    '"taxpayer_id": "123456789"',
+    '"fein": "123456789"',
+    '"ein": "123456789",',
+    "'tin': '123456789'",
+    '"vendorTaxId": "123456789"',
+    '"vendor_tax_id": "123456789"',
+    '"employer_id": "12-3456789"',
+    "tax_id=123456789&next=1",
+    "EIN|123456789|",
+    "EIN | 12-3456789 |",
+    "TIN,123456789,",
+    "EIN \u2013 123456789",
+    "EIN -- 123456789",
+    "Tax ID No.: (12-3456789)",
+    "Tax ID #: 123456789abc",
+    "EIN 123456789abc",
+    "EIN 123456789_x",
+    "EIN:123456789-A",
+])
+def test_a_labelled_tax_identifier_is_masked_in_more_written_forms(text):
+    masked, count = mask_pii(text, log_types=False)
+    leaked = [d for d in ("123456789", "3456789") if d in masked]
+    assert leaked == [], masked
+    assert TOKEN in masked
+    assert count >= 1
+
+
+@pytest.mark.parametrize("text", [
+    "Report DA-ARC-2026-019",
+    "Report DA-ARC-2026-019 covers EIN handling",
+    "See DA-ARC-2026-019 (TIN section)",
+    "EIN: see page 12",
+    "EIN (pending)",
+    "TIN 12 345678",
+    "EIN 12 34567890",
+    "EIN 12  3456789",
+    "Tax ID (617) 555-0123",
+    "EIN 617-555-0123",
+    "TIN 02101-1234",
+    "Tax ID 2026-12-06",
+    "the bulletin 12 pages",
+    "tax_id: null",
+    '"tax_id": ""',
+    "EIN" + " " * 9 + "123456789",
+])
+def test_the_wider_label_rule_still_leaves_other_numbers_alone(text):
+    masked, _count = mask_pii(text, log_types=False)
+    assert TOKEN not in masked, masked
+
+
+@pytest.mark.parametrize("text", [
+    "Report DA-ARC-2026-019",
+    "Report DA-ARC-2026-019 covers EIN handling",
+    "See DA-ARC-2026-019 (TIN section)",
+    "EIN: see page 12",
+    "EIN (pending)",
+    "TIN 12 345678",
+    "TIN 02101-1234",
+    "Tax ID 2026-12-06",
+    "the bulletin 12 pages",
+    "tax_id: null",
+    '"tax_id": ""',
+])
+def test_text_the_wider_rule_does_not_apply_to_is_returned_unchanged(text):
+    assert mask_pii(text, log_types=False) == (text, 0)
+
+
+@pytest.mark.parametrize("text", [
     "12-3456789",
     "Remit to 12-3456789 by Friday",
     "id=12-3456789;",
@@ -153,7 +245,14 @@ def test_the_tax_identifier_rules_stay_fast_on_long_repetitive_text():
 
     rules = [pattern for pattern, _token, kind in PATTERNS if kind == "TAX_ID"]
     assert len(rules) == 2
-    hostile = [
+    cap = 50_000
+    units = ["E.I.N. ", "E.", "F.E.I.N", "T.I.N.", "EIN(", "EIN (", "((((", "EIN \u2013 ", "\u2013",
+             "Employer Identification Number (EIN): ", "Tax ID No. (TIN) ", "(EIN)", "(TIN) (",
+             'tax_id": "', "tax_id", "taxpayer_", "Tax_-_", "EIN|", "|", "12 ", "12\u2013", "12 3456789",
+             "EIN 12 345678 ", "EIN:=#|\"'()[],-", "Number ", "No. ", "# ", "EIN 1", "TIN 12-", "ein"]
+    hostile = [(unit * (cap // len(unit) + 1))[:cap] + tail
+               for unit in units for tail in ("", "1", "123456789", " 12 3456789", "x")]
+    hostile += [
         "Tax " * 50_000,
         ("EIN" + " " * 50) * 5_000,
         "12-" * 50_000,

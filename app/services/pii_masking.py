@@ -16,16 +16,30 @@ PATTERNS = [
     # Employer / taxpayer identification number (EIN, FEIN, TIN, Tax ID).
     # These two come first so a labelled nine-digit value is classified as a
     # tax identifier before the nine-digit SSN rule below sees it.
-    #  1. A label followed by nine digits, with or without the dash after the
-    #     second digit. Between label and value: up to six of space, tab, new
-    #     line, colon, equals, #, quote, full stop or hyphen. The label is
-    #     replaced together with the value.
+    #  1. A label, then the number. The label is replaced with the value.
+    #     Label:   EIN / FEIN / TIN, also written with dots (E.I.N.), not
+    #              directly after a letter or digit; or Tax / Taxpayer /
+    #              Employer + ID / Identification, joined by nothing, spaces,
+    #              "_" or "-" (tax_id, taxId, tax-id, taxpayer_id), anywhere,
+    #              so vendorTaxId and vendor_tax_id are covered.
+    #     Then, each optional: Number / No. / Num / #; a bracketed
+    #              abbreviation such as (EIN).
+    #     Between: up to eight of white space : = # | " ' ( ) [ ] , . _ and
+    #              the hyphen and dash characters.
+    #     Number:  nine digits, or two digits + one hyphen, dash or space +
+    #              seven digits; not followed by another digit (so a longer
+    #              number is not cut into one). Anything else may follow.
     #  2. The dashed form NN-NNNNNNN on its own, when it is not part of a
     #     longer run of letters, digits or hyphenated digits.
-    # Every repetition is bounded; neither pattern can backtrack at length.
-    (r'\b(?:F?EIN|TIN|Tax(?:payer)?[\s-]{0,3}(?:ID|Identification)|Employer[\s-]{0,3}(?:ID|Identification))'
-     r'(?:[\s-]{0,3}(?:Number|Num\.?|No\.?|\#))?'
-     r"""[\s:=#"'.\-]{0,6}\d{2}-?\d{7}(?!\d)""", '[TAX_ID_REDACTED]', 'TAX_ID'),
+    # Dash characters: U+2010 to U+2015 (includes the non-breaking hyphen, en
+    # dash and em dash) and U+2212 (minus). Every repetition is bounded and
+    # none is nested, so neither pattern can backtrack at length.
+    (r'(?:(?<![A-Za-z0-9])(?:(?:F\.?)?E\.?I\.?N|T\.?I\.?N)\.?'
+     r'|(?:Tax(?:payer)?|Employer)[\s_-]{0,3}(?:ID|Identification))'
+     r'(?:[\s_-]{0,3}(?:Number|Num\.?|No\.?|\#))?'
+     r'(?:\s{0,2}\((?:F?EIN|TIN)\))?'
+     r"""[\s:=#|"'()\[\],._\-‐-―−]{0,8}"""
+     r'\d{2}[\-‐-―− ]?\d{7}(?!\d)', '[TAX_ID_REDACTED]', 'TAX_ID'),
     (r'(?<![\w-])\d{2}-\d{7}(?!-?\d)', '[TAX_ID_REDACTED]', 'TAX_ID'),
 
     # SSN: 123-45-6789 or 123456789
