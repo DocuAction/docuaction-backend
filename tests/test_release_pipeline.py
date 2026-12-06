@@ -639,13 +639,13 @@ def test_frontend_checkout_step_has_exactly_one_with_block_including_persist_cre
     "parsed fine". Raw-text check (not yaml.safe_load) because the loader
     itself can't detect the duplicate -- it would only let it keep winning."""
     text = _text(SECURITY_NIGHTLY)
-    assert text.count("Checkout frontend (optional second target)") == 1
-    idx = text.index("Checkout frontend (optional second target)")
+    assert text.count("Checkout frontend (required second target)") == 1
+    idx = text.index("Checkout frontend (required second target)")
     step_block = text[idx:idx + 400]
     assert step_block.count("with:") == 1, "the frontend checkout step must have exactly one with: block"
     doc = _doc(SECURITY_NIGHTLY)
     frontend_step = next(s for s in doc["jobs"]["security-scan"]["steps"]
-                         if s.get("name") == "Checkout frontend (optional second target)")
+                         if s.get("name") == "Checkout frontend (required second target)")
     assert frontend_step["with"]["persist-credentials"] is False
     assert frontend_step["with"]["repository"] == "DocuAction/docuaction-frontend"
 
@@ -788,3 +788,24 @@ def test_rollback_is_unaffected_by_the_health_wait_fix():
     rollback = _step_named(DEPLOY, "deploy-dev", "Roll back to the previous image")
     assert rollback.get("if", "").startswith("failure()")
     assert "${PREV}" in rollback["run"]
+
+
+def test_nightly_conclusion_follows_release_gate_and_frontend_coverage():
+    """FS-15 (2026-12-05): the nightly printed "Release gate FAIL" and dropped the
+    frontend target (no FRONTEND_REPO_TOKEN) while the job ended green. The scan
+    step must not be continue-on-error, and a final always() verdict step must
+    fail on a non-zero gate exit or a missing/failed frontend checkout."""
+    doc = _doc(SECURITY_NIGHTLY)
+    steps = doc["jobs"]["security-scan"]["steps"]
+    scan = next(s for s in steps if s.get("name") == "Run full security scan")
+    assert not scan.get("continue-on-error"), "the gate result must not be swallowed"
+    assert "gate_rc=" in scan["run"]
+    verdict = steps[-1]
+    assert verdict.get("name") == "Coverage and release-gate verdict"
+    assert verdict.get("if") == "always()"
+    assert "steps.scan.outputs.gate_rc" in verdict["env"]["GATE_RC"]
+    assert "steps.fe_token.outputs.present" in verdict["env"]["FE_TOKEN"]
+    assert "BLOCKED" in verdict["run"] and 'exit "$fail"' in verdict["run"]
+    install = next(s for s in steps if str(s.get("name", "")).startswith("Install Gitleaks"))
+    assert "8.18.4" not in install["run"] and "env" in install
+    assert "gitleaks git --help" in install["run"] and "sha256sum -c" in install["run"]
