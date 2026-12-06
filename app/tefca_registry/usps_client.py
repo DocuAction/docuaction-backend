@@ -975,6 +975,14 @@ class USPSClient:
             # Cancelled at the deadline, whatever it was doing. A limiter slot
             # already taken stays taken; a token request in flight stores nothing.
             resp, failure, refusal = None, FAILURE_DEADLINE_EXCEEDED, None
+        except BaseException:
+            # Cancelled from outside (asyncio.CancelledError), or anything else
+            # that leaves here without an outcome recorded on the breaker. If
+            # this call held the half-open probe, give the slot back: otherwise
+            # every later call is refused as `circuit_open` until restart. It
+            # is not a verdict on USPS, so the breaker is not charged either.
+            self.circuit.release_probe()
+            raise
         latency_ms = (time.perf_counter() - started) * 1000
 
         if resp is None:
