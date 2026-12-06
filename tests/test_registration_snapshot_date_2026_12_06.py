@@ -395,3 +395,46 @@ def test_the_first_quality_run_of_a_delivery_registered_with_a_date_has_its_peri
 
 def test_the_effective_date_is_still_unset():
     assert qr.FMT_003_V1_1_EFFECTIVE is None
+
+
+# ── limits that do not depend on the form layer (review finding 7) ───────────
+
+def test_the_basis_limit_is_enforced_by_the_validator_itself():
+    received, today = datetime(2026, 12, 3), date(2026, 12, 6)
+    at_limit = "b" * sd.MAX_BASIS_CHARS
+    assert sd.MAX_BASIS_CHARS == 2000
+    assert sd.validate_snapshot_date(date(2026, 12, 2), at_limit, received=received,
+                                     today=today) == at_limit
+    # surrounding whitespace is trimmed before the length is measured
+    assert sd.validate_snapshot_date(date(2026, 12, 2), f"  {at_limit}  ", received=received,
+                                     today=today) == at_limit
+    with pytest.raises(sd.SnapshotDateRefused, match="longer than 2000"):
+        sd.validate_snapshot_date(date(2026, 12, 2), at_limit + "b", received=received,
+                                  today=today)
+    # every path: the writer, the registration request and the worker
+    db, intake = _Db(), _intake()
+    with pytest.raises(sd.SnapshotDateRefused, match="longer than 2000"):
+        sd.record_snapshot_date(db, intake, snapshot_date=date(2026, 12, 2),
+                                basis=at_limit + "b", user=PM)
+    assert db.added == []
+    with pytest.raises(HTTPException) as refused:
+        routes._parse_registration_snapshot("2026-12-02", at_limit + "b",
+                                            datetime(2026, 12, 3), PM)
+    assert refused.value.status_code == 422 and len(refused.value.detail) < 100
+    assert _apply(_Db(_intake()), _carrier(basis=at_limit + "b"))["reason"] == "refused"
+
+
+def test_a_refused_date_is_quoted_back_bounded():
+    huge = "9" * 50_000
+    with pytest.raises(sd.SnapshotDateRefused) as refused:
+        sd.parse_strict_iso_date(huge)
+    assert len(str(refused.value)) < 100 and "9" * 21 not in str(refused.value)
+    with pytest.raises(HTTPException) as http:
+        routes._parse_registration_snapshot(huge, BASIS, None, PM)
+    assert http.value.status_code == 422 and len(http.value.detail) < 100
+    # a short wrong value is still quoted in full, so the operator sees what was wrong
+    with pytest.raises(sd.SnapshotDateRefused, match="'02/12/2026'"):
+        sd.parse_strict_iso_date("02/12/2026")
+    # the worker's stored refusal text is bounded too
+    result = _apply(_Db(_intake()), _carrier(snapshot=huge))
+    assert result["reason"] == "refused" and len(result["refusal"]) < 100

@@ -29,6 +29,11 @@ RECORDED_BY_KEY = "snapshot_date_recorded_by"
 RECORDED_AT_KEY = "snapshot_date_recorded_at"
 AUDIT_ACTION = "source_snapshot_date_recorded"
 MIN_BASIS_CHARS = 10
+#: Enforced HERE, not only by a form field: the limit must hold for any caller.
+#: It is the limit both routes already declare on their form fields.
+MAX_BASIS_CHARS = 2000
+#: A refused date is quoted back at most this long (an ISO date is 10).
+_ECHO_CHARS = 20
 
 #: How the date reached the intake, written ONLY when the caller says so: the
 #: registration path says "registration"; the operator route says nothing, so
@@ -56,12 +61,13 @@ def parse_strict_iso_date(raw: Any) -> date:
     """`YYYY-MM-DD` exactly, or SnapshotDateRefused. No time part, no truncation: a value
     such as `2026-12-02T00:00:00` or `2026-12-021` is refused, never cut down to a date."""
     text = str(raw or "").strip()
+    shown = text if len(text) <= _ECHO_CHARS else text[:_ECHO_CHARS] + "..."
     if not _ISO_DATE.match(text):
-        raise SnapshotDateRefused(f"snapshot_date {text!r} is not an ISO date (YYYY-MM-DD)")
+        raise SnapshotDateRefused(f"snapshot_date {shown!r} is not an ISO date (YYYY-MM-DD)")
     try:
         return date.fromisoformat(text)
     except ValueError:
-        raise SnapshotDateRefused(f"snapshot_date {text!r} is not a calendar date (YYYY-MM-DD)")
+        raise SnapshotDateRefused(f"snapshot_date {shown!r} is not a calendar date (YYYY-MM-DD)")
 
 
 def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
@@ -69,8 +75,8 @@ def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
     """THE checks a snapshot date must pass, for every path that records one. Pure.
 
     Returns the trimmed basis. Refuses (SnapshotDateRefused), in this order: a basis shorter
-    than MIN_BASIS_CHARS; a date in the future (UTC); a date after the stated receipt date
-    (a population cannot be extracted after it was received). No lower bound is applied on
+    than MIN_BASIS_CHARS or longer than MAX_BASIS_CHARS; a date in the future (UTC); a date
+    after the stated receipt date (a population cannot be extracted after it was received). No lower bound is applied on
     any path: none has a recorded basis, and a bound on one path only would let the two
     paths accept different dates for the same field.
     """
@@ -78,6 +84,8 @@ def validate_snapshot_date(snapshot_date: date, basis: Optional[str], *,
     if len(basis) < MIN_BASIS_CHARS:
         raise SnapshotDateRefused(f"a basis of at least {MIN_BASIS_CHARS} characters is required "
                                   "(what document or communication establishes the snapshot date)")
+    if len(basis) > MAX_BASIS_CHARS:
+        raise SnapshotDateRefused(f"the basis is longer than {MAX_BASIS_CHARS} characters")
     today = today or datetime.now(timezone.utc).date()
     if snapshot_date > today:
         raise SnapshotDateRefused(f"snapshot date {snapshot_date.isoformat()} is in the future")
