@@ -139,8 +139,10 @@ def main(argv: list[str]) -> int:
                             if j in per_job and per_job[j]["reason"] and per_job[j]["outcome"] not in ("passed",))
         skip_kind = ""
         if not ran_in:
+            # The no-database job says "no database" for every database-backed test; a job
+            # that HAS a database gives the real reason, so the most specific class wins.
             kinds = {db_skip_guard.classify(per_job[j]["first_reason"])[0] for j in outcomes}
-            skip_kind = "database" if "database" in kinds else sorted(kinds)[0]
+            skip_kind = next(k for k in ("non-database", "unclassified", "database") if k in kinds)
         rows.append({"file": file, "test": name, "collected_by": "+".join(outcomes),
                      **{f"outcome[{j}]": outcomes.get(j, "") for j in jobs},
                      "executed_in": "+".join(ran_in), "derived_status": status,

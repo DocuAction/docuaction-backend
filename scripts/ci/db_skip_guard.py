@@ -74,6 +74,9 @@ NON_DATABASE_REASONS = {
     r"requires the populated (DEV|development)( evidence)? dataset":
         "asserts on rows that exist only in the populated DEV dataset; cannot run on an empty "
         "disposable database and is NOT verified in CI",
+    r"no delivery ingested on this deployment|no Area 1 rows (present|to exercise)":
+        "needs delivery rows that already exist on a populated deployment; cannot run on an empty "
+        "disposable database and is NOT verified in CI",
     r"no AVAILABLE review case in this database to test against":
         "needs a pre-existing review case the test does not seed; cannot run on an empty "
         "disposable database and is NOT verified in CI",
