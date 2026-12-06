@@ -177,10 +177,12 @@ class Settings(BaseSettings):
     # UTF-8, UTF-16 with a BOM, or Windows-1252 text that passes the content
     # and plausibility checks in pdf_text.decode_text_strict.
     TEXT_MAX_FILE_BYTES: int = 25 * 1024 * 1024
-    # Kill switch for the Windows-1252 reading above. ON by default; turn OFF
-    # to accept UTF-8 / UTF-16 only (such files are then answered
-    # "unsupported_content").
-    TEXT_LEGACY_CP1252_ENABLED: bool = True
+    # Switch for the Windows-1252 reading above. OFF by default: only UTF-8
+    # and UTF-16 are read and a Windows-1252 file is answered
+    # "unsupported_content". Turning it on is an owner decision; the
+    # reading is a best-effort check with known limits (see the error
+    # contract document).
+    TEXT_LEGACY_CP1252_ENABLED: bool = False
     # Largest upload of any document type. A type with a lower processing
     # limit (PDF_MAX_FILE_BYTES, TEXT_MAX_FILE_BYTES) is refused at upload at
     # that lower limit, so nothing is accepted that processing always refuses.

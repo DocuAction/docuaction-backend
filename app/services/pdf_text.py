@@ -139,7 +139,18 @@ HTTP_STATUS = {
 RETRY_AFTER = {PdfStatus.READER_BUSY: 5, PdfStatus.SERVICE_UNAVAILABLE: 60, PdfStatus.USER_BUSY: 5}
 
 
-def user_message(status: PdfStatus, limit: Optional[str] = None) -> str:
+# limit_exceeded for a file that is not a PDF (or whose kind is not known).
+FILE_LIMIT_MESSAGE = (
+    "This file is larger, or expands to more data, than this service accepts, so it was not processed. "
+    "Reduce its size or split it and upload the parts separately."
+)
+_SIZE_LIMITS = ("file_size", "expanded_size")
+
+
+def user_message(status: PdfStatus, limit: Optional[str] = None, group: Optional[str] = None) -> str:
+    if status is PdfStatus.LIMIT_EXCEEDED and (
+            group not in (None, "pdf") or (group is None and limit in _SIZE_LIMITS)):
+        return FILE_LIMIT_MESSAGE
     return USER_MESSAGES.get(status, "")
 
 
@@ -157,7 +168,7 @@ class DocumentExtractionError(Exception):
         self.limit = limit
         # Which kind of file the limit belongs to: pdf | text | office | image | other.
         self.group = group
-        self.user_message = user_message(status, limit)
+        self.user_message = user_message(status, limit, group)
         self.code = "DOCUMENT_" + status.value.upper()
         self.http_status = HTTP_STATUS.get(status, 422)
         # Transient: says nothing about the document, so the caller must not
@@ -373,14 +384,31 @@ def check_office_archive(path: Union[str, os.PathLike]) -> None:
     entries of a DOCX/XLSX archive declare more uncompressed data than
     allowed. A file that is not a zip archive (legacy .doc/.xls, or damaged)
     is left to the reader, as before."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    _check_archive(path, size)
+
+
+def check_office_archive_bytes(data: bytes) -> None:
+    """The same check for a DOCX/XLSX held in memory."""
+    import io
+
+    _check_archive(io.BytesIO(data), len(data))
+
+
+def _check_archive(source, size: int) -> None:
     import zipfile
 
     try:
-        if os.path.getsize(path) > _upload_cap():
+        if size > _upload_cap():
             raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group="office")
-        if not zipfile.is_zipfile(path):
+        if not zipfile.is_zipfile(source):
             return
-        with zipfile.ZipFile(path) as archive:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        with zipfile.ZipFile(source) as archive:
             total = 0
             limit = office_max_expanded_bytes()
             for info in archive.infolist():
@@ -448,7 +476,7 @@ CP1252_MAX_UTF8_SHAPED = 0.50       # share of high bytes inside valid UTF-8 seq
 # "A-circumflex" followed by a symbol, or "a-circumflex, euro, symbol":
 # combinations genuine Windows-1252 text does not contain. One occurrence
 # means the content is UTF-8 (whole, mixed or damaged), not Windows-1252.
-_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2")
+_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2[\x80-\x8b][\x80-\xbf]|\xef\xbb\xbf")
 
 
 def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
@@ -606,11 +634,11 @@ def read_text_strict(path: Union[str, os.PathLike], *, as_csv: bool = False) -> 
 
 
 def _legacy_text_enabled() -> bool:
-    """Kill switch for Windows-1252 reading: on unless set to exactly False.
-    If settings cannot be read it is off (UTF-8 / UTF-16 only)."""
+    """Windows-1252 reading is on only when the setting is exactly True.
+    Off by default, and off if settings cannot be read (UTF-8 / UTF-16 only)."""
     try:
         from app.core.config import settings
-        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True) is True
+        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", False) is True
     except Exception:  # noqa: BLE001
         return False
 

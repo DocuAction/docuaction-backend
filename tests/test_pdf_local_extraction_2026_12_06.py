@@ -105,6 +105,12 @@ def ocr_off(monkeypatch):
 
 
 @pytest.fixture
+def cp1252_on(monkeypatch):
+    """Windows-1252 reading is off by default; tests of that reading turn it on."""
+    monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True, raising=False)
+
+
+@pytest.fixture
 def ocr_on(monkeypatch):
     monkeypatch.setattr(settings, "DOCUMENT_EXTERNAL_OCR_ENABLED", True, raising=False)
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "not-a-real-key", raising=False)
@@ -819,11 +825,12 @@ CP1252_SAMPLES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(CP1252_SAMPLES))
 def test_windows_1252_text_is_read_and_the_decoding_is_recorded(tmp_path, caplog, name):
     from app.core.config import Settings
 
-    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False   # on here by fixture
     text = CP1252_SAMPLES[name]
     data = text.encode("cp1252")
     with pytest.raises(UnicodeDecodeError):
@@ -845,6 +852,7 @@ def test_utf8_text_reports_utf8(tmp_path):
     assert pdf_text.decode_text_detailed("caf\u00e9".encode("utf-16"))[1] == "utf-16"
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_windows_1252_csv_is_read(tmp_path):
     rows = "Rapport des co\u00fbts\nnom;pr\u00e9nom;montant\nLef\u00e8vre;Zo\u00e9;12,50\u00a0\u20ac\nM\u00fcller;J\u00fcrgen;7\u00a0\u20ac\nTotal;;19,50\u00a0\u20ac\n"
     f = tmp_path / "export.csv"
@@ -885,12 +893,13 @@ CP1252_NEGATIVES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(CP1252_NEGATIVES))
 @pytest.mark.parametrize("declared", ["txt", "csv"])
 def test_binary_shaped_content_is_still_refused_with_windows_1252_reading_on(tmp_path, provider, name, declared):
     from app.core.config import Settings
 
-    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False   # on here by fixture
     assert pdf_text._legacy_text_enabled() is True
     blob = CP1252_NEGATIVES[name]
     assert b"\x00" not in blob
@@ -904,6 +913,36 @@ def test_binary_shaped_content_is_still_refused_with_windows_1252_reading_on(tmp
     assert provider == []
 
 
+@pytest.mark.parametrize("name", sorted(CP1252_SAMPLES))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_windows_1252_reading_is_off_by_default_and_such_a_file_is_refused(tmp_path, provider, name, declared):
+    """Prepared, not enabled: with no setting changed, only UTF-8 and UTF-16
+    are read and a Windows-1252 file gets the typed "unsupported_content"."""
+    from app.core.config import Settings
+
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False
+    assert settings.TEXT_LEGACY_CP1252_ENABLED is False
+    assert pdf_text._legacy_text_enabled() is False
+    data = CP1252_SAMPLES[name].encode("cp1252")
+    f = tmp_path / f"legacy.{declared}"
+    f.write_bytes(data)
+    refused = _refused(f, declared)
+    assert refused.status is PdfStatus.UNSUPPORTED_CONTENT
+    assert refused.code == "DOCUMENT_UNSUPPORTED_CONTENT" and refused.http_status == 422
+    assert document_processor.extract_text(str(f))["text"] == ""
+    assert ai_engine._try_extract_text(str(f)) == ""
+    with pytest.raises(DocumentExtractionError) as exc:
+        doc_extract.extract_text(data, f"legacy.{declared}")
+    assert exc.value.status is PdfStatus.UNSUPPORTED_CONTENT
+    # UTF-8 of the same text is read as before.
+    g = tmp_path / f"utf8.{declared}"
+    g.write_bytes(CP1252_SAMPLES[name].encode("utf-8"))
+    as_utf8 = _run(document_extractor.extract_text(str(g), declared))
+    assert as_utf8 == CP1252_SAMPLES[name] if declared == "txt" else CP1252_SAMPLES[name].split()[0] in as_utf8
+    assert provider == []
+
+
+@pytest.mark.usefixtures("cp1252_on")
 def test_windows_1252_kill_switch(tmp_path, monkeypatch):
     text = CP1252_SAMPLES["french"]
     f = tmp_path / "legacy.txt"
@@ -1369,7 +1408,9 @@ def test_http_oversize_file_is_refused_at_upload_with_the_processing_answer(
     body = response.json()
     assert response.status_code == 413, response.text
     assert body["code"] == "DOCUMENT_LIMIT_EXCEEDED"
-    assert body["error"] == pdf_text.USER_MESSAGES[PdfStatus.LIMIT_EXCEEDED]
+    assert body["error"] == (pdf_text.USER_MESSAGES[PdfStatus.LIMIT_EXCEEDED] if group == "pdf"
+                             else pdf_text.FILE_LIMIT_MESSAGE)
+    assert ("PDF" in body["error"]) is (group == "pdf")
     assert (body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
         "file_size", len(data) - 1, "bytes", group)
     assert "retry_after_seconds" not in body and "document_id" not in body
@@ -1769,6 +1810,7 @@ def test_text_and_csv_reads_do_not_block_the_event_loop(tmp_path, monkeypatch, d
     assert ticks >= 10                                            # the loop kept serving during the 0.6 s read
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_large_legacy_text_read_leaves_the_loop_responsive(tmp_path):
     """A real multi-megabyte Windows-1252 file: the per-byte checks run in a
     worker thread, so the loop is never held for the length of the read."""
@@ -2099,7 +2141,7 @@ def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
         r"[\x80-\xff]{5,}",
         r"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}",
         r"^[a-z0-9_]{1,64}$",
-        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2",   # fixed-length alternatives
+        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2[\x80-\x8b][\x80-\xbf]|\xef\xbb\xbf",   # fixed-length alternatives
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
     ])
@@ -2136,6 +2178,7 @@ GENUINE_CP1252_EDGE_CASES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(MIXED_OR_DAMAGED_UTF8))
 @pytest.mark.parametrize("declared", ["txt", "csv"])
 def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, declared):
@@ -2149,12 +2192,14 @@ def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, decla
         doc_extract.extract_text(data, f"mixed.{declared}")
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(GENUINE_CP1252_EDGE_CASES))
 def test_genuine_windows_1252_that_resembles_utf8_is_still_read(name):
     text = GENUINE_CP1252_EDGE_CASES[name]
     assert pdf_text.decode_text_detailed(text.encode("cp1252")) == (text, "cp1252")
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is_not_the_rule():
     """Every accented Windows-1252 letter from 0xC2 to 0xF4 is also a UTF-8
     lead byte, and in real text it is followed by ASCII. "A lead byte followed
@@ -2170,6 +2215,7 @@ def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is
     assert refused_by_literal_rule == len(CP1252_SAMPLES) == 6
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_known_limit_a_cut_off_character_at_the_start_of_a_word_cannot_be_told_from_real_text():
     """0xC3 followed by ASCII at the start of a word is, byte for byte, the
     Portuguese capital A-tilde. It is read; this test records that on purpose."""
@@ -2296,3 +2342,114 @@ def test_routes_answer_user_busy_as_a_typed_error_not_as_empty_text():
         for block in re.findall(r"await extract_text\(.*?except Exception as e:", src, flags=re.S):
             assert "except DocumentExtractionError as e:" in block
             assert "return extraction_error_response(e, document_id=doc.id)" in block
+
+
+# ── more UTF-8 shapes that refuse the Windows-1252 reading ──────────────────
+
+_MORE_UTF8_SHAPES = {
+    "byte_order_mark_mid_file": b"\xef\xbb\xbf",
+    "right_arrow": "\u2192".encode("utf-8"),
+    "thin_space": "\u2009".encode("utf-8"),
+    "not_equal": "\u2260".encode("utf-8"),
+    "left_arrow": "\u2190".encode("utf-8"),
+    "bullet": "\u2022".encode("utf-8"),
+    "euro": "\u20ac".encode("utf-8"),
+    "trade_mark": "\u2122".encode("utf-8"),
+}
+
+
+@pytest.mark.usefixtures("cp1252_on")
+@pytest.mark.parametrize("name", sorted(_MORE_UTF8_SHAPES))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_utf8_marks_and_symbols_inside_legacy_text_refuse_the_windows_1252_reading(tmp_path, name, declared):
+    legacy = CP1252_SAMPLES["french"].encode("cp1252")
+    shape = _MORE_UTF8_SHAPES[name]
+    assert shape[0] in (0xE2, 0xEF) and len(shape) == 3
+    data = legacy * 20 + b" word " + shape + b" word " + legacy * 20
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")
+    assert pdf_text._cp1252_text(data, declared == "csv") is None
+    f = tmp_path / f"mixed.{declared}"
+    f.write_bytes(data)
+    assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
+    # The legacy text alone is still read with the setting on.
+    assert pdf_text._cp1252_text(legacy * 40, False) is not None
+
+
+# ── the bytes helper used by the resume / proposal routers ──────────────────
+
+def test_docx_bytes_helper_refuses_an_archive_that_expands_past_the_limit(tmp_path, monkeypatch):
+    docx = pytest.importorskip("docx")
+
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1_000_000, raising=False)
+    bomb = _zip_with(tmp_path / "big.docx", [(f"word/part{i}.xml", b"\0" * 1_000_000) for i in range(5)]).read_bytes()
+    assert len(bomb) < 50_000
+
+    def _reader(*args, **kwargs):
+        raise AssertionError("the reader must not open an archive that is over the limit")
+
+    monkeypatch.setattr(docx, "Document", _reader)
+    for call in (lambda: doc_extract.extract_text_from_docx(bomb), lambda: doc_extract.extract_text(bomb, "CV.docx")):
+        with pytest.raises(DocumentExtractionError) as exc:
+            call()
+        assert (exc.value.status, exc.value.limit, exc.value.http_status, exc.value.group) == (
+            PdfStatus.LIMIT_EXCEEDED, "expanded_size", 413, "office")
+    # Over the upload size itself.
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1000, raising=False)
+    with pytest.raises(DocumentExtractionError) as exc:
+        doc_extract.extract_text_from_docx(bomb)
+    assert exc.value.limit == "file_size"
+
+
+def test_docx_bytes_helper_still_reads_an_ordinary_document():
+    docx = pytest.importorskip("docx")
+
+    document = docx.Document()
+    document.add_paragraph("A synthetic paragraph for the bytes helper.")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    pdf_text.check_office_archive_bytes(buffer.getvalue())         # no error
+    pdf_text.check_office_archive_bytes(b"\xd0\xcf\x11\xe0 not a zip")  # left to the reader
+    assert "synthetic paragraph" in doc_extract.extract_text_from_docx(buffer.getvalue())
+
+
+def test_doc_extract_docx_callers_are_synchronous_so_the_check_is_in_the_helper():
+    """The routers that use this helper call it directly from their handlers
+    and are not mounted in app.main; the bound is applied inside the helper."""
+    main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    src = (ROOT / "app" / "services" / "doc_extract.py").read_text(encoding="utf-8")
+    body = src.split("def extract_text_from_docx", 1)[1].split("\ndef ", 1)[0]
+    assert body.index("check_office_archive_bytes(file_bytes)") < body.index("Document(io.BytesIO(file_bytes))")
+    for router in ("ai_analysis", "ats", "ats_agent", "proposal_library", "staffing"):
+        assert f"routers.{router}" not in main_src and f"routers import {router}" not in main_src
+
+
+# ── a size refusal names the right kind of file ─────────────────────────────
+
+@pytest.mark.parametrize("limit, group, says_pdf", [
+    ("expanded_size", "office", False), ("file_size", "office", False), ("file_size", "text", False),
+    ("file_size", "image", False), ("file_size", "other", False), ("file_size", None, False),
+    ("file_size", "pdf", True), ("pages", "pdf", True), ("pages", None, True), ("time", None, True),
+    ("memory", None, True), ("parser", None, True), (None, None, True),
+])
+def test_limit_message_says_pdf_only_for_a_pdf(limit, group, says_pdf):
+    error = DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, limit, group=group)
+    assert error.user_message and error.http_status == 413
+    assert ("PDF" in error.user_message) is says_pdf
+    assert (error.user_message == pdf_text.FILE_LIMIT_MESSAGE) is (not says_pdf)
+    assert error.user_message == pdf_text.user_message(PdfStatus.LIMIT_EXCEEDED, limit, group)
+
+
+def test_other_messages_do_not_depend_on_the_group():
+    for status in PdfStatus:
+        if status in (PdfStatus.LIMIT_EXCEEDED, PdfStatus.TEXT_EXTRACTED):
+            continue
+        assert pdf_text.user_message(status, None, "office") == pdf_text.user_message(status) != ""
+
+
+def test_http_office_size_refusal_does_not_call_the_file_a_pdf(http2, tmp_path, monkeypatch):
+    data = _zip_with(tmp_path / "big.docx", [(f"word/p{i}.xml", b"\0" * 300_000) for i in range(5)]).read_bytes()
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 200_000, raising=False)
+    response = _post(http2, "big.docx", data)
+    assert response.status_code == 413, response.text
+    assert "PDF" not in response.json()["error"] and response.json()["error"] == pdf_text.FILE_LIMIT_MESSAGE
