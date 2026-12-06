@@ -36,6 +36,21 @@ on:
           - 'false'
           - 'true'
         default: 'false'
+      # ---- Production-only inputs (ignored for dev) -----------------------
+      # The `production` environment's required reviewer is the human gate.
+      # These bind that approval to ONE immutable candidate and record it.
+      release_sha:
+        description: 'PRODUCTION ONLY: full 40-char commit SHA of the candidate; image_tag must be its prefix and it must be on main'
+        required: false
+        type: string
+      dev_validation_ref:
+        description: 'PRODUCTION ONLY: link or issue reference to the recorded DEV validation of this exact SHA'
+        required: false
+        type: string
+      expected_schema_head:
+        description: 'PRODUCTION ONLY: the Alembic head of the candidate. The operator attests the Production database is ALREADY at this revision (applied separately through the reviewed migration path); this release never migrates Production.'
+        required: false
+        type: string
 
   workflow_call:
     inputs:
@@ -268,6 +283,87 @@ jobs:
   # A digest rather than a tag because a tag can be moved. The thing validated
   # in DEV and the thing promoted to PROD must be provably the same bytes.
   # ───────────────────────────────────────────────────────────────────────────
+
+  # Fail-closed Production preflight. Read-only: no Azure login, no database, no
+  # secrets. It runs in parallel with deploy-dev (so a refused request is visible
+  # early) and deploy-prod cannot start unless it succeeded.
+  prod-preflight:
+    runs-on: ubuntu-latest
+    if: inputs.environment == 'production'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Validate the Production release request
+        env:
+          # caller-supplied values go through env:, never spliced into script text.
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          IMAGE_TAG_IN: ${{ inputs.image_tag }}
+          DEV_REF: ${{ inputs.dev_validation_ref }}
+          SCHEMA_HEAD_IN: ${{ inputs.expected_schema_head }}
+          RUN_MIGRATIONS_IN: ${{ inputs.run_migrations }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$RUN_REF" = "refs/heads/main" ] || fail "Production releases dispatch from main only (got $RUN_REF)"
+          printf '%s' "$RELEASE_SHA" | grep -Eq '^[0-9a-f]{40}$' || fail "release_sha must be a full 40-character lowercase commit SHA"
+          printf '%s' "$IMAGE_TAG_IN" | grep -Eq '^[0-9a-f]{7,40}$' || fail "image_tag must be a 7-40 character lowercase commit SHA prefix"
+          case "$RELEASE_SHA" in "$IMAGE_TAG_IN"*) ;; *) fail "image_tag ($IMAGE_TAG_IN) is not a prefix of release_sha ($RELEASE_SHA)";; esac
+          git cat-file -e "${RELEASE_SHA}^{commit}" || fail "release_sha is not a commit in this repository"
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main || fail "release_sha is not on main"
+          [ -n "$DEV_REF" ] || fail "dev_validation_ref is required (where DEV validation of this SHA is recorded)"
+          # A Production release never migrates anything. run_migrations would migrate DEV
+          # inside this run, which is the wrong place to learn a migration fails.
+          [ "$RUN_MIGRATIONS_IN" = "false" ] || fail "run_migrations must be 'false' for a Production release; Production schema is changed only by the reviewed migration workflow, separately"
+          echo "request shape verified"
+
+      - name: Schema-compatibility gate (candidate Alembic head must equal the attested Production schema)
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          SCHEMA_HEAD_IN: ${{ inputs.expected_schema_head }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$RELEASE_SHA"
+          # Pure-source computation (no alembic install, no database): the single
+          # head of the revision graph at the candidate commit.
+          HEAD_AT_SHA=$(python3 - <<'PY'
+          import ast, glob
+          revs, downs = {}, set()
+          for f in glob.glob("alembic/versions/*.py"):
+              tree = ast.parse(open(f, encoding="utf-8").read())
+              rev = down = None
+              for n in tree.body:
+                  t = None
+                  if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                      t, v = n.targets[0].id, n.value
+                  elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+                      t, v = n.target.id, n.value
+                  if t == "revision": rev = ast.literal_eval(v)
+                  elif t == "down_revision": down = ast.literal_eval(v)
+              if rev is None:
+                  raise SystemExit(f"no revision in {f}")
+              revs[rev] = down
+              for d in ([down] if isinstance(down, str) else list(down or [])):
+                  downs.add(d)
+          heads = sorted(r for r in revs if r not in downs)
+          if len(heads) != 1:
+              raise SystemExit(f"candidate has {len(heads)} Alembic heads: {heads}")
+          print(heads[0])
+          PY
+          )
+          echo "candidate Alembic head: $HEAD_AT_SHA"
+          if [ "$HEAD_AT_SHA" != "$SCHEMA_HEAD_IN" ]; then
+            echo "::error::expected_schema_head ($SCHEMA_HEAD_IN) is not the candidate's Alembic head ($HEAD_AT_SHA)"
+            exit 1
+          fi
+          echo "head matches the attested Production schema revision. NOTE: this is an operator attestation checked against source, not a read of the Production database."
 
   deploy-dev:
     needs: build-and-test
@@ -515,7 +611,7 @@ jobs:
           exit 1
 
   deploy-prod:
-    needs: deploy-dev
+    needs: [deploy-dev, prod-preflight]
     runs-on: ubuntu-latest
     environment: production
     # PROD requires its OWN authorisation. A dispatch selecting 'dev' can never
@@ -621,6 +717,51 @@ jobs:
             sleep 15
           done
           test "$STREAK" -ge 3 || { echo "PROD did not become healthy (last: $CODE)"; exit 1; }
+
+      - name: Verify the running build is the candidate (else roll back)
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          # Healthy is not enough: the process answering must report the candidate commit.
+          # An image that does not expose git_sha fails closed (and is rolled back).
+          LIVE=$(curl -s -m 20 "https://${PROD_HOSTNAME}/health" | python3 -c "import sys,json;print(json.load(sys.stdin).get('git_sha') or '')")
+          echo "PROD reports git_sha: ${LIVE:-<none>}"
+          [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
+
+      - name: Write the release manifest
+        if: always() && steps.capture.outputs.previous_image != ''
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          IMAGE_TAG_IN: ${{ inputs.image_tag }}
+          DEV_REF: ${{ inputs.dev_validation_ref }}
+          SCHEMA_HEAD_IN: ${{ inputs.expected_schema_head }}
+          DEV_DIGEST: ${{ needs.deploy-dev.outputs.deployed_digest }}
+          PROD_DIGEST: ${{ steps.promote.outputs.digest }}
+          PREV_IMAGE: ${{ steps.capture.outputs.previous_image }}
+          RUN_ID: ${{ github.run_id }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          python3 - <<'PY' > release-manifest.json
+          import json, os
+          e = os.environ
+          print(json.dumps({
+              "kind": "backend-production-release",
+              "release_sha": e["RELEASE_SHA"], "image_tag": e["IMAGE_TAG_IN"],
+              "dev_validation_ref": e["DEV_REF"], "attested_schema_head": e["SCHEMA_HEAD_IN"],
+              "dev_digest": e["DEV_DIGEST"], "prod_digest": e["PROD_DIGEST"],
+              "rollback_point": e["PREV_IMAGE"], "run_id": e["RUN_ID"], "dispatched_by": e["ACTOR"],
+              "migrations_executed_by_this_release": False,
+          }, indent=2))
+          PY
+          cat release-manifest.json
+      - name: Upload the release manifest
+        if: always() && steps.capture.outputs.previous_image != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backend-prod-release-manifest-${{ github.run_id }}
+          path: release-manifest.json
+          retention-days: 90
 
       - name: Roll back PROD if the release did not come up
         if: failure() && steps.capture.outputs.previous_image != ''
