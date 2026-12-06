@@ -173,6 +173,24 @@ def harness(stopped, bulletin_state, monkeypatch):
     async def _alert(subject, body, *, reason_key=""):
         h.alerts.append((subject, body, reason_key))
 
+    # The cross-process guard (advisory lock, delivery claim) needs a database
+    # and is tested in test_bulletin_scheduler_single_run_2026_12_06.py. Here it
+    # is replaced by one that always lets the run through, so these tests keep
+    # to retry, backoff, alerting and the catch-up decision.
+    async def _lock(_key):
+        h.locks.append(_key)
+        return object()
+
+    async def _unlock(_conn, _key):
+        h.unlocks.append(_key)
+
+    async def _not_done(agency_id, day, *, include_briefings):
+        return False
+
+    h.locks, h.unlocks = [], []
+    monkeypatch.setattr(scheduler, "_try_lock", _lock)
+    monkeypatch.setattr(scheduler, "_unlock", _unlock)
+    monkeypatch.setattr(scheduler, "_scheduled_delivery_done", _not_done)
     monkeypatch.setattr(engine, "run_daily_cycle", _cycle)
     monkeypatch.setattr(scheduler.asyncio, "sleep", _sleep)
     monkeypatch.setattr(scheduler, "send_alert", _alert)
@@ -206,7 +224,6 @@ async def test_a_failed_attempt_is_retried_after_the_backoff(harness):
     (RuntimeError("boom"), "RuntimeError: boom"),
     ({"error": "store unavailable"}, "store unavailable"),
     ({"in_briefing": 0, "status": "delivered"}, "briefing produced 0 articles"),
-    ({"in_briefing": 4, "status": "error", "delivery": {"error": "smtp"}}, "delivery failed"),
 ])
 async def test_three_failures_alert_once_and_report_the_last_error(harness, outcome, expected):
     harness.results = [outcome, outcome, outcome]
@@ -219,6 +236,21 @@ async def test_three_failures_alert_once_and_report_the_last_error(harness, outc
     assert "FAILED" in subject and "weekday delivery" in subject
     assert expected in body and "NOT delivered" in body
     assert key == "weekday delivery:fcc"
+
+
+async def test_a_failed_send_alerts_once_and_is_not_regenerated(harness):
+    """The briefing exists; only the e-mail failed. One alert naming the manual
+    send route, no second cycle."""
+    harness.results = [{"in_briefing": 4, "status": "delivered", "briefing_id": "fcc_x",
+                        "delivery": {"status": "error", "error": "smtp refused"}}]
+    result = await _run()
+    assert result["briefing_id"] == "fcc_x"
+    assert len(harness.calls) == 1 and harness.sleeps == []
+    assert len(harness.alerts) == 1
+    subject, body, key = harness.alerts[0]
+    assert "NOT e-mailed" in subject and key == "send-failed:fcc"
+    assert "/api/v1/bulletin/send/fcc/fcc_x" in body and "smtp refused" in body
+    assert "@" not in body, "no address in an alert body"
 
 
 async def test_a_delivery_error_is_not_a_failure_for_a_preview_run(harness):
@@ -246,6 +278,14 @@ async def test_the_three_entry_points_use_the_agreed_windows(harness):
     await scheduler.run_weekend_collection("fcc")
     assert [(c["auto_deliver"], c["lookback_hours"]) for c in harness.calls] == [
         (True, 24), (True, 72), (False, 48)]
+    # A delivering run carries today's Eastern date as its slot and, being the
+    # scheduled fire, sends even if the claim cannot be asked for. The preview
+    # sends nothing, so it carries neither.
+    today = scheduler.et_date(scheduler.datetime.now(scheduler.ET)).isoformat()
+    assert [c.get("scheduled_slot") for c in harness.calls] == [today, today, None]
+    assert [c.get("send_if_claim_unavailable") for c in harness.calls] == [True, True, None]
+    assert harness.locks == harness.unlocks and len(harness.locks) == 3
+    assert len(set(harness.locks)) == 2, "weekday and Monday share the delivery lock"
 
 
 async def test_one_agency_failing_does_not_stop_the_others(harness, monkeypatch):
@@ -316,6 +356,9 @@ def test_what_should_have_been_delivered_today(day, expected):
     assert scheduler._todays_delivery_plan(day) == expected
 
 
+TODAY_0001_ET = "2026-12-08T05:01:00+00:00"       # 00:01 ET on the fake clock's day
+
+
 class _Clock(datetime):
     fixed = datetime(2026, 12, 8, 9, 30)
 
@@ -342,7 +385,8 @@ async def test_watchdog_does_nothing_once_todays_briefing_exists(harness, clock)
     engine = harness.engine
     for agency in engine.list_agencies():
         bid = f"{agency.agency_id}_20261208_000100"
-        engine._briefings[bid] = make_briefing(engine, bid, [], agency_id=agency.agency_id)
+        engine._briefings[bid] = make_briefing(engine, bid, [], agency_id=agency.agency_id,
+                                               generated_at=TODAY_0001_ET)
     await scheduler.ensure_todays_briefing(source="watchdog")
     await scheduler.ensure_todays_briefing(source="watchdog")
     assert harness.calls == []
@@ -353,9 +397,11 @@ async def test_watchdog_heals_only_the_agency_that_is_missing(harness, clock):
     for agency in engine.list_agencies():
         if agency.agency_id != "synth_other":
             bid = f"{agency.agency_id}_20261208_000100"
-            engine._briefings[bid] = make_briefing(engine, bid, [], agency_id=agency.agency_id)
+            engine._briefings[bid] = make_briefing(engine, bid, [], agency_id=agency.agency_id,
+                                                   generated_at=TODAY_0001_ET)
     await scheduler.ensure_todays_briefing(source="watchdog")
     assert [c["agency_id"] for c in harness.calls] == ["synth_other"]
+    assert harness.calls[0]["send_if_claim_unavailable"] is False, "catch-up holds the e-mail"
 
 
 async def test_watchdog_uses_the_weekend_rollup_window_on_monday(harness, clock, monkeypatch):

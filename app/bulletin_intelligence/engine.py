@@ -3753,8 +3753,21 @@ async def _ingest_broadcast_tv_articles(agency: AgencyConfig, lookback_hours: in
 async def run_daily_cycle(
     agency_id: str,
     auto_deliver: bool = False,
-    lookback_hours: int = 24
+    lookback_hours: int = 24,
+    *,
+    scheduled_slot: Optional[str] = None,
+    send_if_claim_unavailable: bool = False,
 ) -> Dict[str, Any]:
+    """Collect, build and (optionally) e-mail one briefing.
+
+    `scheduled_slot` is passed only by the scheduler: the Eastern date
+    (YYYY-MM-DD) this delivery belongs to. With it, the e-mail is sent only by
+    the one caller that wins the delivery claim for that agency and date, so a
+    second scheduler cannot send a second bulletin. Operator calls leave it
+    unset and are never gated. `send_if_claim_unavailable` says what to do when
+    the claim cannot be asked for at all (database unreachable): send anyway, or
+    hold the e-mail.
+    """
     agency = get_agency(agency_id)
     if not agency:
         return {"error": f"Agency {agency_id} not registered"}
@@ -3772,7 +3785,20 @@ async def run_daily_cycle(
             "message": "A collection cycle is already in progress for this agency. Please wait for it to finish.",
         }
     _running_cycles[agency_id] = now_ts
+    # Released in `finally`. It used to be released only on the success path, so
+    # a cycle that raised left the guard set for CYCLE_LOCK_TTL; the scheduler's
+    # retry 90 s later was then answered "already_running", which it reads as
+    # success, and the failed morning ended with no retry and no alert.
+    try:
+        return await _run_daily_cycle(agency, agency_id, auto_deliver, lookback_hours,
+                                      now_ts, scheduled_slot, send_if_claim_unavailable)
+    finally:
+        _running_cycles.pop(agency_id, None)
 
+
+async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_hours: int,
+                           now_ts: float, scheduled_slot: Optional[str],
+                           send_if_claim_unavailable: bool) -> Dict[str, Any]:
     briefing_date = _us_date(datetime.now())
     briefing_id = f"{agency_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     # Phase 1: tag this task's Claude calls with the run id so cost rows attribute to
@@ -4181,13 +4207,11 @@ async def run_daily_cycle(
     # send_briefing_email / POST /send). auto_deliver still exists for the
     # scheduler and also emails the briefing, but an email failure NEVER makes the
     # briefing unavailable — it stays live regardless.
-    delivery = {}
-    delivered_at = ""
-    if auto_deliver:
-        delivery = await deliver_briefing(agency, html, briefing_date)
-        if delivery.get("status") in ("delivered", "dry_run"):
-            delivered_at = _now()
-
+    #
+    # ORDER (2026-12-06): the briefing is saved BEFORE the e-mail goes out. It
+    # used to be saved after, so a process stopped between the two had sent a
+    # bulletin that no later process could see - and the start-up catch-up sent
+    # it again.
     status = "delivered"
     briefing = Briefing(
         briefing_id=briefing_id,
@@ -4198,7 +4222,7 @@ async def run_daily_cycle(
         article_count=article_count,
         topic_counts=topic_counts,
         generated_at=_now(),
-        delivered_at=delivered_at,
+        delivered_at="",
         delivery_recipients=len(agency.distribution_list),
         docx_b64=docx_b64,
     )
@@ -4211,6 +4235,18 @@ async def run_daily_cycle(
         await bulletin_store.save_briefing(asdict(briefing))
     except Exception as e:
         logger.warning(f"Persist after daily cycle failed: {e}")
+
+    delivery = {}
+    if auto_deliver:
+        delivery = await _deliver_once(agency, briefing, html, briefing_date,
+                                       scheduled_slot, send_if_claim_unavailable)
+        if delivery.get("status") in ("delivered", "dry_run"):
+            briefing.delivered_at = _now()
+            try:
+                from app.bulletin_intelligence import bulletin_store
+                await bulletin_store.save_briefing(asdict(briefing))
+            except Exception as e:
+                logger.warning(f"Persist after delivery failed: {e}")
 
     # ── Editor audit (REPORTING ONLY): after the bulletin is finalized, render the
     #    collect / remove-with-reason / high-priority / coverage-gap / editorial-queue
@@ -4248,9 +4284,7 @@ async def run_daily_cycle(
     except Exception:
         pass
 
-    # Release the cost guard so a fresh cycle can run once this one is done.
-    _running_cycles.pop(agency_id, None)
-
+    # The cost guard is released by run_daily_cycle's `finally`.
     return {
         "agency_id": agency_id,
         "briefing_id": briefing_id,
@@ -4266,6 +4300,61 @@ async def run_daily_cycle(
         "preview_url": _briefing_preview_url(briefing_id),
         "message": f"Briefing LIVE now — view at {_briefing_preview_url(briefing_id)}"
     }
+
+
+async def _deliver_once(agency, briefing, html: str, briefing_date: str,
+                        scheduled_slot: Optional[str],
+                        send_if_claim_unavailable: bool) -> Dict[str, Any]:
+    """E-mail a freshly built briefing, at most once per scheduled slot.
+
+    Without a slot (an operator's run) this is deliver_briefing, unchanged.
+    With one, the send happens only if this caller wins the claim for the
+    agency and Eastern date. The result's "status" is then one of the
+    deliver_briefing values, or:
+      skipped_empty              nothing to send; the claim is not used up
+      skipped_duplicate          another scheduler already claimed today
+      skipped_claim_unavailable  the claim could not be asked for, and the
+                                 caller chose to hold the e-mail
+    """
+    if not scheduled_slot:
+        return await deliver_briefing(agency, html, briefing_date)
+
+    from app.bulletin_intelligence import bulletin_store
+    agency_id, briefing_id = briefing.agency_id, briefing.briefing_id
+
+    if (briefing.article_count or 0) < 1:
+        # An empty bulletin is not the day's delivery. Sending it would also use
+        # up the claim, and the retry that finds articles could then not send.
+        logger.warning(f"Scheduled delivery {scheduled_slot}/{agency_id}: briefing "
+                       f"{briefing_id} has no articles - not sent")
+        return {"status": "skipped_empty", "scheduled_slot": scheduled_slot}
+
+    claim = "claimed"
+    try:
+        if not await bulletin_store.claim_scheduled_delivery(
+                agency_id, scheduled_slot, briefing_id):
+            logger.warning(f"Scheduled delivery {scheduled_slot}/{agency_id} is already "
+                           f"claimed - briefing {briefing_id} is live but not e-mailed")
+            return {"status": "skipped_duplicate", "scheduled_slot": scheduled_slot}
+    except bulletin_store.StoreUnavailable as e:
+        claim = "unavailable"
+        logger.error(f"Scheduled delivery {scheduled_slot}/{agency_id}: claim unavailable "
+                     f"({e}); send_if_claim_unavailable={send_if_claim_unavailable}")
+        if not send_if_claim_unavailable:
+            return {"status": "skipped_claim_unavailable", "scheduled_slot": scheduled_slot,
+                    "claim": claim}
+
+    try:
+        delivery = await deliver_briefing(agency, html, briefing_date)
+    except Exception as e:  # deliver_briefing reports errors itself; belt and braces
+        delivery = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+    await bulletin_store.finish_scheduled_delivery(
+        agency_id, scheduled_slot, briefing_id, str(delivery.get("status") or "error"),
+        recipients=delivery.get("recipients") or 0,
+        recipient_source=str(delivery.get("recipient_source") or ""))
+    delivery["scheduled_slot"] = scheduled_slot
+    delivery["claim"] = claim
+    return delivery
 
 
 async def approve_and_deliver(briefing_id: str) -> Dict[str, Any]:

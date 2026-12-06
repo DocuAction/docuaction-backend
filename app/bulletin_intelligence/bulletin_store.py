@@ -21,7 +21,7 @@ Design notes:
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 
@@ -820,3 +820,234 @@ async def load_source_registry() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.warning(f"load_source_registry failed: {e}")
         return []
+
+
+# ── Scheduled-delivery single-run guard (2026-12-06) ─────────────────────────
+# The Bulletin scheduler lives inside the API process, so two containers (an
+# image swap, a rollback) or two worker processes each have one, and the guards
+# they used to rely on were process memory. These functions put the decision in
+# the database, with no schema change:
+#
+#   * a session-level advisory lock, so only one process works on a given
+#     agency and Eastern date at a time (a cost guard: one generation);
+#   * a claim row in the existing bulletin_delivery_log table, keyed by its
+#     primary key, so at most one scheduled e-mail goes out per agency per
+#     Eastern date (the correctness guarantee);
+#   * read-backs of that claim and of the stored briefings, so "already done
+#     today" no longer depends on what one process happens to remember.
+#
+# None of them consult `_enabled`. That flag records whether init_store() worked
+# in THIS process; the question here is whether the database answers NOW. Every
+# function raises StoreUnavailable when it does not, and the caller decides what
+# that means. Nothing here writes a recipient address.
+
+class StoreUnavailable(Exception):
+    """The database could not answer a single-run question."""
+
+
+def scheduled_claim_id(agency_id: str, slot: str) -> str:
+    """Primary key of the claim row. `slot` is the Eastern date, YYYY-MM-DD."""
+    return f"scheduled:{agency_id}:{slot}"
+
+
+async def acquire_run_lock(key: int):
+    """Take the advisory lock `key` without waiting.
+
+    Returns the connection that holds it (keep it, and pass it to
+    release_run_lock), or None when another session holds the lock. The lock
+    belongs to the connection, so it is released by PostgreSQL if this process
+    dies. Raises StoreUnavailable when the database cannot be asked.
+    """
+    from app.core.database import engine
+
+    conn = None
+    try:
+        conn = await engine.connect()
+        got = (await conn.execute(
+            text("SELECT pg_try_advisory_lock(CAST(:k AS bigint))"), {"k": key})).scalar()
+        # End the implicit transaction: the lock is session-level and survives,
+        # and the connection then sits idle rather than idle-in-transaction.
+        await conn.commit()
+        if got:
+            return conn
+        await conn.close()
+        return None
+    except BaseException as e:
+        # BaseException, not Exception: a task cancelled while it waits here
+        # (CancelledError) must not leave a connection that may hold the lock in
+        # the pool. Returning a connection to the pool does not drop a session
+        # lock; discarding the connection does.
+        if conn is not None:
+            try:
+                await conn.invalidate()
+            except BaseException:
+                pass
+        if isinstance(e, Exception):
+            raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+        raise
+
+
+async def release_run_lock(conn, key: int) -> None:
+    """Release on the SAME connection that acquired it.
+
+    Never raises an ordinary error. If the unlock cannot be confirmed the
+    connection is discarded, not returned to the pool: closing it is what makes
+    PostgreSQL drop the lock. A cancellation (or any other BaseException) while
+    unlocking discards the connection the same way and is then re-raised.
+    """
+    if conn is None:
+        return
+    confirmed = False
+    try:
+        released = (await conn.execute(
+            text("SELECT pg_advisory_unlock(CAST(:k AS bigint))"), {"k": key})).scalar()
+        await conn.commit()
+        confirmed = bool(released)
+    except Exception as e:
+        logger.warning(f"run lock release failed; discarding the connection: {e}")
+    finally:
+        # Runs for a normal return, an error and a cancellation alike. Only a
+        # confirmed unlock lets the connection go back to the pool.
+        if not confirmed:
+            try:
+                await conn.invalidate()
+            except BaseException:
+                pass
+        try:
+            await conn.close()
+        except BaseException:
+            pass
+
+
+async def claim_scheduled_delivery(agency_id: str, slot: str, briefing_id: str) -> bool:
+    """Claim today's scheduled e-mail. True for exactly one caller per slot.
+
+    One short transaction, committed before any send. The claim stays whatever
+    happens next: a send that fails or cannot be confirmed is not repeated by the
+    scheduler (a timeout cannot be told from an accepted send).
+    """
+    try:
+        async with async_session_maker() as s:
+            won = (await s.execute(
+                text(
+                    "INSERT INTO bulletin_delivery_log "
+                    "(id, briefing_id, agency_id, sent_by, sent_at, result) "
+                    "VALUES (:id, :bid, :aid, 'scheduler', :ts, 'started') "
+                    "ON CONFLICT (id) DO NOTHING RETURNING id"),
+                {"id": scheduled_claim_id(agency_id, slot), "bid": briefing_id,
+                 "aid": agency_id, "ts": datetime.now(timezone.utc).isoformat()},
+            )).scalar()
+            await s.commit()
+        return bool(won)
+    except Exception as e:
+        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+
+
+async def finish_scheduled_delivery(agency_id: str, slot: str, briefing_id: str,
+                                    result: str, recipients: int = 0,
+                                    recipient_source: str = "") -> bool:
+    """Record how the claimed send ended. Best-effort; never raises.
+
+    Written as an upsert so that a send made while the claim could not be taken
+    (database unreachable a moment earlier) still leaves a row, and a later
+    restart sees that today's bulletin went out.
+    """
+    try:
+        async with async_session_maker() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO bulletin_delivery_log "
+                    "(id, briefing_id, agency_id, sent_by, sent_at, result, recipients_json) "
+                    "VALUES (:id, :bid, :aid, 'scheduler', :ts, :result, :rcpt) "
+                    "ON CONFLICT (id) DO UPDATE SET result = EXCLUDED.result, "
+                    "sent_at = EXCLUDED.sent_at, recipients_json = EXCLUDED.recipients_json"),
+                {"id": scheduled_claim_id(agency_id, slot), "bid": briefing_id,
+                 "aid": agency_id, "ts": datetime.now(timezone.utc).isoformat(),
+                 "result": result,
+                 # A count and where the list came from. Never the addresses.
+                 "rcpt": json.dumps({"count": int(recipients or 0),
+                                     "source": recipient_source or ""})},
+            )
+            await s.commit()
+        return True
+    except Exception as e:
+        logger.warning(f"finish_scheduled_delivery failed: {e}")
+        return False
+
+
+async def scheduled_delivery_claim(agency_id: str, slot: str) -> Optional[Dict[str, Any]]:
+    """The claim row for that agency and Eastern date, or None."""
+    try:
+        async with async_session_maker() as s:
+            row = (await s.execute(
+                text("SELECT id, briefing_id, sent_at, result FROM bulletin_delivery_log "
+                     "WHERE id = :id"),
+                {"id": scheduled_claim_id(agency_id, slot)})).mappings().first()
+        return dict(row) if row else None
+    except Exception as e:
+        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+
+
+async def briefing_generated_between(agency_id: str, start_utc: datetime,
+                                     end_utc: datetime) -> bool:
+    """Whether a stored briefing for the agency was generated in [start, end).
+
+    `generated_at` is a UTC ISO string inside the row; it is parsed, not
+    compared as text, so the answer does not depend on how it was formatted.
+    """
+    try:
+        async with async_session_maker() as s:
+            rows = (await s.execute(
+                text("SELECT generated_at FROM bulletin_briefings WHERE agency_id = :aid"),
+                {"aid": agency_id})).fetchall()
+    except Exception as e:
+        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+    for (value,) in rows:
+        try:
+            at = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if start_utc <= at < end_utc:
+            return True
+    return False
+
+
+async def todays_briefing_deliveries(agency_id: str, start_utc: datetime,
+                                     end_utc: datetime) -> List[Dict[str, Any]]:
+    """The stored briefings generated in [start, end) for the agency, oldest
+    first, as {briefing_id, generated_at, delivered_at}. Read-only.
+
+    Used to notice a delivery that was started and never confirmed. Only the
+    rows of that day are opened; the delivery time lives inside the row's JSON.
+    """
+    try:
+        async with async_session_maker() as s:
+            rows = (await s.execute(
+                text("SELECT briefing_id, generated_at FROM bulletin_briefings "
+                     "WHERE agency_id = :aid"), {"aid": agency_id})).fetchall()
+            found = []
+            for briefing_id, value in rows:
+                try:
+                    at = datetime.fromisoformat(str(value))
+                except (TypeError, ValueError):
+                    continue
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if start_utc <= at < end_utc:
+                    found.append((at, briefing_id))
+            out = []
+            for at, briefing_id in sorted(found):
+                data = (await s.execute(
+                    text("SELECT data FROM bulletin_briefings WHERE briefing_id = :bid"),
+                    {"bid": briefing_id})).scalar()
+                try:
+                    delivered = str((json.loads(data) or {}).get("delivered_at") or "")
+                except (TypeError, ValueError):
+                    delivered = ""
+                out.append({"briefing_id": briefing_id, "generated_at": at,
+                            "delivered_at": delivered})
+        return out
+    except Exception as e:
+        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
