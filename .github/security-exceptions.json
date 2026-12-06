@@ -1,5 +1,5 @@
 {
-  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). An expired or malformed entry fails the job. Adding an entry is an owner decision recorded in the PR that adds it. Bandit findings are suppressed inline, one line and one rule at a time (`# nosec BXXX  # BEX-BXXX-NN: reason`), and every marker must cite a `bandit` entry here: id, rule, path, occurrences (markers in that file), justification, compensating_controls, owner, recorded_on and expires (at most 90 days after recorded_on). The validator fails the job when markers and entries disagree, when a marker is bare, or when an entry expires. Renewing an entry means re-reading the marked statements.",
+  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). Bandit findings are suppressed inline, one line and one rule at a time (`# nosec BXXX  # BEX-BXXX-NN: reason`), and every marker must cite a `bandit` entry here: id, rule, path, occurrences, sites, justification, compensating_controls, owner, recorded_on and expires (at most 90 days after recorded_on). FAIL CLOSED: an entry counts only when approval_status is exactly 'approved', approved_by names a person and approved_on is an ISO date on or after recorded_on; any other state fails the scan (exit 3). Recording an entry is not approving it. Each site carries the SHA-256 fingerprint of the marked statement and of the same-file definitions it interpolates (print the current values with `scanner_exceptions.py fingerprints`); a changed statement fails the scan (exit 2) until it is re-read, the fingerprint updated and the approval renewed. An expired or malformed entry, a bare or uncited marker, or a marker count that differs from the register also fails. The per-entry review record is EXCEPTION_APPROVAL_REGISTER.md in the evidence folder.",
   "pip_audit": [],
   "bandit": [
     {
@@ -9,11 +9,19 @@
       "occurrences": 1,
       "findings_covered": 1,
       "justification": "The statement embeds a digit-arithmetic expression generated at import time by _luhn_sum_sql from the literal column alias 'v' and integer powers of ten. No request or data value takes part in the text; intake ids are bound parameters.",
-      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. A marker silences B608 for its whole statement, so a later edit inside a marked statement is not re-flagged; renewal therefore means re-reading each marked statement, and code review of any change to these lines remains the primary control.",
+      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. Each marked statement is bound to a SHA-256 fingerprint of its source and of every same-file definition it interpolates; any change fails the scan until the statement is re-read and re-approved. The executed text of each statement is also pinned by tests/test_excepted_sql_text_pins_2026_12_06.py.",
       "owner": "CEO / to be assigned",
       "approval_status": "pending owner review",
-      "recorded_on": "2026-12-05",
-      "expires": "2027-03-01"
+      "recorded_on": "2026-12-06",
+      "expires": "2027-03-01",
+      "sites": [
+        {
+          "symbol": "_NPI_INVALID_COUNTS_SQL",
+          "fingerprint": "9a263fb72e6bfb6836c537140216fec69354b64caefd8fb5e093b606741338af"
+        }
+      ],
+      "approved_by": "",
+      "approved_on": ""
     },
     {
       "id": "BEX-B608-14",
@@ -22,11 +30,39 @@
       "occurrences": 6,
       "findings_covered": 6,
       "justification": "Six module-level statements are composed at import time from module constants only: the source CASE templates formatted with literal column names, the literal _DISABLED_ROW_SQL predicate and fixed outcome words. No function argument takes part in the text; the intake id is a bound parameter.",
-      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. A marker silences B608 for its whole statement, so a later edit inside a marked statement is not re-flagged; renewal therefore means re-reading each marked statement, and code review of any change to these lines remains the primary control.",
+      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. Each marked statement is bound to a SHA-256 fingerprint of its source and of every same-file definition it interpolates; any change fails the scan until the statement is re-read and re-approved. The executed text of each statement is also pinned by tests/test_excepted_sql_text_pins_2026_12_06.py.",
       "owner": "CEO / to be assigned",
       "approval_status": "pending owner review",
-      "recorded_on": "2026-12-05",
-      "expires": "2027-03-01"
+      "recorded_on": "2026-12-06",
+      "expires": "2027-03-01",
+      "sites": [
+        {
+          "symbol": "EVIDENCE_ROWS_CTE_SQL",
+          "fingerprint": "43cea3d8d9e5347e3daa0427b906f205716e99e8d74f984ab35e60169bf196a8"
+        },
+        {
+          "symbol": "_COVERAGE_COUNTS_SQL",
+          "fingerprint": "dc665ef4c208a04da162770c651447403f72f29f26472a806fb6cb5c5574316f"
+        },
+        {
+          "symbol": "_SAM_LEG_ROWS_CTE",
+          "fingerprint": "84a3ddf27f30cba8185b809e27d07424d067f49b36e13a3e244feccd9ff1682e"
+        },
+        {
+          "symbol": "_SAM_LEG_COUNTS_SQL",
+          "fingerprint": "07d6de142895965a2674103a836ac3d0235bd6d71fd7f4a3f7929247cb231835"
+        },
+        {
+          "symbol": "_SAM_LEG_ENTITIES_SQL",
+          "fingerprint": "b0c1c2e5e2a5f8d6f880790320ee90a8a1a9c0ddb902bed4c8ccf54b33f2d860"
+        },
+        {
+          "symbol": "_STATE_ROWS_SQL",
+          "fingerprint": "751e3d86f1a74392026ba1092e9e613775119dfa40006429650ec97eda4d5258"
+        }
+      ],
+      "approved_by": "",
+      "approved_on": ""
     },
     {
       "id": "BEX-B108-01",
@@ -38,8 +74,16 @@
       "compensating_controls": "BULLETIN_DB_PATH lets operations place the file on a private volume without a code change; the store holds collected public news metadata only and no credentials or regulated records; the Security Scan validates this entry against its inline marker on every run and fails when it expires.",
       "owner": "CEO / to be assigned",
       "approval_status": "pending owner review",
-      "recorded_on": "2026-12-05",
-      "expires": "2027-03-01"
+      "recorded_on": "2026-12-06",
+      "expires": "2027-03-01",
+      "sites": [
+        {
+          "symbol": "DB_PATH",
+          "fingerprint": "e4726b5485eb7a42ff5b7aa80c3a25b07414b42063f384d0187f8343e82228a7"
+        }
+      ],
+      "approved_by": "",
+      "approved_on": ""
     }
   ]
 }
