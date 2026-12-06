@@ -2,7 +2,9 @@
 Enterprise IAM — Admin accounts get 24h tokens, unlimited access
 Admin emails: admin@docuaction.io, imran@docuaction.io, imran@agtbi.com
 """
+import asyncio
 import re
+import time
 import uuid
 import bcrypt
 import logging
@@ -142,9 +144,10 @@ def create_refresh_token(data):
 
 
 def _token_revoked(user, payload) -> bool:
-    """True if this token was issued before the user's revocation epoch (logout /
-    disable / password reset). Tokens minted at/after the epoch remain valid. Users
-    who never revoked (tokens_revoked_at is NULL) are unaffected — grandfathered."""
+    """True if this token was issued before, or in the same second as, the user's
+    revocation epoch (logout / disable / password reset). Tokens issued in a later
+    second remain valid. Users who never revoked (tokens_revoked_at is NULL) are
+    unaffected — grandfathered."""
     revoked_at = getattr(user, "tokens_revoked_at", None)
     if not revoked_at:
         return False
@@ -156,11 +159,42 @@ def _token_revoked(user, payload) -> bool:
         issued = datetime.utcfromtimestamp(int(iat))
     except (TypeError, ValueError, OSError):
         return True
-    # Compare at whole-second granularity (JWT iat is integer seconds). Flooring the
-    # revocation timestamp avoids a sub-second boundary where a token minted in the
-    # SAME second as the revocation (e.g. immediate re-login after logout) would be
-    # wrongly rejected because iat lost the fractional part.
-    return issued < revoked_at.replace(microsecond=0)
+    # Compare at whole-second granularity (JWT iat is integer seconds). A token
+    # issued in the SAME second as the revocation cannot be placed before or after
+    # it, so it is treated as revoked: the revocation covers its whole second. A
+    # sign-in during that second waits for it to end before tokens are issued
+    # (wait_out_revocation_second), so the new session is not caught by this.
+    return issued <= revoked_at.replace(microsecond=0)
+
+
+#: Upper bound, in seconds, on the total time a sign-in may wait below, and on
+#: the number of times it may sleep.
+REVOCATION_WAIT_LIMIT = 1.1
+REVOCATION_WAIT_MAX_SLEEPS = 20
+
+
+async def wait_out_revocation_second(user) -> None:
+    """Call before issuing tokens at sign-in. If the account's sessions were
+    revoked during the current wall-clock second, wait until that second has
+    ended, so the tokens about to be issued are dated after the revocation.
+
+    The clock is read again after every sleep (a sleep can return early), and
+    the function returns only when the second has ended, or REVOCATION_WAIT_LIMIT
+    seconds have passed, or it has slept REVOCATION_WAIT_MAX_SLEEPS times. No
+    wait happens in any other case."""
+    revoked_at = getattr(user, "tokens_revoked_at", None)
+    if not revoked_at:
+        return
+    revoked_second = revoked_at.replace(microsecond=0)
+    started = time.monotonic()
+    for _ in range(REVOCATION_WAIT_MAX_SLEEPS):
+        now = datetime.utcnow()
+        if now.replace(microsecond=0) > revoked_second:
+            return
+        remaining = REVOCATION_WAIT_LIMIT - (time.monotonic() - started)
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(remaining, max(0.005, 1.0 - now.microsecond / 1_000_000 + 0.002)))
 
 def create_token_pair(user_id, role, email=""):
     is_admin = email in ADMIN_EMAILS or role == "admin"

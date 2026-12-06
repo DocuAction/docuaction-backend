@@ -5,7 +5,6 @@ Updated: proper document text extraction for PDF, DOCX, XLSX, images, TXT
 Updated: Context Box fix — Intelligence Mode focus instructions now reach AI engine
 """
 import os
-import re
 import uuid
 import time
 import hashlib
@@ -23,6 +22,7 @@ from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import hash_password, verify_password, create_token_pair, get_current_user, ADMIN_EMAILS
+from app.core.security import wait_out_revocation_second
 from app.core.email import send_verification_email, app_url
 from app.core.upload_security import safe_upload_path
 from app.services.file_scanner import FileScanner
@@ -104,7 +104,18 @@ SIGNUP_IP_WINDOW = 3600         # 1 hour
 # not exist — defeats the user-enumeration timing oracle (always run one bcrypt op).
 _DUMMY_PW_HASH = hash_password("docuaction-constant-time-login-equalizer")
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+def _email_shape_ok(email: str) -> bool:
+    """Shape check for a sign-up address: no white space, exactly one "@" with
+    text before it, and after it a domain with a "." that is neither its first
+    nor its last character. Accepts the same addresses as the pattern it
+    replaces; done with plain string operations so the time is linear in the
+    length of the input. `SignupRequest.email` is also capped at 254."""
+    if not email or any(ch.isspace() for ch in email):
+        return False
+    local, sep, domain = email.partition("@")
+    if not sep or not local or "@" in domain:
+        return False
+    return "." in domain[1:-1]
 
 # Optional server-side disposable-email blocking (anti-abuse). Enforced server-side so
 # it cannot be bypassed by calling the API directly (the frontend check is advisory).
@@ -243,7 +254,7 @@ async def signup(data: SignupRequest, request: Request, db: AsyncSession = Depen
         raise HTTPException(429, "Too many registration attempts. Please try again later.")
 
     # Server-side input validation (never trust the client).
-    if not _EMAIL_RE.match(email):
+    if not _email_shape_ok(email):
         raise HTTPException(400, "Please enter a valid email address")
     if _is_disposable_email(email):
         await _audit_auth(db, None, "signup_rejected", {"email": email, "reason": "disposable_email"}, request, cid)
@@ -423,6 +434,7 @@ async def login(data: LoginRequest, request: Request, db: AsyncSession = Depends
     await db.commit()
 
     await _audit_auth(db, user.id, "login_success", {"email": user.email, "reason": "credentials_valid"}, request, cid)
+    await wait_out_revocation_second(user)
     tokens = create_token_pair(str(user.id), user.role, user.email)
     # Return the WHOLE pair. The refresh token (rotated + revocation-checked by
     # /api/auth/refresh) was being minted and dropped, which made 15-minute

@@ -23,6 +23,7 @@ pytestmark = pytest.mark.regression
 
 MARKER = "SYNTHETIC-OWNER-ONLY-SUMMARY-7f3a"
 FORMATS = ["txt", "pdf", "docx"]
+SYNTHETIC_DOCUMENT_TEXT = "SYNTHETIC OWNER DOCUMENT TEXT " * 20
 
 
 async def _user(db, label, role="contributor"):
@@ -149,8 +150,17 @@ def engine_calls(monkeypatch):
     async def _no_queue(**kwargs):
         return None
 
+    async def _synthetic_text(file_path, file_type=None, **kwargs):
+        # The seeded document has no file on disk; the route reads its text
+        # before it calls the engine.
+        return SYNTHETIC_DOCUMENT_TEXT
+
     from app.api import validation_routes
-    from app.services import ai_engine
+    from app.services import ai_engine, document_extractor
+    monkeypatch.setattr(document_extractor, "extract_text", _synthetic_text)
+    # The route is not available in this release; these tests hold its owner
+    # scope for when it is, so they turn it on for themselves.
+    monkeypatch.setattr(intel, "AUTO_PROCESS_AVAILABLE", True)
     monkeypatch.setattr(ai_engine, "process_document", _fake_engine)
     monkeypatch.setattr(validation_routes, "auto_queue_output", _no_queue)
     return calls
@@ -174,6 +184,7 @@ async def test_the_owner_can_auto_process_their_document(rolled_back_db, engine_
     assert result["skipped"] == ["summary"]
     assert sorted(result["generated"]) == ["actions", "brief", "email", "insights"]
     assert len(engine_calls) == 4
+    assert all(kwargs["document_text"] == SYNTHETIC_DOCUMENT_TEXT for _args, kwargs in engine_calls)
     assert await _output_count(db, doc_id) == 5
     assert await _document_status(db, doc_id) == "processed"
 

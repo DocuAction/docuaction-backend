@@ -8,13 +8,11 @@ from datetime import datetime
 # ═══ AUTH ═══
 
 class SignupRequest(BaseModel):
-    # CodeQL py/polynomial-redos (alert #22) input-limit analysis: _EMAIL_RE
-    # (app/api/routes.py) is linear-time regardless of length (verified: no
-    # nested quantifiers, empirically confirmed O(n) up to 200k chars across
-    # several adversarial patterns), so this cap isn't needed for THAT
-    # finding -- but the field was otherwise unbounded, which is its own
-    # minor hygiene gap. RFC 5321 Section 4.5.3.1.3 caps an address at 254
-    # octets.
+    # Length cap, checked before the handler runs. RFC 5321 Section
+    # 4.5.3.1.3 caps an address at 254 octets. Keep it: it bounds the work
+    # every later check does on this field (the sign-up shape check in
+    # app/api/routes.py is linear, and this cap is a second limit, not a
+    # replacement for that).
     email: str = Field(max_length=254)
     password: str
     full_name: Optional[str] = ""

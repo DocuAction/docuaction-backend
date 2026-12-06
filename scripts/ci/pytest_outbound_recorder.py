@@ -8,9 +8,10 @@ standard library; the two pytest hooks at the bottom are inert outside pytest).
 Once the whole suite runs against a real database, code paths that used to
 be skipped execute, and some of them may call a third-party service (NPPES, OIG, SAM,
 USPS, news feeds) from the CI runner. This plugin answers "did any test try?" with
-evidence rather than by reading logs: it wraps socket.getaddrinfo and
-socket.socket.connect / connect_ex, and appends one line per attempt whose target is
-not loopback to OUTBOUND_RECORD_FILE:
+evidence rather than by reading logs: it wraps socket.getaddrinfo,
+socket.gethostbyname / gethostbyname_ex, socket.socket.connect / connect_ex and
+socket.socket.sendto (datagrams, which need no connect), and appends one line per
+attempt whose target is not loopback to OUTBOUND_RECORD_FILE:
 
     <test node id> \t <kind> \t <host> \t <port>
 
@@ -30,6 +31,11 @@ connect to that address is still refused. The CI workflows set it to 1.
 
 OUTBOUND_RECORD_LABEL names the process in the first column when no test is running
 (the live server uses "(uvicorn server process)").
+
+NOT SEEN by this plugin, because they do not pass through the Python socket module:
+clients that resolve or connect in C code (libpq, uvloop, gRPC core), child processes,
+socket.sendmsg, and the Windows proactor event loop's datagram path. Absence of a line
+is therefore not proof that nothing was attempted by those routes.
 """
 from __future__ import annotations
 
@@ -129,6 +135,9 @@ def _record(kind: str, host, port) -> None:
 _real_getaddrinfo = socket.getaddrinfo
 _real_connect = socket.socket.connect
 _real_connect_ex = socket.socket.connect_ex
+_real_gethostbyname = socket.gethostbyname
+_real_gethostbyname_ex = socket.gethostbyname_ex
+_real_sendto = socket.socket.sendto
 
 
 def _getaddrinfo(host, port, *args, **kwargs):
@@ -187,9 +196,47 @@ def _connect_ex(self, address, *args, **kwargs):
     return _real_connect_ex(self, address, *args, **kwargs)
 
 
+def _check_name_lookup(host) -> None:
+    """The getaddrinfo decision, for the older name-lookup calls: refuse a project
+    host always, refuse any other non-loopback NAME when refusal is on, let a literal
+    address through (parsing only), and record what was asked."""
+    if _blocked(host):
+        _record("BLOCKED", host, "")
+        raise socket.gaierror(socket.EAI_NONAME, "refused by pytest_outbound_recorder: project environment host")
+    if _REFUSE_ALL and not _is_local(host) and not _is_service_name(host):
+        if _is_ip_literal(host):
+            _record("literal", host, "")
+            return
+        _record("REFUSED", host, "")
+        raise socket.gaierror(socket.EAI_NONAME, "refused by pytest_outbound_recorder: non-loopback name (OUTBOUND_REFUSE_NON_LOOPBACK)")
+    _record("resolve", host, "")
+
+
+def _gethostbyname(hostname):
+    _check_name_lookup(hostname)
+    return _real_gethostbyname(hostname)
+
+
+def _gethostbyname_ex(hostname):
+    _check_name_lookup(hostname)
+    return _real_gethostbyname_ex(hostname)
+
+
+def _sendto(self, data, *args):
+    # sendto(data, address) or sendto(data, flags, address): the address is last.
+    address = args[-1] if args else None
+    if isinstance(address, tuple) and len(address) >= 2:
+        _refuse_connect(address)
+        _record("sendto", address[0], address[1])
+    return _real_sendto(self, data, *args)
+
+
 socket.getaddrinfo = _getaddrinfo
+socket.gethostbyname = _gethostbyname
+socket.gethostbyname_ex = _gethostbyname_ex
 socket.socket.connect = _connect
 socket.socket.connect_ex = _connect_ex
+socket.socket.sendto = _sendto
 
 
 def pytest_runtest_logstart(nodeid, location):
