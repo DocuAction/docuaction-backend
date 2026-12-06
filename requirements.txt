@@ -21,7 +21,21 @@ pydantic-settings==2.5.2
 # 0.0.22 carried 5 High CVEs (2026-40347/42561/53538/53539/53540); 0.0.31 is the
 # first release that closes all five.
 python-multipart==0.0.31
-python-jose[cryptography]==3.5.0
+# JWT: PyJWT replaces python-jose (2026-12-05). python-jose 3.5.0 is the last
+# release and carries GHSA-3qf3-8w2g-rqmx and GHSA-7jv8-hwmh-86qc (both critical,
+# no patched version); its ecdsa dependency carries GHSA-wj6h-64fc-37mp (no fix).
+# 2.15.1 is past GHSA-ffc3-869f-jxw9 (<=2.13.0) and the two advisories still open
+# on 2.14.0 (GHSA-42vr-xj54-vc7v, GHSA-x33g-cr3x-6449). PyJWT was already present
+# transitively and UNPINNED via azure-identity -> msal; this pin makes the version
+# that verifies every bearer token explicit. Only app/core/jwt_codec.py imports it.
+PyJWT[crypto]==2.15.1
+# Pinned explicitly, not left transitive (same reasoning as starlette above):
+# RS256 verification of the Entra ID token runs on this package through PyJWT's
+# `crypto` extra, which only asks for cryptography>=3.4.0. 50.0.2 is the version
+# a clean install of this file already resolved on 2026-12-05, so this makes the
+# existing install explicit and moves nothing. msal 1.39.0 (via azure-identity)
+# caps it below 51. No advisory against 50.0.2 in pip-audit or OSV on that date.
+cryptography==50.0.2
 passlib[bcrypt]==1.7.4
 httpx==0.27.2
 bcrypt==4.0.1
@@ -31,7 +45,7 @@ python-docx==1.1.2
 pdfplumber==0.11.10
 pikepdf==10.16.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- tagged-structure/artifact edits on the rendered PDF, no new native dependency (ships its own qpdf build)
 beautifulsoup4==4.15.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- parses the rendered HTML to find the chrome/margin bands and decorative elements the postprocess marks as artifacts
-pypdf==6.19.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- reads back the tagged structure tree to verify it; landscape-page merge
+pypdf==6.21.4  # 6.19.0 -> 6.21.4 closes 18 advisories (2026-12-05), stays on the 6.x line; PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- reads back the tagged structure tree to verify it; landscape-page merge
 openpyxl==3.1.5
 # RSS/Atom from feeds we do not control is parsed with defusedxml rather than
 # stdlib ElementTree, which is vulnerable to entity-expansion (billion-laughs).
@@ -62,9 +76,6 @@ pandera==0.32.0
 weasyprint==70.0  # PYSEC-2026-3940 / CVE-2026-55073 (url_fetcher bypass via write_pdf kwargs the app never uses); 70.0 is the fixed release, same dependency floors as 69.0; see docs/security/DEPENDENCY_ADVISORY_DISPOSITION_2026-09-17.md
 matplotlib==3.11.1
 jinja2>=3.1.2
-# 0.6.3 -> 0.6.4 closes CVE-2026-59884/59885/59886. Transitive via python-jose,
-# pinned here so the fixed version is explicit rather than resolver-dependent.
-pyasn1==0.6.4
 
 # Language detection for the English-only bulletin gate (ISSUE 4).
 # Optional at runtime: engine.is_english() fails open if the import is missing,
@@ -86,8 +97,11 @@ azure-identity==1.25.3
 # reasoning as the starlette pin above. Resolved 2026-09-16 on Python 3.13
 # against fastapi 0.140.13 / sqlalchemy 2.0.35 with `pip check` clean for the
 # application's own dependency graph.
-azure-monitor-opentelemetry==1.8.10
-opentelemetry-api==1.44.0
-opentelemetry-sdk==1.44.0
-opentelemetry-instrumentation-fastapi==0.65b0
-opentelemetry-instrumentation-asyncpg==0.65b0
+# 2026-12-05: api/sdk 1.44.0 -> 1.45.2 (GHSA-xcq7-p3pf-p88h, GHSA-mf5v-w3w3-f6cg:
+# traceparent/tracestate parsing). The distro pins the SDK minor (~=1.45.1 from
+# 1.8.12) and the instrumentations (>=0.66b1,<0.67b0), so all five move together.
+azure-monitor-opentelemetry==1.8.12
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-asyncpg==0.66b2

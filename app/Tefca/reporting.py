@@ -387,18 +387,32 @@ def _chart_risk_by_qhin(reviews: list) -> list:
     return [{"qhin": q, **v} for q, v in sorted(by_qhin.items())]
 
 
+def _connector_health_statement(where: str) -> str:
+    return "".join((
+        "SELECT checked_at::date AS d, lower(connector_name) AS c, "
+        "round(100.0 * sum(CASE WHEN status='available' THEN 1 ELSE 0 END) / count(*), 0) AS pct "
+        "FROM tefca_connector_logs", where, " GROUP BY 1, 2 ORDER BY 1"))
+
+
+#: The four statements the trend can run, keyed by (has start, has end) and built
+#: at import time from literals. The WHERE differs per shape because a
+#: ":p IS NULL" comparison gives asyncpg no type hint and raises
+#: AmbiguousParameterError. The dates are bound parameters.
+_CONNECTOR_HEALTH_SQL = {
+    (False, False): _connector_health_statement(""),
+    (True, False): _connector_health_statement(" WHERE checked_at >= :start"),
+    (False, True): _connector_health_statement(" WHERE checked_at <= :end"),
+    (True, True): _connector_health_statement(" WHERE checked_at >= :start AND checked_at <= :end"),
+}
+
+
 async def _chart_connector_health_trend(db, start, end) -> list:
-    # Build the WHERE conditionally — a ":p IS NULL" comparison gives asyncpg no
-    # type hint and raises AmbiguousParameterError.
-    clauses, params = [], {}
+    params = {}
     if start is not None:
-        clauses.append("checked_at >= :start"); params["start"] = start
+        params["start"] = start
     if end is not None:
-        clauses.append("checked_at <= :end"); params["end"] = end
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    sql = ("SELECT checked_at::date AS d, lower(connector_name) AS c, "
-           "round(100.0 * sum(CASE WHEN status='available' THEN 1 ELSE 0 END) / count(*), 0) AS pct "
-           "FROM tefca_connector_logs" + where + " GROUP BY 1, 2 ORDER BY 1")
+        params["end"] = end
+    sql = _CONNECTOR_HEALTH_SQL[(start is not None, end is not None)]
     rows = (await db.execute(text(sql), params)).fetchall()
     name_map = {"nppes": "nppes", "pecos": "pecos", "sam_gov": "sam", "oig_leie": "leie"}
     by_date: dict = {}

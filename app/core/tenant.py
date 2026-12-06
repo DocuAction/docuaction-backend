@@ -30,8 +30,10 @@ def get_tenant_id_from_token(request: Request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.startswith("Bearer "):
         try:
-            from app.core.security import decode_token
-            payload = decode_token(auth.replace("Bearer ", ""))
+            from app.core.config import settings
+            from app.core.token_purpose import ACCESS, decode_for_purpose
+            payload = decode_for_purpose(
+                auth.replace("Bearer ", ""), settings.SECRET_KEY, ACCESS)
             return payload.get("tenant_id", DEFAULT_TENANT)
         except Exception:
             pass

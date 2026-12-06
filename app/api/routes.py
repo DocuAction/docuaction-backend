@@ -14,12 +14,15 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request, Query  # ← CONTEXT FIX: added Request, Query
-from jose import jwt, JWTError
+from app.core.jwt_codec import JWTError
+from app.core.token_purpose import (
+    EMAIL_VERIFICATION, TokenPurposeError, decode_for_purpose, mint,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import hash_password, verify_password, create_token, create_token_pair, get_current_user, ADMIN_EMAILS
+from app.core.security import hash_password, verify_password, create_token_pair, get_current_user, ADMIN_EMAILS
 from app.core.email import send_verification_email, app_url
 from app.core.upload_security import safe_upload_path
 from app.services.file_scanner import FileScanner
@@ -175,12 +178,12 @@ def _create_verification_token(user_id: str, email: str, password_hash: str) -> 
     payload = {
         "sub": user_id,
         "email": email,
-        "type": "email_verification",
+        "type": EMAIL_VERIFICATION,
         "jti": str(uuid.uuid4()),
         "vfp": _verification_fingerprint(user_id, password_hash, False),
         "exp": datetime.utcnow() + VERIFICATION_TOKEN_EXPIRE,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return mint(payload, settings.SECRET_KEY, EMAIL_VERIFICATION)
 
 
 async def _audit_auth(db, user_id, action, details=None, request=None, correlation_id=None):
@@ -304,10 +307,14 @@ async def verify_email(data: VerifyEmailRequest, request: Request, db: AsyncSess
     if not token:
         raise HTTPException(400, "Verification token is required")
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-        if payload.get("type") != "email_verification":
-            raise HTTPException(400, "Invalid verification token")
+        payload = decode_for_purpose(token, settings.SECRET_KEY, EMAIL_VERIFICATION)
         user_id = payload.get("sub")
+    except TokenPurposeError:
+        # A genuine token issued for another purpose. Same response as before;
+        # the attempt is now recorded like every other refused token.
+        await _audit_auth(db, None, "email_verification_failed",
+                          {"reason": "wrong_token_purpose"}, request, cid)
+        raise HTTPException(400, "Invalid verification token")
     except JWTError:
         # Covers expired, tampered, and malformed tokens.
         await _audit_auth(db, None, "email_verification_failed",

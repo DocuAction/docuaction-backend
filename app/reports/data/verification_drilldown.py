@@ -155,6 +155,44 @@ def _entity_rows_cte() -> str:
     """
 
 
+# Every statement this module runs is assembled HERE, at import time, from string
+# literals only (`"".join` of constants; no f-string, no `+`, no runtime value).
+# The one thing a caller chooses is the sort key, and it selects a whole prebuilt
+# statement from a closed mapping: an unknown key selects the default, so request
+# text can never become SQL text. Every value is a bound parameter.
+_BASE_SQL = "".join((_population_ctes(""), EVIDENCE_ROWS_CTE_SQL, """,
+    matches AS (
+        SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
+    ),
+    """, _entity_rows_cte()))
+
+_COUNT_SQL = "".join((_BASE_SQL, "SELECT count(*) FROM entity_rows"))
+
+#: sort key -> (sort column reported back to the caller, paged statement, unpaged statement)
+_STATEMENTS_BY_SORT = {
+    key: (column,
+          "".join((_BASE_SQL, """
+    SELECT entity_id, source_record_id, line_number, entity_name, npi,
+           source_record_count
+    FROM entity_rows
+    ORDER BY """, column, """ NULLS LAST, entity_id
+    LIMIT :limit OFFSET :offset
+    """)),
+          "".join((_BASE_SQL, """
+    SELECT entity_id, source_record_id, line_number, entity_name, npi,
+           source_record_count
+    FROM entity_rows
+    ORDER BY """, column, """ NULLS LAST, entity_id
+    """)))
+    for key, column in _SORT_COLUMNS.items()
+}
+
+
+def _statements_for(sort: str):
+    """(sort column, paged SQL, unpaged SQL) for a sort key; unknown keys get the default."""
+    return _STATEMENTS_BY_SORT.get(sort, _STATEMENTS_BY_SORT[DEFAULT_SORT])
+
+
 def validate_source_outcome(source: str, outcome: str) -> None:
     """Public entry point for a caller that must validate BEFORE doing
     anything that can't be undone once started -- e.g. opening a streaming
@@ -195,24 +233,12 @@ async def list_outcome_entities(db, intake_id: str, *, source: str, outcome: str
     _validate(source, outcome)
     limit = max(1, min(int(limit), MAX_PAGE_SIZE))
     offset = max(0, int(offset))
-    sort_col = _SORT_COLUMNS.get(sort, _SORT_COLUMNS[DEFAULT_SORT])
+    sort_col, page_sql, _ = _statements_for(sort)
 
-    base = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + """,
-    matches AS (
-        SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
-    ),
-    """ + _entity_rows_cte()
     total = int((await db.execute(
-        text(base + "SELECT count(*) FROM entity_rows"),
+        text(_COUNT_SQL),
         {"i": intake_id, "source": source, "outcome": outcome})).scalar() or 0)
 
-    page_sql = base + f"""
-    SELECT entity_id, source_record_id, line_number, entity_name, npi,
-           source_record_count
-    FROM entity_rows
-    ORDER BY {sort_col} NULLS LAST, entity_id
-    LIMIT :limit OFFSET :offset
-    """
     rows = (await db.execute(text(page_sql), {
         "i": intake_id, "source": source, "outcome": outcome,
         "limit": limit, "offset": offset})).all()
@@ -243,13 +269,8 @@ async def count_outcome_entities(db, intake_id: str, *, source: str, outcome: st
     COUNT query -- for a caller (the CSV route) that needs the number
     up front, before streaming, without materializing any rows to get it."""
     _validate(source, outcome)
-    base = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + """,
-    matches AS (
-        SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
-    ),
-    """ + _entity_rows_cte()
     return int((await db.execute(
-        text(base + "SELECT count(*) FROM entity_rows"),
+        text(_COUNT_SQL),
         {"i": intake_id, "source": source, "outcome": outcome})).scalar() or 0)
 
 
@@ -261,18 +282,7 @@ async def outcome_entities_csv_rows(db, intake_id: str, *, source: str, outcome:
     `iter_outcome_entities_csv_rows()` instead so a large delivery's export
     never holds its full population in memory."""
     _validate(source, outcome)
-    sort_col = _SORT_COLUMNS.get(sort, _SORT_COLUMNS[DEFAULT_SORT])
-
-    sql = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + f""",
-    matches AS (
-        SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
-    ),
-    """ + _entity_rows_cte() + f"""
-    SELECT entity_id, source_record_id, line_number, entity_name, npi,
-           source_record_count
-    FROM entity_rows
-    ORDER BY {sort_col} NULLS LAST, entity_id
-    """
+    _, _, sql = _statements_for(sort)
     return (await db.execute(text(sql), {"i": intake_id, "source": source,
                                          "outcome": outcome})).all()
 
@@ -291,20 +301,7 @@ async def iter_outcome_entities_csv_rows(
     other two entry points in this module.
     """
     _validate(source, outcome)
-    sort_col = _SORT_COLUMNS.get(sort, _SORT_COLUMNS[DEFAULT_SORT])
-
-    base = _population_ctes(intake_id) + EVIDENCE_ROWS_CTE_SQL + """,
-    matches AS (
-        SELECT DISTINCT eid FROM rows WHERE key = :source AND outcome = :outcome
-    ),
-    """ + _entity_rows_cte()
-    page_sql = base + f"""
-    SELECT entity_id, source_record_id, line_number, entity_name, npi,
-           source_record_count
-    FROM entity_rows
-    ORDER BY {sort_col} NULLS LAST, entity_id
-    LIMIT :limit OFFSET :offset
-    """
+    _, page_sql, _ = _statements_for(sort)
     offset = 0
     while True:
         rows = (await db.execute(text(page_sql), {

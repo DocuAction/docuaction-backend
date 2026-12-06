@@ -27,7 +27,7 @@ is therefore engineered to federal security and compliance expectations.
 | ORM / DB driver | SQLAlchemy 2.0.35 (async) + asyncpg 0.29.0 |
 | Migrations | Alembic 1.13.2 |
 | Validation / schemas | Pydantic 2.9.2 |
-| AuthN / tokens | python-jose 3.4.0 (JWT, HS256); passlib + bcrypt 4.0.1 |
+| AuthN / tokens | PyJWT 2.15.1 via `app/core/jwt_codec.py` (JWT, HS256); passlib + bcrypt 4.0.1 |
 | HTTP client | httpx 0.27.2 |
 | AI SDK | Anthropic SDK 0.39.0 (with OpenAI Whisper for audio) |
 | Scheduling | APScheduler 3.10.4 |

@@ -815,7 +815,11 @@ def _luhn_sum_sql(col: str) -> str:
 #: also removes tabs and unicode whitespace), so those RARE rows come back and
 #: go through the real `validate_npi` — the partition is safe because any value
 #: the SQL judges is byte-identical to what Python would validate.
-_NPI_INVALID_COUNTS_SQL = f"""
+#: Written out in full: the arithmetic between `mod(` and `, 10)` is exactly what
+#: `_luhn_sum_sql('v')` returns; tests/test_excepted_sql_text_pins_2026_12_06.py
+#: fails if the two ever differ or if the statement text moves.
+_NPI_INVALID_COUNTS_SQL = (
+    """
     WITH promoted AS (
         SELECT DISTINCT c.source_intake_id AS intake_id,
                         c.canonical_entity_id AS entity_id
@@ -834,7 +838,11 @@ _NPI_INVALID_COUNTS_SQL = f"""
         -- regex: same predicate, a fraction of the per-row cost at 24,589 rows
         SELECT intake_id, raw,
                CASE WHEN length(v) = 10 AND translate(v, '0123456789', '') = ''
-                    THEN CASE WHEN mod({_luhn_sum_sql('v')}, 10) = 0
+                    THEN CASE WHEN mod("""
+    "24 + 2*(mod((v::bigint) / 1000000000, 10) + mod((v::bigint) / 10000000, 10) + mod((v::bigint) / 100000, 10) + mod((v::bigint) / 1000, 10) + mod((v::bigint) / 10, 10))"
+    " + (mod((v::bigint) / 100000000, 10) + mod((v::bigint) / 1000000, 10) + mod((v::bigint) / 10000, 10) + mod((v::bigint) / 100, 10) + mod((v::bigint), 10))"
+    " - 9*((mod((v::bigint) / 1000000000, 10))/5 + (mod((v::bigint) / 10000000, 10))/5 + (mod((v::bigint) / 100000, 10))/5 + (mod((v::bigint) / 1000, 10))/5 + (mod((v::bigint) / 10, 10))/5)"
+    """, 10) = 0
                               THEN 'valid' ELSE 'invalid' END
                     ELSE 'defer' END AS verdict
         FROM vals)
@@ -842,7 +850,7 @@ _NPI_INVALID_COUNTS_SQL = f"""
            count(*) FILTER (WHERE verdict = 'invalid') AS invalid_wellformed,
            array_agg(raw) FILTER (WHERE verdict = 'defer') AS deferred
     FROM classified GROUP BY intake_id
-"""
+""")
 
 
 async def _invalid_identifiers_promoted_by_intake(db, intake_ids) -> Dict[Any, int]:
@@ -905,14 +913,12 @@ async def _failed_required_verification_by_intake(db, intake_ids) -> Dict[Any, i
 
 async def _records_without_disposition_by_intake(db, intake_ids) -> Dict[Any, int]:
     """`dispositions.records_without_disposition`, grouped by intake."""
-    from app.tefca_registry.rce import traceability_models as tm
-
     if not intake_ids:
         return {}
-    rows = (await db.execute(text(f"""
+    rows = (await db.execute(text("""
         SELECT s.source_intake_id, count(*) AS n
         FROM rce_source_records s
-        LEFT JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = s.id
+        LEFT JOIN rce_current_dispositions d ON d.source_record_id = s.id
         WHERE s.source_intake_id = ANY(CAST(:ids AS uuid[])) AND d.id IS NULL
         GROUP BY s.source_intake_id"""),
         {"ids": [str(i) for i in intake_ids]})).all()

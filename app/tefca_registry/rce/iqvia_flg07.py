@@ -175,8 +175,8 @@ def outcome_for_count(n: int) -> Dict[str, str]:
 
 async def store_state(db) -> str:
     row = (await db.execute(text(
-        f"SELECT to_regclass('public.{TABLE}') IS NOT NULL, CASE WHEN to_regclass('public.{TABLE}') IS NULL "
-        f"THEN false ELSE has_table_privilege('public.{TABLE}', 'INSERT') END"))).one()
+        "SELECT to_regclass('public.iqvia_flg07_record_outcome') IS NOT NULL, CASE WHEN to_regclass('public.iqvia_flg07_record_outcome') IS NULL "
+        "THEN false ELSE has_table_privilege('public.iqvia_flg07_record_outcome', 'INSERT') END"))).one()
     return "NOT_APPLIED" if not row[0] else ("WRITABLE" if row[1] else "UNWRITABLE")
 
 
@@ -257,7 +257,7 @@ async def run_batch(db, *, snapshot_id, intake_id, run_id: str, actor: str, limi
 async def run_totals(db, *, snapshot_id, intake_id, run_id: str) -> Dict[str, Any]:
     """Committed totals for one run (counts only) - the server-side progress checkpoint."""
     rows = (await db.execute(text(
-        f"SELECT outcome, count(*), count(DISTINCT source_record_id), max(line_number) FROM {TABLE} "
+        "SELECT outcome, count(*), count(DISTINCT source_record_id), max(line_number) FROM iqvia_flg07_record_outcome "
         "WHERE source_snapshot_id = :s AND source_intake_id = :i AND run_id = :r GROUP BY 1"),
         {"s": snapshot_id, "i": intake_id, "r": run_id})).all()
     by = {o: 0 for o in OUTCOMES}

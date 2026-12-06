@@ -1,0 +1,185 @@
+{
+  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). Bandit findings are suppressed inline, one line and one rule at a time (`# nosec BXXX  # BEX-BXXX-NN: reason`), and every marker must cite a `bandit` entry here: id, rule, path, occurrences, sites, justification, compensating_controls, owner, recorded_on and expires (at most 90 days after recorded_on). FAIL CLOSED: an entry counts only when approval_status is exactly 'approved', approved_by names a person and approved_on is an ISO date on or after recorded_on; any other state fails the scan (exit 3). Recording an entry is not approving it. Each site carries the SHA-256 fingerprint of the marked statement and of the same-file definitions it interpolates (print the current values with `scanner_exceptions.py fingerprints`); a changed statement fails the scan (exit 2) until it is re-read, the fingerprint updated and the approval renewed. An expired or malformed entry, a bare or uncited marker, or a marker count that differs from the register also fails. The per-entry review record is EXCEPTION_APPROVAL_REGISTER.md in the evidence folder. One inline Semgrep suppression form is accepted, for a `semgrep` entry here only: `<code>  # SGX-NN: reason | nosemgrep: <complete.rule.id>` as the whole comment, with the rule id last, on a one-line statement that is the last statement of an undecorated module-level function in a .py file under app/ or scripts/. A semgrep entry needs id, rule (the complete dotted id), path, occurrences, sites (function name and the fingerprint of the whole function), purpose, justification, invalidated_by, compensating_controls, owner, recorded_on and expires (at most 90 days; renewal is the review), and is under the same approval rule. Every other inline Semgrep suppression fails the scan. composed_statements is not a list of exceptions: it records every module-level SQL constant whose text is put together with str.join or str.replace from other constants, a form Bandit does not report. Each has path, symbol and fingerprint; the scan fails when one is added, removed or changed without this list being updated, and tests/test_composed_sql_text_pins_2026_12_06.py pins the evaluated text of each.",
+  "pip_audit": [],
+  "bandit": [
+    {
+      "id": "BEX-B608-14",
+      "rule": "B608",
+      "path": "app/tefca_registry/rce/verification_coverage.py",
+      "occurrences": 6,
+      "findings_covered": 6,
+      "justification": "Six module-level statements are composed at import time from module constants only: the source CASE templates formatted with literal column names, the literal _DISABLED_ROW_SQL predicate and fixed outcome words. No function argument takes part in the text; the intake id is a bound parameter.",
+      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. Each marked statement is bound to a SHA-256 fingerprint of its source and of every same-file definition it interpolates; any change fails the scan until the statement is re-read and re-approved. The executed text of each statement is also pinned by tests/test_excepted_sql_text_pins_2026_12_06.py.",
+      "owner": "CEO / to be assigned",
+      "approval_status": "pending owner review",
+      "recorded_on": "2026-12-06",
+      "expires": "2027-03-01",
+      "sites": [
+        {
+          "symbol": "EVIDENCE_ROWS_CTE_SQL",
+          "fingerprint": "43cea3d8d9e5347e3daa0427b906f205716e99e8d74f984ab35e60169bf196a8"
+        },
+        {
+          "symbol": "_COVERAGE_COUNTS_SQL",
+          "fingerprint": "dc665ef4c208a04da162770c651447403f72f29f26472a806fb6cb5c5574316f"
+        },
+        {
+          "symbol": "_SAM_LEG_ROWS_CTE",
+          "fingerprint": "84a3ddf27f30cba8185b809e27d07424d067f49b36e13a3e244feccd9ff1682e"
+        },
+        {
+          "symbol": "_SAM_LEG_COUNTS_SQL",
+          "fingerprint": "07d6de142895965a2674103a836ac3d0235bd6d71fd7f4a3f7929247cb231835"
+        },
+        {
+          "symbol": "_SAM_LEG_ENTITIES_SQL",
+          "fingerprint": "b0c1c2e5e2a5f8d6f880790320ee90a8a1a9c0ddb902bed4c8ccf54b33f2d860"
+        },
+        {
+          "symbol": "_STATE_ROWS_SQL",
+          "fingerprint": "751e3d86f1a74392026ba1092e9e613775119dfa40006429650ec97eda4d5258"
+        }
+      ],
+      "approved_by": "",
+      "approved_on": ""
+    }
+  ],
+  "semgrep": [
+    {
+      "id": "SGX-01",
+      "rule": "python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1",
+      "path": "app/Tefca/sam_screening.py",
+      "occurrences": 1,
+      "findings_covered": 1,
+      "sites": [
+        {
+          "symbol": "_stable_key",
+          "fingerprint": "41d5e383d1bf0991f9ed4960b83360c50a0bae350e13e1b87b06515425004272"
+        }
+      ],
+      "purpose": "Non-security grouping label. For a SAM exclusion identity that has no strong identifier, _stable_key returns 'name_location:' plus the first 16 hex characters of the SHA-1 of the classification, name, state and five-digit ZIP, so that the same identity carries the same label in every call and every run. It is compared for equality only. It is not a credential, a signature, an integrity check or a token, and nothing is authenticated or authorised with it.",
+      "justification": "Owner direction of 2026-12-06 is to keep the existing label rather than change it. A different algorithm or digest length would give every name/location identity a different label, so labels produced before and after the change would no longer match. The digest is pinned by tests/test_bandit_remediation_2026_12_05.py. Stated limit: in this repository the label is consumed by scripts/sam_extract_dry_run.py and by tests; no stored column or other application consumer of it was found, so the cost of a change falls on labels held outside the repository (earlier dry-run output and evidence).",
+      "invalidated_by": "Void if any of these becomes true: the label (ExclusionIdentity.identity_key) is stored in a database, returned by an API or written to a report; it is used to join, deduplicate, look up or suppress records; it is compared across a trust boundary; the hashed fields or the truncation change; SHA-1 appears anywhere else in app/; or the label or SHA-1 in this function is put to any security use (authentication, authorisation, integrity, signing, password or token handling). Any change to the function changes the fingerprint and fails the scan until it is re-reviewed. The fingerprint cannot see callers or other files, so the reviewer checks the conditions above at each renewal.",
+      "compensating_controls": "The call passes usedforsecurity=False. The label is truncated and prefixed, and is only ever compared with other labels built the same way. The whole function is fingerprint-bound to this entry and the entry expires, so the exception cannot outlive its review or follow the code to a different statement.",
+      "owner": "CEO / to be assigned",
+      "approval_status": "pending owner review",
+      "approved_by": "",
+      "approved_on": "",
+      "recorded_on": "2026-12-06",
+      "expires": "2027-03-01",
+      "scope": "One statement: the single return in _stable_key. One rule: the Semgrep SHA-1 rule named in `rule`. No file-wide or rule-wide exclusion. Review date 2027-03-01; a named approver is required."
+    }
+  ],
+  "composed_statements": [
+    {
+      "path": "app/bulletin_intelligence/source_registry.py",
+      "symbol": "_FETCH_SOURCES_SQL",
+      "fingerprint": "e29adab05f75f893ca129aa8206c4a7bf043505123b1bc4ebd02416e4cbb43e7"
+    },
+    {
+      "path": "app/reports/data/verification_drilldown.py",
+      "symbol": "_BASE_SQL",
+      "fingerprint": "76f3edd0e79ce829cf8fd934b8dbf4fd200dc4205f0744f51f75dcfc44eac7b7"
+    },
+    {
+      "path": "app/reports/data/verification_drilldown.py",
+      "symbol": "_COUNT_SQL",
+      "fingerprint": "208f43c7e0dac2af307d16e3d72e3b9b22b69d34fea38a009a0b402ff13430f1"
+    },
+    {
+      "path": "app/reports/data/verification_drilldown.py",
+      "symbol": "_STATEMENTS_BY_SORT",
+      "fingerprint": "8fce702ca4a3cf1faf74435aeb1bc1048193ac25871b5f246498237b79f7a93c"
+    },
+    {
+      "path": "app/Tefca/reporting.py",
+      "symbol": "_CONNECTOR_HEALTH_SQL",
+      "fingerprint": "9f64ff90aadb27ee06bc4225620f2049010bee9bc6999f4ac9430fe1bfa778a2"
+    },
+    {
+      "path": "app/Tefca/routes.py",
+      "symbol": "_QA_AUDIT_SQL",
+      "fingerprint": "72675cd50179b7557f47773eaadc112ebcbba56bf6bcfd0be1b256b297bc2a8a"
+    },
+    {
+      "path": "app/tefca_registry/rce/automated_verification.py",
+      "symbol": "_SAM_EXTRACT_EDITION_NAME_ONLY_NOT_COVERED_SQL",
+      "fingerprint": "e200245a3bc3fe66304dbfadc53e95b28dc40960dcb7feec632628a710d42d98"
+    },
+    {
+      "path": "app/tefca_registry/rce/exception_ledger.py",
+      "symbol": "_DISPOSITION_COUNT_SQL",
+      "fingerprint": "7cf4abf666ff692ad303cb0f9e780902cc0e1fe0366e846e3ced190056ba3514"
+    },
+    {
+      "path": "app/tefca_registry/rce/exception_ledger.py",
+      "symbol": "_DISPOSITION_PAGE_SQL",
+      "fingerprint": "8722000d216fcf8fa800f3926a85232774ce1dd2a1ecb2d8617d48275e7f9f80"
+    },
+    {
+      "path": "app/tefca_registry/rce/exception_ledger.py",
+      "symbol": "_DISPOSITION_SQL",
+      "fingerprint": "68e4ab11c2bc70ae99b21c6c14d6a35a269a45979ec0b86abf7b7362782e9f24"
+    },
+    {
+      "path": "app/tefca_registry/rce/exception_ledger.py",
+      "symbol": "_FINDINGS_FOR_RECORDS_SQL",
+      "fingerprint": "444b43a814582376c652ff0dc4a7de77ef651df0ee8bade6bcb9168e40f1af2c"
+    },
+    {
+      "path": "app/tefca_registry/rce/reconciliation.py",
+      "symbol": "_DEFAULT_ROUTED_UNADJUDICATED_SQL",
+      "fingerprint": "e86e483e00e1fc3b73b0f3acfc9f42ec5609ece614af1c83585315f108337318"
+    },
+    {
+      "path": "app/tefca_registry/rce/reconciliation.py",
+      "symbol": "_REVIEWS_WITHOUT_EVIDENCE_SQL",
+      "fingerprint": "b39ec25832aa9c740001528371ac0c32b37d2d0932e96b9081c7009424d1e80a"
+    },
+    {
+      "path": "app/tefca_registry/rce/reconciliation.py",
+      "symbol": "_REVIEWS_WITHOUT_RULE_SQL",
+      "fingerprint": "1e0b36d01f8c092a9583f53345142776f2ffffd61ed73526daae0b394eb4a39e"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_CANDIDATES_COUNT_SQL",
+      "fingerprint": "f8f808ecbfcca96d650a1eb1fba6a00a55825cf6953dcccc0533426d624ee59a"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_CANDIDATES_SQL",
+      "fingerprint": "6a94d0574e38638ba3c580366d3e81271857eefb135ac23c6284da888ef729e5"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_CANDIDATES_SQL_BY_NAME_ONLY_STORE",
+      "fingerprint": "058d41d73bdfd293b90c99ab1d306d8453bd020f251a7d19ae115781ae962597"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_EDITIONS_SQL",
+      "fingerprint": "f49962ab5fa029ba5e0ff1cb5e7a8ff4937dada9f839804838f85bb86f1ff778"
+    },
+    {
+      "path": "app/tefca_registry/rce/sam_extract_enumeration.py",
+      "symbol": "_SUMMARY_SQL",
+      "fingerprint": "a7be03a0c49a71a0ca5d1d226a9b6d08ed01de6a5f7b9a66221e2666eb24b4a3"
+    },
+    {
+      "path": "app/tefca_registry/rce/verification_coverage.py",
+      "symbol": "_DIMENSION_ROWS_SQL",
+      "fingerprint": "5ed4cfa2236149ef7692bd71ae9c28f6989123abb6c6b501b3d07ae3edfd6a3c"
+    },
+    {
+      "path": "app/tefca_registry/rce/verification_coverage.py",
+      "symbol": "_ELIGIBLE_COUNT_SQL",
+      "fingerprint": "45597081530626eb299db1a71e09a345b8c5dc3085e1c7f516482c9c527de7b2"
+    },
+    {
+      "path": "app/tefca_registry/rce/verification_coverage.py",
+      "symbol": "_VERIFICATION_ROWS_SQL",
+      "fingerprint": "057b6990ec04218c0005f5617cf70da5da80560e42f4a68a5022088e5cab8632"
+    }
+  ]
+}

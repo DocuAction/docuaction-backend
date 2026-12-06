@@ -46,7 +46,26 @@ def _raw_sql_statements() -> list[str]:
               + inspect.getsource(reconciliation.default_routed_unadjudicated))
     # text( "..." "..." ) — adjacent implicitly-concatenated literals.
     blocks = re.findall(r"text\(\s*((?:\s*\"[^\"]*\"\s*)+)", source)
-    return ["".join(re.findall(r"\"([^\"]*)\"", b)) for b in blocks]
+    statements = ["".join(re.findall(r"\"([^\"]*)\"", b)) for b in blocks]
+    # 2026-12-06: three review statements became module-level constants passed
+    # as text(_NAME), which the scrape above cannot see. They stay under this
+    # guard by name; each must be referenced from the functions scraped.
+    for name in MODULE_LEVEL_STATEMENTS:
+        assert f"text({name})" in source, f"{name} is no longer executed by the reconciliation gate"
+        statements.append(getattr(reconciliation, name))
+    return statements
+
+
+MODULE_LEVEL_STATEMENTS = ("_DEFAULT_ROUTED_UNADJUDICATED_SQL", "_REVIEWS_WITHOUT_EVIDENCE_SQL",
+                           "_REVIEWS_WITHOUT_RULE_SQL")
+
+
+def test_the_moved_review_statements_are_still_guarded():
+    statements = _raw_sql_statements()
+    for name in MODULE_LEVEL_STATEMENTS:
+        sql = getattr(reconciliation, name)
+        assert sql in statements
+        assert "source_intake_id = CAST(:i AS uuid)" in sql
 
 
 def test_reconcile_delivery_still_uses_raw_sql():

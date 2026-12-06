@@ -494,38 +494,64 @@ async def save_cost_log(row: Dict[str, Any]) -> bool:
         return False
 
 
+#: The cost-summary statements, written out in full for both shapes of the filter
+#: (all agencies / one agency). Nothing is interpolated: the function picks one
+#: prebuilt set, and the cut-off time and agency id are bound parameters.
+_COST_SUMMARY_SQL = {
+    False: {
+        "totals": (
+            "SELECT COALESCE(SUM(cost_usd),0) AS cost, COALESCE(SUM(tokens_in),0) AS tin, "
+            "COALESCE(SUM(tokens_out),0) AS tout, COALESCE(SUM(api_calls),0) AS calls, "
+            "COUNT(DISTINCT run_id) AS runs FROM bulletin_cost_logs WHERE created_at >= :since"),
+        "by_op": (
+            "SELECT operation, COALESCE(SUM(cost_usd),0) AS cost, "
+            "COALESCE(SUM(api_calls),0) AS calls FROM bulletin_cost_logs WHERE created_at >= :since "
+            "GROUP BY operation ORDER BY cost DESC"),
+        "by_run": (
+            "SELECT run_id, agency_id, COALESCE(SUM(cost_usd),0) AS cost, "
+            "COALESCE(SUM(api_calls),0) AS calls, MIN(created_at) AS started "
+            "FROM bulletin_cost_logs WHERE created_at >= :since GROUP BY run_id, agency_id "
+            "ORDER BY started DESC LIMIT 20"),
+    },
+    True: {
+        "totals": (
+            "SELECT COALESCE(SUM(cost_usd),0) AS cost, COALESCE(SUM(tokens_in),0) AS tin, "
+            "COALESCE(SUM(tokens_out),0) AS tout, COALESCE(SUM(api_calls),0) AS calls, "
+            "COUNT(DISTINCT run_id) AS runs FROM bulletin_cost_logs "
+            "WHERE created_at >= :since AND agency_id = :agency_id"),
+        "by_op": (
+            "SELECT operation, COALESCE(SUM(cost_usd),0) AS cost, "
+            "COALESCE(SUM(api_calls),0) AS calls FROM bulletin_cost_logs "
+            "WHERE created_at >= :since AND agency_id = :agency_id "
+            "GROUP BY operation ORDER BY cost DESC"),
+        "by_run": (
+            "SELECT run_id, agency_id, COALESCE(SUM(cost_usd),0) AS cost, "
+            "COALESCE(SUM(api_calls),0) AS calls, MIN(created_at) AS started "
+            "FROM bulletin_cost_logs WHERE created_at >= :since AND agency_id = :agency_id "
+            "GROUP BY run_id, agency_id "
+            "ORDER BY started DESC LIMIT 20"),
+    },
+}
+
+
 async def fetch_cost_summary(agency_id: str = None, days: int = 30) -> Dict[str, Any]:
     """Aggregate cost rows for GET /api/v1/bulletin/costs. Read-only."""
     if not _enabled:
         return {"enabled": False, "reason": "bulletin store not initialised"}
     try:
-        where = "WHERE created_at >= :since"
         params: Dict[str, Any] = {
             "since": (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         }
         if agency_id:
-            where += " AND agency_id = :agency_id"
             params["agency_id"] = agency_id
+        sql = _COST_SUMMARY_SQL[bool(agency_id)]
 
         async with async_session_maker() as s:
-            totals = (await s.execute(text(
-                f"SELECT COALESCE(SUM(cost_usd),0) AS cost, COALESCE(SUM(tokens_in),0) AS tin, "
-                f"COALESCE(SUM(tokens_out),0) AS tout, COALESCE(SUM(api_calls),0) AS calls, "
-                f"COUNT(DISTINCT run_id) AS runs FROM bulletin_cost_logs {where}"
-            ), params)).mappings().first()
+            totals = (await s.execute(text(sql["totals"]), params)).mappings().first()
 
-            by_op = (await s.execute(text(
-                f"SELECT operation, COALESCE(SUM(cost_usd),0) AS cost, "
-                f"COALESCE(SUM(api_calls),0) AS calls FROM bulletin_cost_logs {where} "
-                f"GROUP BY operation ORDER BY cost DESC"
-            ), params)).mappings().all()
+            by_op = (await s.execute(text(sql["by_op"]), params)).mappings().all()
 
-            by_run = (await s.execute(text(
-                f"SELECT run_id, agency_id, COALESCE(SUM(cost_usd),0) AS cost, "
-                f"COALESCE(SUM(api_calls),0) AS calls, MIN(created_at) AS started "
-                f"FROM bulletin_cost_logs {where} GROUP BY run_id, agency_id "
-                f"ORDER BY started DESC LIMIT 20"
-            ), params)).mappings().all()
+            by_run = (await s.execute(text(sql["by_run"]), params)).mappings().all()
 
         runs = int(totals["runs"] or 0)
         total_cost = float(totals["cost"] or 0.0)

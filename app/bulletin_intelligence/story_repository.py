@@ -28,8 +28,10 @@ from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
-# Default DB path; override with BULLETIN_DB_PATH. /tmp is writable on Railway.
-DB_PATH = os.getenv("BULLETIN_DB_PATH", "/tmp/bulletin_stories.db")
+# File path of the store, from BULLETIN_DB_PATH. There is no default location:
+# when the variable is unset or empty the repository keeps everything in memory
+# (the same fallback it uses when the disk is unavailable).
+DB_PATH = os.getenv("BULLETIN_DB_PATH", "")
 
 _lock = threading.Lock()
 
@@ -48,6 +50,10 @@ class _LazyDB:
         if self._conn is not None:
             return self._conn
         if self.degraded:
+            return None
+        if not self.path:
+            logger.info("Story repository: BULLETIN_DB_PATH is not set; using in-memory storage")
+            self.degraded = True
             return None
         try:
             c = sqlite3.connect(self.path, check_same_thread=False)

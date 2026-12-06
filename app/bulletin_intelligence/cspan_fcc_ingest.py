@@ -32,13 +32,10 @@ async def ingest_fcc_gov() -> List[dict]:
                 # defusedxml, not stdlib ElementTree: these parse XML fetched from remote
                 # feeds we do not control. stdlib ET is vulnerable to entity-expansion
                 # (billion-laughs / quadratic blowup), which on the unattended scheduler
-                # would hang the collector rather than fail a request. Falls back to the
-                # stdlib parser if defusedxml is somehow absent, so a missing dependency
-                # degrades collection instead of breaking it.
-                try:
-                    from defusedxml import ElementTree as ET
-                except ImportError:  # pragma: no cover
-                    import xml.etree.ElementTree as ET
+                # would hang the collector rather than fail a request. There is no stdlib
+                # fallback: defusedxml is a pinned requirement, and if it is ever absent
+                # the surrounding handler skips this feed instead of parsing it unsafely.
+                from defusedxml import ElementTree as ET
                 root = ET.fromstring(resp.text)
                 for item in root.findall(".//item"):
                     title = item.findtext("title", "")
