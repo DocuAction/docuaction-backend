@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request, Query  # ← CONTEXT FIX: added Request, Query
-from jose import jwt, JWTError
+from app.core.jwt_codec import JWTError, decode_hs256, encode_hs256
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.config import settings
@@ -180,7 +180,7 @@ def _create_verification_token(user_id: str, email: str, password_hash: str) -> 
         "vfp": _verification_fingerprint(user_id, password_hash, False),
         "exp": datetime.utcnow() + VERIFICATION_TOKEN_EXPIRE,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 
 async def _audit_auth(db, user_id, action, details=None, request=None, correlation_id=None):
@@ -304,7 +304,7 @@ async def verify_email(data: VerifyEmailRequest, request: Request, db: AsyncSess
     if not token:
         raise HTTPException(400, "Verification token is required")
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        payload = decode_hs256(token, settings.SECRET_KEY)
         if payload.get("type") != "email_verification":
             raise HTTPException(400, "Invalid verification token")
         user_id = payload.get("sub")

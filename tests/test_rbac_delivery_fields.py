@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import pytest
-from jose import jwt
+import jwt  # PyJWT: raw minting of forged/expired tokens, deliberately not via the app codec
 
 from app.core.database import get_db
 from app.core.security import ALGORITHM, ROLE_HIERARCHY, create_access_token

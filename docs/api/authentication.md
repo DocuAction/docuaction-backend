@@ -23,7 +23,7 @@ downstream endpoints and RBAC enforcement treat the two identically. See
 
 ## 2. Token Model
 
-- **Algorithm:** HS256 (python-jose 3.4.0).
+- **Algorithm:** HS256 (PyJWT 2.15.1 through `app/core/jwt_codec.py`; python-jose was removed 2026-12-05).
 - **Access token:** short-lived; presented on every request.
 - **Refresh token:** longer-lived; exchanged for new access tokens.
 - **Transport header:**
