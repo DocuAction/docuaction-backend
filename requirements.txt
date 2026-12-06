@@ -38,7 +38,7 @@ python-docx==1.1.2
 pdfplumber==0.11.10
 pikepdf==10.16.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- tagged-structure/artifact edits on the rendered PDF, no new native dependency (ships its own qpdf build)
 beautifulsoup4==4.15.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- parses the rendered HTML to find the chrome/margin bands and decorative elements the postprocess marks as artifacts
-pypdf==6.19.0  # PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- reads back the tagged structure tree to verify it; landscape-page merge
+pypdf==6.21.4  # 6.19.0 -> 6.21.4 closes 18 advisories (2026-12-05), stays on the 6.x line; PDF/UA post-processing (app/reports/engine/pdf_engine.py) -- reads back the tagged structure tree to verify it; landscape-page merge
 openpyxl==3.1.5
 # RSS/Atom from feeds we do not control is parsed with defusedxml rather than
 # stdlib ElementTree, which is vulnerable to entity-expansion (billion-laughs).
@@ -90,8 +90,11 @@ azure-identity==1.25.3
 # reasoning as the starlette pin above. Resolved 2026-09-16 on Python 3.13
 # against fastapi 0.140.13 / sqlalchemy 2.0.35 with `pip check` clean for the
 # application's own dependency graph.
-azure-monitor-opentelemetry==1.8.10
-opentelemetry-api==1.44.0
-opentelemetry-sdk==1.44.0
-opentelemetry-instrumentation-fastapi==0.65b0
-opentelemetry-instrumentation-asyncpg==0.65b0
+# 2026-12-05: api/sdk 1.44.0 -> 1.45.2 (GHSA-xcq7-p3pf-p88h, GHSA-mf5v-w3w3-f6cg:
+# traceparent/tracestate parsing). The distro pins the SDK minor (~=1.45.1 from
+# 1.8.12) and the instrumentations (>=0.66b1,<0.67b0), so all five move together.
+azure-monitor-opentelemetry==1.8.12
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-asyncpg==0.66b2
