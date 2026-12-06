@@ -372,9 +372,11 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
             f"Agency: {agency_id}\n"
             f"Deliver: {auto_deliver}\nLookback: {lookback_hours}h\n\n"
             f"Last error:\n{last_error}\n\n"
-            f"The bulletin was NOT delivered. The watchdog will retry on its next "
-            f"hourly pass; you can also POST /api/v1/bulletin/run/{agency_id}?"
-            f"auto_deliver=true&lookback_hours={lookback_hours} to recover it now."
+            f"The bulletin was NOT delivered. Do not count on an automatic retry: "
+            f"the hourly watchdog runs again only while no briefing at all is stored "
+            f"for today, and an attempt that built a briefing (even an empty one) "
+            f"stops it. To recover it now: POST /api/v1/bulletin/run/{agency_id}?"
+            f"auto_deliver=true&lookback_hours={lookback_hours}"
         ),
         reason_key=f"{label}:{agency_id}",
     )

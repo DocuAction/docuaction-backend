@@ -95,6 +95,9 @@ def test_the_lock_key_is_stable_and_distinct_per_agency_date_and_kind():
     assert key not in others and len(others) == 3
 
 
+_REAL_SEND_ALERT = scheduler.send_alert
+
+
 # ── Database-backed ──────────────────────────────────────────────────────────
 class _NoMemory(dict):
     """The in-process cycle guard as a second process sees it: empty."""
@@ -389,6 +392,10 @@ async def test_an_empty_briefing_is_not_sent_and_does_not_use_up_the_claim(live)
     assert live.sends() == 0
     assert await live.store.rows("bulletin_delivery_log", "id") == []
     assert len(live.alerts) == 1 and "FAILED" in live.alerts[0][0]
+    body = live.alerts[0][1]
+    assert "will retry" not in body, "the watchdog does not retry once a briefing is stored"
+    assert "Do not count on an automatic retry" in body
+    assert f"/api/v1/bulletin/run/{live.agency}?auto_deliver=true" in body
     # Articles arrive; the catch-up can still deliver today's bulletin, once.
     await live.restart(hydrate=False)
     live.engine._briefings.clear()
