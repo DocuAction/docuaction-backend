@@ -207,24 +207,59 @@ async def test_the_wait_is_skipped_when_no_revocation_is_recent(monkeypatch):
     assert slept == []
 
 
-async def test_the_wait_ends_with_the_second_of_the_revocation(monkeypatch):
+async def test_the_wait_is_bounded_when_the_clock_does_not_move_on(monkeypatch):
+    """A sleep that returns at once never lets the second end; the wait still
+    stops, after a fixed number of sleeps."""
     slept = []
 
     async def _sleep(seconds):
         slept.append(seconds)
 
     monkeypatch.setattr(security.asyncio, "sleep", _sleep)
-    await security.wait_out_revocation_second(_Holder(datetime.utcnow()))
-    assert len(slept) == 1
-    assert 0 < slept[0] <= 1.0
+    far = datetime.utcnow() + timedelta(hours=1)
+    await security.wait_out_revocation_second(_Holder(far))
+    assert 1 <= len(slept) <= security.REVOCATION_WAIT_MAX_SLEEPS
+    assert all(0 < s <= security.REVOCATION_WAIT_LIMIT for s in slept)
+    assert security.REVOCATION_WAIT_LIMIT <= 1.1
 
 
-async def test_the_wait_is_bounded_for_a_revocation_time_in_the_future(monkeypatch):
-    slept = []
-
-    async def _sleep(seconds):
-        slept.append(seconds)
-
-    monkeypatch.setattr(security.asyncio, "sleep", _sleep)
+async def test_a_real_wait_for_a_future_revocation_time_stops_at_the_limit():
+    started = time.monotonic()
     await security.wait_out_revocation_second(_Holder(datetime.utcnow() + timedelta(hours=1)))
-    assert slept and max(slept) <= 1.0
+    assert time.monotonic() - started <= security.REVOCATION_WAIT_LIMIT + 0.5
+
+
+async def test_the_clock_is_checked_again_after_a_sleep_that_returned_early(monkeypatch):
+    """The first sleep returns at once. The wait must notice that the second
+    of the revocation has not ended, sleep again, and return only once it has:
+    a token issued straight afterwards is then not revoked."""
+    real_sleep = security.asyncio.sleep
+    calls = []
+
+    async def _sleep(seconds):
+        calls.append(seconds)
+        if len(calls) > 1:
+            await real_sleep(seconds)
+
+    monkeypatch.setattr(security.asyncio, "sleep", _sleep)
+    _wait_for_fresh_second()
+    holder = _Holder(datetime.utcnow())
+
+    await security.wait_out_revocation_second(holder)
+
+    assert len(calls) >= 2, "the wait returned after one sleep without looking at the clock"
+    assert datetime.utcnow().replace(microsecond=0) > holder.tokens_revoked_at.replace(microsecond=0)
+    token = create_token_pair(str(uuid.uuid4()), "reviewer", "x@synthetic-test.docuaction.invalid")
+    payload = security.decode_token(token["access_token"])
+    assert _token_revoked(holder, payload) is False
+
+
+async def test_a_real_wait_ends_after_the_second_of_the_revocation():
+    _wait_for_fresh_second()
+    holder = _Holder(datetime.utcnow())
+    started = time.monotonic()
+
+    await security.wait_out_revocation_second(holder)
+
+    assert time.monotonic() - started <= security.REVOCATION_WAIT_LIMIT + 0.5
+    assert datetime.utcnow().replace(microsecond=0) > holder.tokens_revoked_at.replace(microsecond=0)
