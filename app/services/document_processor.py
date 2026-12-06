@@ -1,18 +1,20 @@
 """
 Document Text Extraction Service
-- Text PDFs → PyPDF2
-- Scanned PDFs → Convert to images → Claude Vision OCR
-- Images (PNG/JPG) → Claude Vision OCR
+- Text PDFs → pypdf, locally, through app/services/pdf_text.py (limits, typed status)
+- Scanned PDFs and images → NOT processed here: this path has no audit hook,
+  so it never sends a document to an external OCR / AI provider
 - DOCX → python-docx
 - TXT/CSV → direct read
 """
 import os
-import io
-import base64
 import logging
 from pathlib import Path
 
+from app.services.pdf_text import PdfStatus, extract_pdf_text, is_pdf_file, user_message
+
 logger = logging.getLogger("docuaction.document_processor")
+
+_TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
 
 
 def extract_text(file_path: str) -> dict:
@@ -22,11 +24,12 @@ def extract_text(file_path: str) -> dict:
     """
     ext = Path(file_path).suffix.lower()
 
-    if ext == ".pdf":
+    # A PDF by content is handled as a PDF whatever the file is called.
+    if ext == ".pdf" or is_pdf_file(file_path):
         return _extract_pdf(file_path)
     elif ext in (".docx", ".doc"):
         return _extract_docx(file_path)
-    elif ext in (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html"):
+    elif ext in _TEXT_SUFFIXES:
         return _extract_text_file(file_path)
     elif ext in (".xlsx", ".xls"):
         return _extract_excel(file_path)
@@ -37,135 +40,31 @@ def extract_text(file_path: str) -> dict:
 
 
 def _extract_pdf(file_path: str) -> dict:
-    """Extract text from PDF. Falls back to vision OCR for scanned PDFs."""
-    text = ""
-    pages = 0
+    """Extract a PDF's text layer locally. Never sends the file anywhere.
 
-    # Strategy 1: PyPDF2 text extraction
-    try:
-        from PyPDF2 import PdfReader
-        reader = PdfReader(file_path)
-        pages = len(reader.pages)
-        page_texts = []
-        for page in reader.pages:
-            t = page.extract_text()
-            if t:
-                page_texts.append(t.strip())
-        text = "\n\n".join(page_texts)
-    except Exception as e:
-        logger.warning(f"PyPDF2 failed: {e}")
+    `status` is the PdfStatus value; `method` keeps the names callers knew
+    (text_extraction, partial_extraction, failed).
+    """
+    result = extract_pdf_text(file_path)
+    pages = result.pages
 
-    # Check if we got meaningful text
-    word_count = len(text.split()) if text else 0
-
-    if word_count > 50:
+    if result.ok:
+        word_count = len(result.text.split())
+        method = "text_extraction" if word_count > 50 else "partial_extraction"
         logger.info(f"PDF text extraction: {word_count} words from {pages} pages")
-        return {"text": text, "method": "text_extraction", "pages": pages, "word_count": word_count}
+        return {"text": result.text, "method": method, "pages": pages, "word_count": word_count,
+                "status": result.status.value, "truncated": result.truncated}
 
-    # Strategy 2: Claude Vision OCR (for scanned/image PDFs)
-    logger.info(f"PDF has minimal text ({word_count} words). Attempting vision OCR...")
-    try:
-        ocr_text = _claude_vision_pdf(file_path)
-        if ocr_text and len(ocr_text.split()) > 20:
-            logger.info(f"Vision OCR extracted {len(ocr_text.split())} words")
-            return {"text": ocr_text, "method": "vision_ocr", "pages": pages, "word_count": len(ocr_text.split())}
-    except Exception as e:
-        logger.warning(f"Vision OCR failed: {e}")
-
-    # Return whatever we have
-    if text:
-        return {"text": text, "method": "partial_extraction", "pages": pages, "word_count": word_count}
-
-    return {"text": "", "method": "failed", "pages": pages, "word_count": 0, "error": "No text could be extracted"}
-
-
-def _claude_vision_pdf(file_path: str) -> str:
-    """Send PDF to Claude as a document for vision-based text extraction."""
-    from app.core.config import settings
-
-    with open(file_path, "rb") as f:
-        pdf_data = base64.standard_b64encode(f.read()).decode("utf-8")
-
-    # Check file size (Claude limit ~32MB for documents)
-    file_size = os.path.getsize(file_path)
-    if file_size > 30 * 1024 * 1024:
-        logger.warning(f"PDF too large for vision OCR: {file_size // 1024}KB")
-        return ""
-
-    try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-
-        response = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=8000,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "document",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "application/pdf",
-                            "data": pdf_data,
-                        },
-                    },
-                    {
-                        "type": "text",
-                        "text": "Extract ALL text content from this document. Preserve the structure, headings, tables, and formatting as much as possible. Return only the extracted text, nothing else. If there are tables, format them with pipes (|). Include all numbers, dates, names, and data points.",
-                    },
-                ],
-            }],
-        )
-
-        return response.content[0].text.strip()
-    except Exception as e:
-        logger.error(f"Claude vision PDF extraction failed: {e}")
-        return ""
+    logger.info(f"PDF not extracted: status={result.status.value}")
+    return {"text": "", "method": "failed", "pages": pages, "word_count": 0,
+            "status": result.status.value, "error": user_message(result.status, result.limit)}
 
 
 def _extract_image(file_path: str) -> dict:
-    """Extract text from an image using Claude Vision."""
-    from app.core.config import settings
-
-    ext = Path(file_path).suffix.lower()
-    media_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}
-    media_type = media_types.get(ext, "image/png")
-
-    with open(file_path, "rb") as f:
-        image_data = base64.standard_b64encode(f.read()).decode("utf-8")
-
-    try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-
-        response = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=4000,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": media_type,
-                            "data": image_data,
-                        },
-                    },
-                    {
-                        "type": "text",
-                        "text": "Extract ALL text visible in this image. Preserve structure and formatting. If there are tables, use pipe formatting. Return only the text content.",
-                    },
-                ],
-            }],
-        )
-
-        text = response.content[0].text.strip()
-        return {"text": text, "method": "vision_ocr", "pages": 1, "word_count": len(text.split())}
-    except Exception as e:
-        logger.error(f"Image OCR failed: {e}")
-        return {"text": "", "method": "failed", "pages": 1, "word_count": 0, "error": str(e)}
+    """Images need OCR. This path has no audit hook, so it never calls an
+    external provider; the outcome is always `ocr_disabled`."""
+    return {"text": "", "method": "ocr_disabled", "pages": 1, "word_count": 0,
+            "status": PdfStatus.OCR_DISABLED.value, "error": user_message(PdfStatus.OCR_DISABLED)}
 
 
 def _extract_docx(file_path: str) -> dict:
@@ -191,6 +90,8 @@ def _extract_docx(file_path: str) -> dict:
 def _extract_text_file(file_path: str) -> dict:
     """Extract text from plain text files."""
     try:
+        if is_pdf_file(file_path):
+            return _extract_pdf(file_path)
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
         return {"text": text, "method": "direct_read", "pages": 1, "word_count": len(text.split())}

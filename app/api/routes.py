@@ -496,13 +496,23 @@ async def process_file(
     await db.commit()
     await db.refresh(doc)
     # Extract text properly
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+    )
     try:
-        text = await extract_text(str(fpath), ext.replace(".", ""))
+        text = await extract_text(str(fpath), ext.replace(".", ""),
+                                  transfer_audit=make_transfer_audit(db, user, doc))
+    except DocumentExtractionError as e:
+        # Known outcome (encrypted, scanned, damaged, over a limit): a clear
+        # 4xx with a machine code, never a 500 and never the file as text.
+        doc.status = "failed"
+        await db.commit()
+        raise extraction_http_exception(e)
     except Exception as e:
         doc.status = "failed"
         await db.commit()
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         doc.status = "failed"
         await db.commit()
@@ -669,11 +679,17 @@ async def generate_output(
     from app.services.plan_enforcement import check_ai_action_limit
     await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
     # Extract text PROPERLY using document_extractor
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+    )
     try:
-        text = await extract_text(doc.file_path, doc.file_type)
+        text = await extract_text(doc.file_path, doc.file_type,
+                                  transfer_audit=make_transfer_audit(db, user, doc))
+    except DocumentExtractionError as e:
+        raise extraction_http_exception(e)
     except Exception as e:
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         raise HTTPException(400, "Could not extract readable text from this document. Try uploading a text-based PDF or DOCX file.")
 

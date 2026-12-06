@@ -52,9 +52,14 @@ async def process_claim_from_document(
         raise HTTPException(404, "Document not found")
     
     # Extract text from document
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+    )
     try:
-        text = await extract_text(doc.file_path, doc.file_type)
+        text = await extract_text(doc.file_path, doc.file_type,
+                                  transfer_audit=make_transfer_audit(db, user, doc))
+    except DocumentExtractionError as e:
+        raise extraction_http_exception(e)
     except Exception as e:
         # CodeQL py/stack-trace-exposure (alert #6): the raw exception could
         # echo doc.file_path (internal storage path/key) back to the caller.

@@ -75,11 +75,17 @@ async def compare_documents_endpoint(
             raise HTTPException(404, f"Document {doc_id} not found")
 
         # Extract text
-        from app.services.document_extractor import extract_text
+        from app.services.document_extractor import (
+            DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+        )
         try:
-            text = await extract_text(doc.file_path, doc.file_type)
+            text = await extract_text(doc.file_path, doc.file_type,
+                                      transfer_audit=make_transfer_audit(db, user, doc))
+        except DocumentExtractionError as e:
+            raise extraction_http_exception(e)
         except Exception as e:
-            raise HTTPException(500, f"Failed to read {doc.filename}: {str(e)}")
+            logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+            raise HTTPException(500, "Failed to read document.")
 
         if not text or len(text.strip()) < 20:
             raise HTTPException(400, f"Could not extract text from {doc.filename}")
@@ -166,11 +172,17 @@ async def extract_structured_endpoint(
     if not doc:
         raise HTTPException(404, "Document not found")
 
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_http_exception, make_transfer_audit,
+    )
     try:
-        text = await extract_text(doc.file_path, doc.file_type)
+        text = await extract_text(doc.file_path, doc.file_type,
+                                  transfer_audit=make_transfer_audit(db, user, doc))
+    except DocumentExtractionError as e:
+        raise extraction_http_exception(e)
     except Exception as e:
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
 
     if not text or len(text.strip()) < 20:
         raise HTTPException(400, "Could not extract text from document")
