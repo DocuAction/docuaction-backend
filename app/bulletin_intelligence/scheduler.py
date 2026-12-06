@@ -199,6 +199,8 @@ async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
             if done:
                 logger.info(f"{label}: delivery for {agency_id} on {today} is already "
                             f"recorded - nothing to do")
+                if catch_up:
+                    await _alert_if_delivery_unconfirmed(agency_id, today)
                 return {"agency_id": agency_id, "status": "already_done"}
         return await _run_cycle_with_retry(
             agency_id, label=label, auto_deliver=auto_deliver,
@@ -209,9 +211,94 @@ async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
         await _unlock(conn, key)
 
 
+# A delivery younger than this may simply still be in progress.
+UNCONFIRMED_AFTER_S = 300
+
+
+async def _alert_if_delivery_unconfirmed(agency_id: str, day) -> None:
+    """Tell a person, once a day, when today's briefing exists but its scheduled
+    e-mail was never confirmed. Sends nothing to recipients and changes no row.
+
+    The briefing is saved before the e-mail, so a process that stops between the
+    two leaves a briefing with no delivery time. Every later catch-up then finds
+    "a briefing for today" and correctly does not send a second one - which,
+    without this alert, would mean nobody is told the e-mail may not have gone.
+    Never raises: a database that cannot be read is logged and left for the
+    next hourly pass.
+    """
+    try:
+        from app.bulletin_intelligence import bulletin_store
+        claim = await bulletin_store.scheduled_delivery_claim(agency_id, day.isoformat())
+        result = str((claim or {}).get("result") or "")
+        if result in ("delivered", "dry_run"):
+            return
+        start, end = et_day_bounds_utc(day)
+        briefings = await bulletin_store.todays_briefing_deliveries(agency_id, start, end)
+    except Exception as e:
+        logger.warning(f"Unconfirmed-delivery check for {agency_id} ({day}) skipped: {e}")
+        return
+    if any(b["delivered_at"] for b in briefings):
+        return  # an e-mail did go out today (an operator's send, for example)
+
+    now = datetime.now(timezone.utc)
+    if claim:
+        since = et_instant(claim.get("sent_at"))
+        briefing_id = claim.get("briefing_id") or (briefings[-1]["briefing_id"] if briefings else "")
+    elif briefings:
+        since = briefings[-1]["generated_at"]
+        briefing_id = briefings[-1]["briefing_id"]
+    else:
+        return
+    if since is not None and (now - since).total_seconds() < UNCONFIRMED_AFTER_S:
+        return  # may still be in progress; the next pass looks again
+
+    if result == "started":
+        state = ("a scheduled send was STARTED and never confirmed. The process may have "
+                 "stopped just before the e-mail, or just after it")
+    elif result == "error":
+        state = "the scheduled send was attempted and recorded as FAILED"
+    else:
+        state = ("a briefing was generated and stored, and no scheduled send is recorded "
+                 "for it")
+    await send_alert(
+        subject=f"[DocuAction] Bulletin e-mail NOT CONFIRMED — {agency_id} ({day})",
+        body=(f"Today's briefing for {agency_id} ({day}, ET) is stored and live, but its "
+              f"e-mail is not confirmed: {state}.\n\n"
+              f"Briefing: {briefing_id}\n\n"
+              f"The e-mail may or may not have gone out. The scheduler will NOT send it "
+              f"(again) by itself. Check with a recipient or the mail provider's activity "
+              f"log; to send it: POST /api/v1/bulletin/send/{agency_id}/{briefing_id}"),
+        # A failed send shares the key of the alert raised when it failed, so one
+        # process does not report the same failure twice in a day.
+        reason_key=(f"send-failed:{agency_id}" if result == "error"
+                    else f"unconfirmed:{agency_id}"),
+    )
+
+
+def et_instant(value):
+    """An aware datetime from an ISO string or datetime (naive taken as UTC), or None."""
+    if value is None or value == "":
+        return None
+    if not hasattr(value, "astimezone"):
+        try:
+            value = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 async def _guard_alert(agency_id: str, label: str, day, *, catch_up: bool,
-                       detail: str) -> None:
-    if catch_up:
+                       detail: str, sends: bool = True) -> None:
+    if not sends:
+        # The Sunday preview e-mails nothing, so there is no second copy to warn of.
+        subject = f"[DocuAction] Bulletin preview ran WITHOUT its single-run guard — {agency_id} ({day})"
+        body = (f"The {label} for {agency_id} on {day} (ET) ran, but the database could "
+                f"not provide the single-run lock.\n\n"
+                f"Detail: {detail}\n\n"
+                f"This run sends no e-mail. If a second instance was running at the same "
+                f"time, the preview may have been generated twice (cost only).")
+        key = f"single-run:unguarded-preview:{agency_id}"
+    elif catch_up:
         subject = f"[DocuAction] Bulletin catch-up HELD — {agency_id} ({day})"
         body = (f"The {label} for {agency_id} on {day} (ET) did not run because the "
                 f"database could not confirm whether today's bulletin was already sent.\n\n"
@@ -510,7 +597,10 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
     label, lookback = plan
     for agency in list_agencies():
         if _has_briefing_for_today(agency.agency_id):
-            continue  # already delivered/generated today — nothing to heal
+            # Already generated today — nothing to heal. But "generated" is not
+            # "e-mailed": say so, once, if the e-mail was never confirmed.
+            await _alert_if_delivery_unconfirmed(agency.agency_id, et_date(now_et))
+            continue
         logger.warning(
             f"Catch-up ({source}): no briefing for {agency.agency_id} today and it's "
             f"{now_et.strftime('%H:%M %Z')} — running {label} now"

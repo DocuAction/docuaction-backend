@@ -586,3 +586,171 @@ async def test_approve_does_not_stamp_a_delivery_time_when_the_send_failed(live)
     live.mail_status = 200
     sent = await engine.approve_and_deliver(bid)
     assert sent["status"] == "delivered" and engine._briefings[bid].delivered_at
+
+
+# ── Independent review 2026-12-06: F1, F5, F6, F8 ────────────────────────────
+class _Killed(BaseException):
+    """The process stopping. Not an Exception, so nothing in the code handles it."""
+
+
+def _today():
+    return scheduler.et_date(datetime.now(UTC)).isoformat()
+
+
+async def _next_process_catches_up(live, monkeypatch, *, hydrate=True, passes=1):
+    monkeypatch.setattr(scheduler, "UNCONFIRMED_AFTER_S", 0)
+    await live.restart(hydrate=hydrate)
+    live.alerts.clear()
+    for _ in range(passes):
+        await scheduler.ensure_todays_briefing(source="watchdog")
+
+
+def _assert_one_unconfirmed_alert(live, briefing_id, *, key=None):
+    assert len(live.alerts) == 1, live.alerts
+    subject, body, reason_key = live.alerts[0]
+    assert "NOT CONFIRMED" in subject
+    assert reason_key == (key or f"unconfirmed:{live.agency}")
+    assert briefing_id in body
+    assert f"/api/v1/bulletin/send/{live.agency}/{briefing_id}" in body
+    assert "may or may not have gone out" in body
+    assert "@" not in body, "no address in an alert"
+
+
+@pytest.mark.parametrize("hydrate", [True, False], ids=["memory restored", "memory empty"])
+async def test_killed_after_the_save_and_before_the_claim_alerts_and_does_not_send(
+        live, monkeypatch, hydrate):
+    real = live.engine._deliver_once
+
+    async def _dies(*_args, **_kwargs):
+        raise _Killed()
+
+    monkeypatch.setattr(live.engine, "_deliver_once", _dies)
+    with pytest.raises(_Killed):
+        await scheduler.run_weekday_delivery(live.agency)
+    monkeypatch.setattr(live.engine, "_deliver_once", real)
+    stored = await live.briefings()
+    assert len(stored) == 1 and stored[0]["delivered_at"] == ""
+    assert await live.store.rows("bulletin_delivery_log", "id") == []
+    assert live.sends() == 0
+
+    await _next_process_catches_up(live, monkeypatch, hydrate=hydrate)
+    assert live.sends() == 0, "never an automatic send for a briefing that already exists"
+    assert len(await live.briefings()) == 1, "and no second briefing"
+    _assert_one_unconfirmed_alert(live, stored[0]["briefing_id"])
+    assert "no scheduled send is recorded" in live.alerts[0][1]
+
+
+@pytest.mark.parametrize("hydrate", [True, False], ids=["memory restored", "memory empty"])
+async def test_killed_after_the_claim_and_before_the_send_alerts_and_does_not_send(
+        live, monkeypatch, hydrate):
+    real = live.engine.deliver_briefing
+
+    async def _dies(*_args, **_kwargs):
+        raise _Killed()
+
+    monkeypatch.setattr(live.engine, "deliver_briefing", _dies)
+    with pytest.raises(_Killed):
+        await scheduler.run_weekday_delivery(live.agency)
+    monkeypatch.setattr(live.engine, "deliver_briefing", real)
+    stored = await live.briefings()
+    assert await live.store.rows("bulletin_delivery_log", "result") == [("started",)]
+    assert live.sends() == 0
+
+    await _next_process_catches_up(live, monkeypatch, hydrate=hydrate, passes=2)
+    assert live.sends() == 0 and len(await live.briefings()) == 1
+    assert await live.store.rows("bulletin_delivery_log", "result") == [("started",)], \
+        "the claim row is not rewritten by the check"
+    # Two passes raised it twice here because send_alert is stubbed; both carry
+    # the one reason key that send_alert collapses to one e-mail a day.
+    assert {a[2] for a in live.alerts} == {f"unconfirmed:{live.agency}"}
+    live.alerts[:] = live.alerts[:1]
+    _assert_one_unconfirmed_alert(live, stored[0]["briefing_id"])
+    assert "STARTED and never confirmed" in live.alerts[0][1]
+
+
+async def test_the_unconfirmed_alert_is_sent_once_a_day_by_the_real_alert_function(
+        live, monkeypatch):
+    """With the real send_alert: two hourly passes, one alert e-mail."""
+    async def _dies(*_args, **_kwargs):
+        raise _Killed()
+
+    real_deliver = live.engine.deliver_briefing
+    monkeypatch.setattr(live.engine, "deliver_briefing", _dies)
+    with pytest.raises(_Killed):
+        await scheduler.run_weekday_delivery(live.agency)
+    monkeypatch.setattr(live.engine, "deliver_briefing", real_deliver)
+
+    monkeypatch.setattr(scheduler, "UNCONFIRMED_AFTER_S", 0)
+    monkeypatch.setenv("SENDGRID_API_KEY", "synthetic-key")
+    monkeypatch.setattr(scheduler, "send_alert", _REAL_SEND_ALERT)
+    await live.restart(hydrate=True)
+    before = live.sends()
+    await scheduler.ensure_todays_briefing(source="watchdog")
+    await scheduler.ensure_todays_briefing(source="watchdog")
+    assert live.sends() - before == 1, "one alert e-mail, to the alert address only"
+    sent = json.loads(live.http.requests[-1].content)
+    assert [t["email"] for t in sent["personalizations"][0]["to"]] == [scheduler.ALERT_EMAIL]
+    assert "NOT CONFIRMED" in sent["subject"]
+
+
+async def test_a_delivery_still_in_progress_is_not_reported(live, monkeypatch):
+    async def _dies(*_args, **_kwargs):
+        raise _Killed()
+
+    real = live.engine.deliver_briefing
+    monkeypatch.setattr(live.engine, "deliver_briefing", _dies)
+    with pytest.raises(_Killed):
+        await scheduler.run_weekday_delivery(live.agency)
+    monkeypatch.setattr(live.engine, "deliver_briefing", real)
+    await live.restart(hydrate=True)
+    live.alerts.clear()
+    assert scheduler.UNCONFIRMED_AFTER_S == 300
+    await scheduler.ensure_todays_briefing(source="startup")
+    assert live.alerts == [] and live.sends() == 0, "a claim seconds old may still be sending"
+
+
+@pytest.mark.parametrize("hydrate", [True, False], ids=["memory restored", "memory empty"])
+async def test_a_confirmed_delivery_raises_no_alert(live, monkeypatch, hydrate):
+    await scheduler._job_weekday()
+    assert live.sends() == 1
+    await _next_process_catches_up(live, monkeypatch, hydrate=hydrate, passes=2)
+    assert live.alerts == [] and live.sends() == 1
+
+
+async def test_a_failed_send_is_reported_again_by_a_new_process_under_the_same_key(
+        live, monkeypatch):
+    live.mail_status = 500
+    await scheduler._job_weekday()
+    first_key = live.alerts[0][2]
+    stored = await live.briefings()
+    live.mail_status = 200
+    await _next_process_catches_up(live, monkeypatch)
+    assert live.sends() == 1, "the failed attempt; nothing since"
+    _assert_one_unconfirmed_alert(live, stored[0]["briefing_id"], key=first_key)
+    assert "recorded as FAILED" in live.alerts[0][1]
+
+
+async def test_no_alert_once_an_operator_has_sent_the_unconfirmed_briefing(live, monkeypatch):
+    async def _dies(*_args, **_kwargs):
+        raise _Killed()
+
+    real = live.engine.deliver_briefing
+    monkeypatch.setattr(live.engine, "deliver_briefing", _dies)
+    with pytest.raises(_Killed):
+        await scheduler.run_weekday_delivery(live.agency)
+    monkeypatch.setattr(live.engine, "deliver_briefing", real)
+    await live.restart(hydrate=True)
+    briefing_id = (await live.briefings())[0]["briefing_id"]
+    sent = await live.engine.send_briefing_email(briefing_id)
+    assert sent["status"] == "delivered" and live.sends() == 1
+    await _next_process_catches_up(live, monkeypatch, passes=2)
+    assert live.alerts == [] and live.sends() == 1
+
+
+async def test_the_unconfirmed_check_never_raises_when_the_database_is_down(
+        live, monkeypatch):
+    await scheduler._job_weekday()
+    _database_down(live, monkeypatch)
+    live.alerts.clear()
+    await scheduler._alert_if_delivery_unconfirmed(live.agency, scheduler.et_date(datetime.now(UTC)))
+    assert live.alerts == []

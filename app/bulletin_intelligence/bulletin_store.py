@@ -975,3 +975,42 @@ async def briefing_generated_between(agency_id: str, start_utc: datetime,
         if start_utc <= at < end_utc:
             return True
     return False
+
+
+async def todays_briefing_deliveries(agency_id: str, start_utc: datetime,
+                                     end_utc: datetime) -> List[Dict[str, Any]]:
+    """The stored briefings generated in [start, end) for the agency, oldest
+    first, as {briefing_id, generated_at, delivered_at}. Read-only.
+
+    Used to notice a delivery that was started and never confirmed. Only the
+    rows of that day are opened; the delivery time lives inside the row's JSON.
+    """
+    try:
+        async with async_session_maker() as s:
+            rows = (await s.execute(
+                text("SELECT briefing_id, generated_at FROM bulletin_briefings "
+                     "WHERE agency_id = :aid"), {"aid": agency_id})).fetchall()
+            found = []
+            for briefing_id, value in rows:
+                try:
+                    at = datetime.fromisoformat(str(value))
+                except (TypeError, ValueError):
+                    continue
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if start_utc <= at < end_utc:
+                    found.append((at, briefing_id))
+            out = []
+            for at, briefing_id in sorted(found):
+                data = (await s.execute(
+                    text("SELECT data FROM bulletin_briefings WHERE briefing_id = :bid"),
+                    {"bid": briefing_id})).scalar()
+                try:
+                    delivered = str((json.loads(data) or {}).get("delivered_at") or "")
+                except (TypeError, ValueError):
+                    delivered = ""
+                out.append({"briefing_id": briefing_id, "generated_at": at,
+                            "delivered_at": delivered})
+        return out
+    except Exception as e:
+        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
