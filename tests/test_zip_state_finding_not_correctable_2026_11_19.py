@@ -109,7 +109,9 @@ def test_the_rule_still_asks_for_human_review_and_is_listed_as_not_correctable()
     assert qr.NON_CORRECTABLE_RULES.isdisjoint(qr.AUTO_SAFE_RULES)
     # The emitted authority (HUMAN_REQUIRED) is pinned by
     # tests/test_rce_pipeline.py::test_zip_state_mismatch_is_reported_not_corrected.
-    assert qr.RULE_BY_ID["FMT-003"].version == "1.0.0"
+    # 1.0.0 -> 1.1.0 on 2026-12-05 for the prefix-201 table correction only;
+    # this change (2026-11-19) left the version alone.
+    assert qr.RULE_BY_ID["FMT-003"].version == "1.1.0"
 
 
 def test_a_correction_is_refused_and_records_nothing(client, flag):

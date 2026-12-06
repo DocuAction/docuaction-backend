@@ -1205,7 +1205,8 @@ RULES: Tuple[Rule, ...] = (
     Rule("FMT-001", CAT_FORMAT, "1.0.0",
          "ZIP leading zero preserved", _fmt_001, LOW),
     Rule("FMT-002", CAT_FORMAT, "1.0.0", "State is a USPS code", _fmt_002, MEDIUM),
-    Rule("FMT-003", CAT_FORMAT, "1.0.0", "ZIP/state consistency", _fmt_003, MEDIUM),
+    # 1.1.0 (2026-12-05): prefix 201 corrected from DC to {VA, WV}; see _load_zip3.
+    Rule("FMT-003", CAT_FORMAT, "1.1.0", "ZIP/state consistency", _fmt_003, MEDIUM),
     Rule("FMT-004", CAT_FORMAT, "1.0.0", "No embedded tabs", _fmt_004, LOW),
     Rule("FMT-005", CAT_FORMAT, "1.0.0",
          "Contact phone complete", _fmt_005, INFO),
@@ -1437,7 +1438,7 @@ def _load_zip3() -> None:
         (10, 27, "MA"), (28, 29, "RI"), (30, 38, "NH"), (39, 49, "ME"),
         (50, 59, "VT"), (60, 69, "CT"), (70, 89, "NJ"),
         (100, 149, "NY"), (150, 196, "PA"), (197, 199, "DE"),
-        (200, 205, "DC"), (206, 219, "MD"), (220, 246, "VA"),
+        (200, 200, "DC"), (202, 205, "DC"), (206, 219, "MD"), (220, 246, "VA"),
         (247, 268, "WV"), (270, 289, "NC"), (290, 299, "SC"),
         (300, 319, "GA"), (320, 349, "FL"), (350, 369, "AL"),
         (370, 385, "TN"), (386, 397, "MS"), (400, 427, "KY"),
@@ -1455,6 +1456,15 @@ def _load_zip3() -> None:
     for start, end, state in table:
         for prefix in range(start, end + 1):
             _ZIP3_TO_STATES.setdefault(prefix, set()).add(state)
+    # Prefixes whose allocation was checked against published reference data
+    # (FMT-003 1.1.0, 2026-12-05). A prefix may belong to more than one state.
+    #   201: was listed as DC (inside the 200-205 range), which flagged valid
+    #   Northern Virginia addresses such as 20152 Chantilly. USPS DMM labeling
+    #   list L002 (effective 2026-12-01) labels 201 "DULLES VA 201". Census 2020
+    #   ZCTA-to-county relationships put all 45 ZCTAs of 201 in Virginia, one of
+    #   them (20135) also partly in West Virginia, and none in DC.
+    for prefix, states in {201: {"VA", "WV"}}.items():
+        _ZIP3_TO_STATES[prefix] = set(states)
 
 
 _load_zip3()
