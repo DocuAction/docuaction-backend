@@ -144,10 +144,11 @@ login paths resolve to the same account and RBAC context.
 - The HS256 `SECRET_KEY` and the Entra confidential-client secret are sourced from
   the environment / Azure Key Vault and are **never committed** to source control.
 - Access tokens are short-lived; revocation is available to invalidate sessions.
-- Entra ID-token validation (`AZURE_AD_ID_TOKEN_VALIDATION`): `audit` (default) is
-  observation, not remediation - a token with a bad or absent signature is still
-  accepted and only logged; only `enforce` rejects it. See
-  `../SSO_ID_TOKEN_ENFORCEMENT_PROPOSAL.md`.
+- Entra ID-token validation is always enforced: a sign-in proceeds only on claims
+  from a token whose RS256 signature, issuer, audience, expiry, tenant and nonce
+  all validated (403 otherwise; 502 if the tenant keys cannot be fetched).
+  `AZURE_AD_ID_TOKEN_VALIDATION` is still read but has no effect; the former
+  `audit` mode, which accepted an unverified token, has been removed.
 - Failed authentication and authorization decisions are audit-logged without
   exposing PHI/PII or secrets.
 

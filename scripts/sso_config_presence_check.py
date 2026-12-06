@@ -85,12 +85,17 @@ def main(argv=None) -> int:
     print("SSO enabled by code (all three required settings SET): "
           + ("YES" if not missing else "NO - UNSET: " + ", ".join(missing)))
     mode = (env.get("AZURE_AD_ID_TOKEN_VALIDATION") or "").strip().lower()
+    # On code from 2026-12-06 the setting has no effect: validation is always
+    # enforced. On older code 'audit' (or unset, or unrecognised) ACCEPTS an
+    # unverified token. This script cannot tell which code is deployed.
     if mode in MODES:
-        print(f"ID-token validation mode: {mode}")
+        print(f"ID-token validation setting: {mode} (ignored by code that always enforces)")
     elif mode:
-        print("ID-token validation mode: unrecognised (treated as audit)")
+        print("ID-token validation setting: unrecognised (ignored by code that always enforces; "
+              "treated as audit by older code)")
     else:
-        print("ID-token validation mode: UNSET (code default audit; absent on code without this setting)")
+        print("ID-token validation setting: UNSET (always enforced on current code; "
+              "audit on older code)")
     return 0
 
 

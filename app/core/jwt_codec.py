@@ -166,25 +166,24 @@ def decode_hs256(token: Any, secret: Any) -> dict:
     return claims
 
 
-def unverified_header(token: Any) -> dict:
-    """The token's header WITHOUT verifying anything. For routing only (reading
-    ``kid``); never a basis for trusting the token or choosing an algorithm."""
-    try:
-        return dict(_pyjwt.get_unverified_header(token))
-    except Exception as exc:  # noqa: BLE001
-        raise _translate(exc) from None
+def unverified_alg_and_kid(token: Any) -> tuple:
+    """``(alg, kid)`` from the token's header, WITHOUT verifying anything.
 
-
-def unverified_claims(token: Any) -> dict:
-    """The token's claims WITHOUT verifying signature, expiry or anything else.
-
-    Exists only for the Entra 'audit' fallback in app/api/azure_auth_routes.py,
-    which is a documented operator-controlled mode. Do not add callers.
+    The only unverified read this module offers, and deliberately this narrow: two
+    values, each a ``str`` or ``None``. It exists so the Entra validator can refuse
+    a non-RS256 token early and pick which tenant key to verify with. It returns no
+    claim and no other header member (``jku``, ``jwk``, ``x5u``, ``x5c`` are never
+    exposed), so nothing read here can identify a user or be used to choose a key
+    source. The algorithm actually used to verify is fixed inside
+    ``decode_rs256_jwk``; this ``alg`` cannot widen it. There is no function in this
+    module that returns the payload of an unverified token.
     """
     try:
-        return _pyjwt.decode(token, options={"verify_signature": False})
+        header = _pyjwt.get_unverified_header(token)
     except Exception as exc:  # noqa: BLE001
         raise _translate(exc) from None
+    alg, kid = header.get("alg"), header.get("kid")
+    return (alg if isinstance(alg, str) else None, kid if isinstance(kid, str) else None)
 
 
 def _rsa_public_key(jwk: Any) -> RSAPublicKey:

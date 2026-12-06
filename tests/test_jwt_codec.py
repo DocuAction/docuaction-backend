@@ -251,12 +251,12 @@ MALFORMED = ["", " ", "abc", "a.b", "a.b.c", "a.b.c.d", "..", "...", ".", None, 
 
 @pytest.mark.parametrize("token", MALFORMED, ids=[repr(t)[:24] for t in MALFORMED])
 def test_malformed_input_raises_jwterror_and_nothing_else(token):
-    fns = [lambda t: codec.decode_hs256(t, VECTOR_KEY), codec.unverified_claims]
+    fns = [lambda t: codec.decode_hs256(t, VECTOR_KEY)]
     # Three of the cases carry a well-formed HEADER segment and nothing usable
     # after it; reading the header of those is legitimate (the Entra validator
     # then rejects on alg/kid). Every other case must fail the header read too.
     if not (isinstance(token, str) and token.startswith("eyJhbGciOiJIUzI1NiJ9.")):
-        fns.append(codec.unverified_header)
+        fns.append(codec.unverified_alg_and_kid)
     for fn in fns:
         with pytest.raises(JWTError):
             fn(token)
@@ -361,11 +361,71 @@ def test_legacy_auth_module_ignores_a_configured_algorithm(monkeypatch):
     assert ei.value.status_code == 401
 
 
-def test_unverified_claims_is_exactly_that():
-    """Pins what the Entra audit-mode fallback relies on, so nobody mistakes it
-    for a check: it returns the claims of an expired, wrongly-signed token."""
-    assert codec.unverified_claims(JOSE_EXPIRED_ACCESS)["type"] == "access"
-    assert codec.unverified_claims(_hs(_access(role="admin"), OTHER_KEY))["role"] == "admin"
+def test_the_codec_cannot_return_the_payload_of_an_unverified_token():
+    """The Entra audit-mode fallback is gone, and with it the only function that
+    read claims without verifying them. Nothing may bring it back quietly."""
+    import ast
+    import inspect
+
+    assert not hasattr(codec, "unverified_claims")
+    assert not hasattr(codec, "unverified_header")
+    src = inspect.getsource(codec)
+    tree = ast.parse(src)
+    # no keyword or dict key named verify_signature / verify anywhere in the module's code
+    for node in ast.walk(tree):
+        if isinstance(node, ast.keyword):
+            assert node.arg not in ("verify", "verify_signature"), node.arg
+        if isinstance(node, ast.Dict):
+            for k in node.keys:
+                assert not (isinstance(k, ast.Constant) and k.value == "verify_signature")
+    # the one unverified read returns exactly two strings-or-None, never a mapping
+    token = _hs({**_access(role="admin"), "exp": 1}, OTHER_KEY)
+    assert codec.unverified_alg_and_kid(token) == ("HS256", None)
+
+
+def test_unverified_alg_and_kid_exposes_nothing_else():
+    import base64 as b64
+    import json as _json
+
+    def seg(obj):
+        return b64.urlsafe_b64encode(_json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    hostile = {"alg": "RS256", "kid": "k1", "jku": "https://evil.example/keys", "x5u": "https://evil.example/c",
+               "jwk": {"kty": "RSA", "n": "AQAB", "e": "AQAB"}, "x5c": ["AAAA"], "typ": "JWT"}
+    assert codec.unverified_alg_and_kid(f"{seg(hostile)}.{seg({'sub': 'x'})}.sig") == ("RS256", "k1")
+    # A kid or alg that is not a string never comes back as one: the read either
+    # refuses the token (JWTError, which the validator reports as malformed) or
+    # returns None in that position.
+    for kid in (7, ["k1"], {"a": 1}, None, True):
+        try:
+            alg, got = codec.unverified_alg_and_kid(f"{seg({'alg': 'RS256', 'kid': kid})}.{seg({})}.sig")
+        except JWTError:
+            continue
+        assert (alg, got) == ("RS256", None)
+    for alg in (None, 5, ["RS256"]):
+        try:
+            got = codec.unverified_alg_and_kid(f"{seg({'alg': alg, 'kid': 'k'})}.{seg({})}.sig")[0]
+        except JWTError:
+            continue
+        assert got is None
+
+
+def test_the_unverified_header_read_has_exactly_one_caller():
+    """It may select a key in the Entra validator and nothing else."""
+    import ast
+    from pathlib import Path
+
+    app_dir = Path(codec.__file__).resolve().parents[1]
+    callers = {}
+    for p in app_dir.rglob("*.py"):
+        if p.name == "jwt_codec.py":
+            continue
+        n = sum(1 for node in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
+                if isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", "")) == "unverified_alg_and_kid")
+        if n:
+            callers[str(p.relative_to(app_dir)).replace("\\", "/")] = n
+    assert callers == {"api/azure_auth_routes.py": 1}, callers
 
 
 # ═══ 3. Same failures at the application boundary: status codes ══════════════════
@@ -985,7 +1045,7 @@ def test_codec_exposes_no_algorithm_parameter():
     `algorithm(s)` argument, a caller could widen it."""
     import inspect
     for fn in (codec.encode_hs256, codec.decode_hs256, codec.decode_rs256_jwk,
-               codec.unverified_claims, codec.unverified_header):
+               codec.unverified_alg_and_kid):
         params = inspect.signature(fn).parameters
         assert not [p for p in params if "alg" in p.lower()], fn.__name__
 
