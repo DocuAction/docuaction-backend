@@ -103,6 +103,20 @@ RETRY_AFTER_MAX_S = _env_float("USPS_RETRY_AFTER_MAX_S", 30.0)
 MAX_TOTAL_WAIT_S = 8.0
 MAX_TOTAL_WAIT_CEILING_S = 30.0
 
+# OVERALL DEADLINE for one address check (review finding S-10, 2026-12-06).
+# Everything a check does - the limiter, the token request, every address
+# attempt and every wait between them - must finish inside this many seconds.
+# Without it the worst case was one 10 s token request, four 10 s address
+# attempts and 8 s asleep: 58 s (68 s with the shared limiter on), inside a
+# request. The default allows one token request and one address attempt to
+# each run to their full HTTP timeout. USPS_CHECK_DEADLINE_S changes it,
+# between CHECK_DEADLINE_MIN_S and CHECK_DEADLINE_MAX_S. A check that runs out
+# of time is `available=False`, failure kind `deadline_exceeded`: no answer
+# from USPS, never a finding about the address.
+CHECK_DEADLINE_S = 20.0
+CHECK_DEADLINE_MIN_S = 1.0
+CHECK_DEADLINE_MAX_S = 120.0
+
 # QUOTA (2026-12-05). The budget, its window and the limiters are in
 # `usps_quota`. Calls beyond the budget are refused at once, never queued or
 # slept on.
@@ -139,6 +153,7 @@ FAILURE_UPSTREAM = "upstream_error"                     # 5xx, bad body, network
 FAILURE_QUOTA_DEFERRED = "quota_deferred"               # our hourly budget is spent; no call made
 FAILURE_RETRY_AFTER_BLOCK = "retry_after_block"         # USPS said when to come back; no call made (S-11)
 FAILURE_QUOTA_UNAVAILABLE = "quota_unavailable"         # the call limiter gave no answer; no call made
+FAILURE_DEADLINE_EXCEEDED = "deadline_exceeded"         # the whole check ran out of time (S-10)
 
 #: Refusals that are OUR side declining to call. None of them says anything
 #: about USPS's health, so none is charged to the circuit breaker.
@@ -507,6 +522,7 @@ class USPSClient:
                  calls_per_hour: Optional[float] = None,
                  wallclock=time.time,
                  max_total_wait_s: Optional[float] = None,
+                 check_deadline_s: Optional[float] = None,
                  address_quota=None, token_quota=None):
         # Read at construction, not at import, so adding the App Service settings
         # and restarting is enough to activate this — no code change, which is
@@ -560,6 +576,10 @@ class USPSClient:
             max_total_wait_s = _env_float("USPS_MAX_TOTAL_WAIT_S", MAX_TOTAL_WAIT_S,
                                           allow_zero=True)
         self.max_total_wait_s = min(max(0.0, max_total_wait_s), MAX_TOTAL_WAIT_CEILING_S)
+        if check_deadline_s is None:
+            check_deadline_s = _env_float("USPS_CHECK_DEADLINE_S", CHECK_DEADLINE_S)
+        self.check_deadline_s = min(max(CHECK_DEADLINE_MIN_S, check_deadline_s),
+                                    CHECK_DEADLINE_MAX_S)
         # Retry-After dates are wall-clock; everything else here is monotonic.
         self._wallclock = wallclock
 
@@ -790,7 +810,7 @@ class USPSClient:
 
     async def _request_with_retries(
             self, params: Dict[str, str], *,
-            request_id: str) -> Tuple[Optional[httpx.Response], Optional[str],
+            request_id: str, deadline_at: Optional[float] = None) -> Tuple[Optional[httpx.Response], Optional[str],
                                       Optional[QuotaDecision]]:
         """GET the address endpoint, retrying only what is worth retrying.
 
@@ -805,15 +825,28 @@ class USPSClient:
         most `max_total_wait_s` asleep in total. A longer `Retry-After` is not
         waited out here; it is recorded so later calls are refused until then.
 
-        WORST CASE for one address check with the defaults: one token request
-        and four address attempts at up to 10 s each, plus 8 s asleep: 58 s.
-        With the shared limiter on, add up to 2 s for each of five limiter
-        calls: 68 s. The sleep cap does not shorten the HTTP timeouts.
+        The sleep cap does not shorten the HTTP timeouts: without a deadline
+        the worst case is one token request and four address attempts at up to
+        10 s each plus 8 s asleep, 58 s (68 s with the shared limiter on, at up
+        to 2 s for each of five limiter calls). `deadline_at` (on this client's
+        clock) is what bounds the whole: no attempt is started once it has
+        passed, and no wait is started that would end after it. The caller
+        (`standardize`) also cancels this coroutine at the deadline, so an
+        attempt already in flight cannot run past it either.
         """
         attempt = 0
         refreshed_once = False
         waited = 0.0
+
+        def fits(delay: float) -> bool:
+            return deadline_at is None or self._clock() + delay <= deadline_at
+
         while True:
+            if deadline_at is not None and self._clock() >= deadline_at:
+                _safe_log(logging.WARNING, "USPS check out of time — not calling",
+                          request_id=request_id, endpoint=ADDRESS_ENDPOINT,
+                          attempts=attempt)
+                return None, FAILURE_DEADLINE_EXCEEDED, None
             token, failure, decision = await self._token_or_refusal()
             if not token:
                 return None, failure, decision
@@ -831,7 +864,8 @@ class USPSClient:
                 )
             except Exception as e:  # noqa: BLE001
                 delay = self._backoff(attempt)
-                if attempt < MAX_RETRIES and waited + delay <= self.max_total_wait_s:
+                if (attempt < MAX_RETRIES and waited + delay <= self.max_total_wait_s
+                        and fits(delay)):
                     await self._sleep(delay)
                     waited += delay
                     attempt += 1
@@ -868,7 +902,8 @@ class USPSClient:
                               retry_after_s=round(retry_after))
                     return resp, None, None
                 delay = retry_after if retry_after is not None else self._backoff(attempt)
-                if attempt < MAX_RETRIES and waited + delay <= self.max_total_wait_s:
+                if (attempt < MAX_RETRIES and waited + delay <= self.max_total_wait_s
+                        and fits(delay)):
                     _safe_log(logging.INFO, "USPS transient status — backing off",
                               request_id=request_id, endpoint=ADDRESS_ENDPOINT,
                               http_status=resp.status_code, retry_in_s=round(delay, 2),
@@ -930,8 +965,24 @@ class USPSClient:
             params["ZIPCode"] = zip5.strip()
 
         started = time.perf_counter()
-        resp, failure, refusal = await self._request_with_retries(
-            params, request_id=request_id)
+        try:
+            resp, failure, refusal = await asyncio.wait_for(
+                self._request_with_retries(
+                    params, request_id=request_id,
+                    deadline_at=self._clock() + self.check_deadline_s),
+                timeout=self.check_deadline_s)
+        except (asyncio.TimeoutError, TimeoutError):
+            # Cancelled at the deadline, whatever it was doing. A limiter slot
+            # already taken stays taken; a token request in flight stores nothing.
+            resp, failure, refusal = None, FAILURE_DEADLINE_EXCEEDED, None
+        except BaseException:
+            # Cancelled from outside (asyncio.CancelledError), or anything else
+            # that leaves here without an outcome recorded on the breaker. If
+            # this call held the half-open probe, give the slot back: otherwise
+            # every later call is refused as `circuit_open` until restart. It
+            # is not a verdict on USPS, so the breaker is not charged either.
+            self.circuit.release_probe()
+            raise
         latency_ms = (time.perf_counter() - started) * 1000
 
         if resp is None:
@@ -963,6 +1014,12 @@ class USPSClient:
                     available=False, method="usps_error", failure_kind=failure,
                     error=f"{error} This is not a finding about the address.",
                     latency_ms=round(latency_ms, 2))
+            if failure == FAILURE_DEADLINE_EXCEEDED:
+                return self._fail(
+                    request_id, latency_ms, city, state,
+                    f"USPS did not answer within the {self.check_deadline_s:g} s allowed "
+                    f"for one address check. This is not a finding about the address.",
+                    None, kind=FAILURE_DEADLINE_EXCEEDED)
             if failure == FAILURE_TOKEN_INVALID:
                 return self._fail(request_id, latency_ms, city, state,
                                   "USPS token response could not be used", 200,

@@ -416,7 +416,11 @@ class PostgresQuotaLimiter:
         try:
             answer = await self._bounded(
                 lambda: self._store.acquire(self.product, self.limit, self.window_s))
-            granted = answer["granted"] is True
+            granted = answer["granted"]
+            if not isinstance(granted, bool):
+                # Not an answer. A truthy non-boolean must not be read as
+                # "budget used", nor anything else as a grant.
+                raise TypeError("quota store answer is not a boolean")
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # noqa: BLE001 — fail closed on anything at all
