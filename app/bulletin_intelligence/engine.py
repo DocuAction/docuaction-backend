@@ -1311,6 +1311,20 @@ def _is_google_news_url(url: str) -> bool:
     return host == "news.google.com" or host.endswith(".news.google.com")
 
 
+def _is_google_host_url(url: str) -> bool:
+    """True when the URL's HOST is google.com or any subdomain of it.
+
+    A Google News redirect that ends on another Google page (a consent or
+    rate-limit interstitial) has not reached the publisher.
+    """
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "google.com" or host.endswith(".google.com")
+
+
 async def _resolve_google_news_url(client, url: str) -> str:
     """Google News RSS items link to a news.google.com redirect, not the publisher.
     Follow it so dedup keys off the REAL article URL — otherwise the same story
@@ -1322,7 +1336,8 @@ async def _resolve_google_news_url(client, url: str) -> str:
     try:
         r = await client.head(url, headers=HTTP_HEADERS, follow_redirects=True, timeout=5.0)
         final = str(r.url)
-        if final and not _is_google_news_url(final):
+        # Still on a Google host = not resolved; keep the original link.
+        if final and not _is_google_host_url(final):
             return final
     except Exception:
         pass

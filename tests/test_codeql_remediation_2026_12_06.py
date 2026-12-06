@@ -135,3 +135,35 @@ def test_probe_reasons_do_not_vary_with_the_exception(monkeypatch):
     first = _probe_with_import_error(monkeypatch, OSError("one"))
     second = _probe_with_import_error(monkeypatch, OSError("a different cause"))
     assert first == second
+
+
+# ── 3. A redirect that ends on a Google interstitial is not a publisher ──────
+
+GOOGLE_INTERSTITIALS = [
+    "https://www.google.com/sorry/index?continue=https://news.google.com/rss/articles/abc&q=x",
+    "https://consent.google.com/m?continue=https://news.google.com/rss/articles/abc&gl=DE",
+    "https://consent.google.com/m?gl=DE",
+    "https://www.google.com/sorry/index",
+    "https://google.com/sorry/index",
+    "https://accounts.google.com/ServiceLogin",
+    "https://NEWS.GOOGLE.COM/articles/abc",
+]
+
+
+@pytest.mark.parametrize("final", GOOGLE_INTERSTITIALS)
+def test_redirect_ending_on_a_google_page_keeps_the_original_link(final):
+    client = _Client(final)
+    link = "https://news.google.com/rss/articles/abc?oc=5"
+    assert asyncio.run(be._resolve_google_news_url(client, link)) == link
+
+
+@pytest.mark.parametrize("final", [
+    "https://publisher.example/story",
+    "https://google.com.publisher.example/story",
+    "https://notgoogle.com/story",
+    "https://publisher.example/story?utm_source=google.com",
+])
+def test_redirect_ending_on_a_publisher_is_still_resolved(final):
+    client = _Client(final)
+    link = "https://news.google.com/rss/articles/abc?oc=5"
+    assert asyncio.run(be._resolve_google_news_url(client, link)) == final
