@@ -29,6 +29,10 @@ from __future__ import annotations
 import re
 import sys
 import xml.etree.ElementTree as ET
+
+# JUnit files are parsed with defusedxml (pinned in requirements.txt), not the
+# standard-library parser. `ET` above is kept for type names only.
+from defusedxml.ElementTree import parse as _parse_xml
 from collections import Counter, defaultdict
 
 #: A skip whose reason matches any of these was caused by the database (or its roles,
@@ -111,7 +115,7 @@ def classify(reason: str) -> tuple[str, str]:
 def skips(paths: list[str]) -> list[tuple[str, str]]:
     out = []
     for path in paths:
-        for case in ET.parse(path).getroot().iter("testcase"):
+        for case in _parse_xml(path).getroot().iter("testcase"):
             for sk in case.findall("skipped"):
                 if sk.get("type") == "pytest.xfail":
                     continue

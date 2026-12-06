@@ -31,7 +31,9 @@ import os
 import re
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
+# JUnit files are parsed with defusedxml (pinned in requirements.txt), not the
+# standard-library parser.
+from defusedxml.ElementTree import parse as _parse_xml
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +48,7 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 def outcomes(path: str) -> dict[str, tuple[str, str]]:
     """test id -> (passed | failed | error | bad-skip | ok-skip, one-line reason)."""
     out: dict[str, tuple[str, str]] = {}
-    for case in ET.parse(path).getroot().iter("testcase"):
+    for case in _parse_xml(path).getroot().iter("testcase"):
         tid = _UUID.sub("<uuid>", db_skip_guard.test_id(case))
         state, reason = "passed", ""
         for tag in ("failure", "error"):

@@ -33,7 +33,9 @@ import csv
 import pathlib
 import re
 import sys
-import xml.etree.ElementTree as ET
+# JUnit files are parsed with defusedxml (pinned in requirements.txt), not the
+# standard-library parser.
+from defusedxml.ElementTree import parse as _parse_xml
 from collections import Counter, defaultdict
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -54,7 +56,7 @@ _LOG_LINE = re.compile(
 
 def read_junit(path: str) -> dict[tuple[str, str], dict]:
     out: dict[tuple[str, str], dict] = {}
-    for case in ET.parse(path).getroot().iter("testcase"):
+    for case in _parse_xml(path).getroot().iter("testcase"):
         tid = db_skip_guard.test_id(case)
         file, _, name = tid.partition("::")
         name = _norm(name)
