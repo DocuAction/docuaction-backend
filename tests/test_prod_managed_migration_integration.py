@@ -110,6 +110,9 @@ AREA1_FINAL = AREA1_PRESENT + ["rce_delivery_jobs"] + TRACEABILITY + [
     # 20261124_iqvia_reconciliation: app SELECT+INSERT+UPDATE by grant, no DELETE;
     # owner-owned so the grant still binds after FINALIZE.
     "iqvia_snapshot_reconciliation",
+    # 20261205_usps_call_quota: USPS shared call-budget state; app SELECT+INSERT+UPDATE
+    # by grant, no DELETE; owner-owned.
+    "usps_call_quota",
     # 20261108_source_policy: owner-owned policy storage, app SELECT only,
     # ships empty/inactive — deliberately added to the owner inventory.
     "rce_source_policies",

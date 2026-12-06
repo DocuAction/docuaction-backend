@@ -46,9 +46,10 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.tefca_registry.usps_quota import (  # noqa: F401 — re-exported names
-    DEFAULT_CALLS_PER_HOUR, QUOTA_WINDOW_S, RETRY_AFTER_BLOCK_MAX_S,
+    DEFAULT_CALLS_PER_HOUR, PRODUCT_ADDRESSES, PRODUCT_OAUTH, QUOTA_WINDOW_S,
+    RETRY_AFTER_BLOCK_MAX_S,
     STATE_BUDGET_USED, STATE_RETRY_AFTER, STATE_UNAVAILABLE,
-    QuotaDecision, QuotaLimiter, _env_float)
+    QuotaDecision, QuotaLimiter, _env_float, build_quota_limiter)
 
 logger = logging.getLogger("docuaction.tefca.usps_v3")
 
@@ -549,10 +550,12 @@ class USPSClient:
         # address endpoint (Addresses) each have their own quota.
         budget = (calls_per_hour if calls_per_hour is not None
                   else _env_float("USPS_CALLS_PER_HOUR", DEFAULT_CALLS_PER_HOUR))
-        self.address_quota = (address_quota if address_quota is not None
-                              else QuotaLimiter(budget, clock=clock))
-        self.token_quota = (token_quota if token_quota is not None
-                            else QuotaLimiter(budget, clock=clock))
+        # In memory (this process only) unless USPS_SHARED_QUOTA is on; then
+        # one budget for every worker on this database. See `usps_quota`.
+        self.address_quota = (address_quota if address_quota is not None else
+                              build_quota_limiter(PRODUCT_ADDRESSES, budget, clock=clock))
+        self.token_quota = (token_quota if token_quota is not None else
+                            build_quota_limiter(PRODUCT_OAUTH, budget, clock=clock))
         if max_total_wait_s is None:
             max_total_wait_s = _env_float("USPS_MAX_TOTAL_WAIT_S", MAX_TOTAL_WAIT_S,
                                           allow_zero=True)
@@ -804,7 +807,8 @@ class USPSClient:
 
         WORST CASE for one address check with the defaults: one token request
         and four address attempts at up to 10 s each, plus 8 s asleep: 58 s.
-        The sleep cap does not shorten the HTTP timeouts.
+        With the shared limiter on, add up to 2 s for each of five limiter
+        calls: 68 s. The sleep cap does not shorten the HTTP timeouts.
         """
         attempt = 0
         refreshed_once = False
