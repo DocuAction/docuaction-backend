@@ -95,6 +95,7 @@ from app.reports.engine.csv_engine import neutralise_row
 from app.core.error_handler import create_error_response
 from app.core.security import require_role, role_at_least
 from app.tefca_registry.rce import receipt_time
+from app.tefca_registry.rce import snapshot_date as sd
 from app.tefca_registry.rce import status_model
 from app.tefca_registry.rce import traceability_models as tm
 
@@ -178,6 +179,33 @@ def _parse_received(received_date: Optional[str]):
         raise HTTPException(422, str(exc))
 
 
+def _parse_registration_snapshot(snapshot_date: Optional[str], basis: Optional[str],
+                                 received_at: Optional[datetime], user
+                                 ) -> Optional[Dict[str, Any]]:
+    """The optional snapshot date given at registration, validated, or None.
+
+    Both or neither. Every refusal is a 422 raised BEFORE the bytes are
+    preserved or a job exists. The checks are `snapshot_date`'s own, shared
+    with the snapshot-date route; the date format is strict here (no time
+    part, nothing truncated).
+    """
+    raw_date = (snapshot_date or "").strip()
+    raw_basis = (basis or "").strip()
+    if not raw_date and not raw_basis:
+        return None
+    if not raw_date:
+        raise HTTPException(422, "snapshot_date_basis was given without snapshot_date.")
+    try:
+        value = sd.parse_strict_iso_date(raw_date)
+        clean_basis = sd.validate_snapshot_date(value, raw_basis, received=received_at)
+    except sd.SnapshotDateRefused as exc:
+        raise HTTPException(422, str(exc))
+    return sd.registration_carrier(
+        snapshot_date=value, basis=clean_basis,
+        recorded_by=getattr(user, "email", None),
+        actor_role=getattr(user, "role", None))
+
+
 def _as_uuid(value) -> Optional[uuid.UUID]:
     if value is None or isinstance(value, uuid.UUID):
         return value
@@ -240,10 +268,26 @@ async def register_official_delivery(
     delimiter: Optional[str] = Form(
         None, description="Declare the delimiter explicitly: pipe, comma or "
                           "tab. Omit to detect."),
+    snapshot_date: Optional[str] = Form(
+        None, description="Optional. ISO date (YYYY-MM-DD) the publisher's extract "
+                          "represents (population date). Requires snapshot_date_basis. "
+                          "Recorded on the delivery before its first quality run."),
+    snapshot_date_basis: Optional[str] = Form(
+        None, max_length=2000,
+        description="What establishes the snapshot date: transmittal, publisher "
+                    "statement, file provenance note. Required with snapshot_date."),
     db: AsyncSession = Depends(get_db),
     user=Depends(require_role(DATA_OPERATIONS_ROLE)),
 ):
     """Accept a delivery for processing and return a receipt. HTTP 202.
+
+    OPTIONAL SNAPSHOT DATE. `snapshot_date` + `snapshot_date_basis` may be given
+    here so the delivery's population date is on the intake BEFORE the first
+    quality run, instead of being recorded afterwards and needing a second run.
+    Both or neither; validated by the same checks as the snapshot-date route
+    (`snapshot_date.validate_snapshot_date`) before anything is preserved; a
+    refused value is a 422 and leaves no trace. Omitted, registration is exactly
+    what it was.
 
     WHAT HAPPENS SYNCHRONOUSLY, AND WHY EACH PART MUST
       1. Security scan the bytes. A malicious payload must never be written or
@@ -293,6 +337,11 @@ async def register_official_delivery(
     # timestamp leaves no file, no job and no audit row.
     received = _parse_received(received_date)
     received_at = received.value if received else None
+    # The snapshot-date check is given the NORMALISED receipt timestamp (the
+    # value that is stored), so the request and the worker compare against the
+    # same calendar day.
+    registration_snapshot = _parse_registration_snapshot(
+        snapshot_date, snapshot_date_basis, received_at, user)
     sha256 = hashlib.sha256(raw).hexdigest()
     storage_path = preserve_original(raw, sha256, file.filename or "delivery")
 
@@ -313,14 +362,32 @@ async def register_official_delivery(
             received_date=received_at,
             government_reference=government_reference,
             notes=notes, source_name=source,
-            # What was submitted and what is stored, in the job's own INSERT:
-            # the one copy that cannot be missing (events and audit rows are
-            # written afterwards and are non-fatal).
-            initial_stage_detail=(
-                {receipt_time.STAGE_DETAIL_KEY: received.evidence()}
-                if received else None))
+            # In the job's own INSERT (the one copy that cannot be missing;
+            # events and audit rows are written afterwards and are non-fatal):
+            # what receipt timestamp was submitted and what is stored, and the
+            # snapshot date given at registration. Each key only when given;
+            # None when neither was, as before.
+            initial_stage_detail=({
+                **({receipt_time.STAGE_DETAIL_KEY: received.evidence()}
+                   if received else {}),
+                **({sd.REGISTRATION_KEY: registration_snapshot}
+                   if registration_snapshot else {}),
+            } or None))
     except jobs.DeliveryJobConflict as exc:
         raise HTTPException(409, str(exc))
+
+    # `request_job` hands back an EXISTING in-flight job for the same bytes,
+    # label and receipt date (a second click, or the loser of a race). If that
+    # job was registered with a different snapshot date or basis - or with none -
+    # the values in THIS request would be dropped silently. Refuse instead,
+    # before any event or audit row is written for this request.
+    if not sd.same_registration_snapshot(
+            (job.stage_detail or {}).get(sd.REGISTRATION_KEY), registration_snapshot):
+        raise HTTPException(409, (
+            f"This delivery is already being processed as job {job.id}, registered "
+            f"with a different snapshot date or basis (or with none). Nothing was "
+            f"changed. Once it has been processed, record the snapshot date with "
+            f"POST /api/tefca/rce/deliveries/{{intake_id}}/snapshot-date."))
 
     await _record_registration_events(db, job, sha256=sha256, size=len(raw),
                                       filename=file.filename or "delivery",
@@ -337,6 +404,10 @@ async def register_official_delivery(
         "correlation_id": request_context.correlation_id(),
         # Only when a receipt timestamp was stated; otherwise the row is as before.
         **receipt_time.audit_fields(received, job.received_date),
+        # Only when given, so a registration without one audits as before.
+        **({"snapshot_date": registration_snapshot["snapshot_date"],
+            "snapshot_date_basis": registration_snapshot["basis"]}
+           if registration_snapshot else {}),
     })
 
     response.headers["Location"] = f"/api/tefca/rce/delivery-jobs/{job.id}"
