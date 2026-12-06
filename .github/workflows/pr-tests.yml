@@ -48,17 +48,33 @@ jobs:
         run: python scripts/ci/check_db_test_coverage.py
 
       - name: Run tests (no live database - boundary/routing/auth coverage)
-        run: python -m pytest tests/ -v --tb=short --junitxml=test-results.xml
+        run: python -m pytest tests/ -v --tb=short --junitxml=test-results.xml -p pytest_outbound_recorder
         env:
           SECRET_KEY: ${{ github.sha }}${{ github.sha }}
           ALLOWED_HOSTS: '*'
+          # 2026-12-06: no CI job may reach a project environment. The QA readiness
+          # probe (app/Tefca/qa_engine.py) defaults its base URL to the PRODUCTION API
+          # when QA_BASE_URL is unset; a closed loopback port makes it report "not
+          # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+          # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+          # project names outright. Third-party public sources are recorded, not blocked.
+          QA_BASE_URL: http://127.0.0.1:9
+          API_PUBLIC_URL: http://127.0.0.1:9
+          PYTHONPATH: scripts/ci
+          OUTBOUND_RECORD_FILE: outbound-attempts-pytest.tsv
+
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-pytest.tsv
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-test-results-${{ github.sha }}
-          path: test-results.xml
+          path: |
+            test-results.xml
+            outbound-attempts-pytest.tsv
           retention-days: 30
 
   # 2026-09-20 (QA-034/035/036 review gate): the P0 report-isolation, rollup
@@ -88,6 +104,16 @@ jobs:
       DB_MIGRATION_ROLE: docuaction_owner
       DB_APP_ROLE: docuaction_app
       PGPASSWORD: isolationtest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) defaults its base URL to the PRODUCTION API
+      # when QA_BASE_URL is unset; a closed loopback port makes it report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-isolation.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -259,7 +285,10 @@ jobs:
             tests/test_api_contract_fixes_2026_11_13.py \
             tests/test_disposition_save_verification_2026_12_05.py \
             tests/test_usps_shared_quota_db_2026_12_05.py \
-            -v --tb=short -rs --junitxml=isolation-results.xml
+            -v --tb=short -rs --junitxml=isolation-results.xml -p pytest_outbound_recorder
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Fail if any isolation test skip is not explicitly permitted
         # Replaces a case-sensitive `grep 'No database reachable'` that let
         # lowercase "no database reachable ..." / "no sandbox database ..." skips pass.
@@ -271,7 +300,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: isolation-postgres-results-${{ github.sha }}
-          path: isolation-results.xml
+          path: |
+            isolation-results.xml
+            outbound-attempts-isolation.tsv
           retention-days: 30
 
   # 2026-10-04: six more DATABASE-BACKED tests were only ever skipped (or,
@@ -312,6 +343,16 @@ jobs:
       DB_APP_ROLE: docuaction_app
       ENABLE_IQVIA_SOURCES: 'true'
       PGPASSWORD: journeytest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) defaults its base URL to the PRODUCTION API
+      # when QA_BASE_URL is unset; a closed loopback port makes it report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-journey.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -355,7 +396,10 @@ jobs:
             tests/test_journey_iqvia_live_2026_10_04.py \
             tests/test_journey_qa_live_2026_10_04.py \
             tests/test_journey_reporting_live_2026_10_04.py \
-            -v -s --tb=short -rs --junitxml=journey-results.xml
+            -v -s --tb=short -rs --junitxml=journey-results.xml -p pytest_outbound_recorder
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Stop the live server
         if: always()
         run: pkill -f "uvicorn app.main:app" || true
@@ -371,6 +415,7 @@ jobs:
           path: |
             journey-results.xml
             journey-server.log
+            outbound-attempts-journey.tsv
           retention-days: 30
 
   # 2026-12-06: EVERY test file against a disposable PostgreSQL, not a hand list.
@@ -453,14 +498,15 @@ jobs:
       CONV_SUPERUSER_URL: postgresql://postgres:isolationtest@127.0.0.1:5433/postgres
       SHARD: ${{ matrix.shard }}
       SHARD_TOTAL: '6'
-      PYTHONPATH: scripts/ci
-      # The QA readiness probe (app/Tefca/qa_engine.py) calls QA_BASE_URL, and
-      # defaults to the PRODUCTION API when it is unset. Point it at a closed
-      # loopback port: the probe reports "api_endpoints not passed", as it would
-      # for any unreachable deployment. pytest_outbound_recorder additionally
-      # refuses every *.docuaction.io / Azure-hosted name.
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) defaults its base URL to the PRODUCTION API
+      # when QA_BASE_URL is unset; a closed loopback port makes it report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
       QA_BASE_URL: http://127.0.0.1:9
       API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
       OUTBOUND_RECORD_FILE: outbound-attempts-${{ matrix.shard }}.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -530,16 +576,9 @@ jobs:
       - name: Fail if an app-tree test was skipped for want of a database
         if: always() && matrix.shard == 0
         run: python scripts/ci/db_skip_guard.py db-app-tree.xml
-      - name: Report outbound network attempts (recorded, not blocked)
+      - name: Report outbound network attempts (recorded; project hosts refused)
         if: always()
-        run: |
-          if [ -s "$OUTBOUND_RECORD_FILE" ]; then
-            echo "::warning::$(wc -l < "$OUTBOUND_RECORD_FILE") outbound attempt(s) to a non-loopback address were recorded in this shard"
-            echo "--- host names resolved (count)"; awk -F'	' '$2=="resolve" || $2=="BLOCKED" {print $2, $3}' "$OUTBOUND_RECORD_FILE" | sort | uniq -c | sort -rn | head -40
-            if grep -q "BLOCKED" "$OUTBOUND_RECORD_FILE"; then echo "::warning::a test tried to reach a project environment host and was refused"; grep "BLOCKED" "$OUTBOUND_RECORD_FILE" | head -20; fi
-          else
-            echo "no outbound attempt to a non-loopback address was recorded"
-          fi
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -579,6 +618,16 @@ jobs:
       DB_MIGRATION_ROLE: docuaction_owner
       DB_APP_ROLE: docuaction_app
       PGPASSWORD: migrationtest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) defaults its base URL to the PRODUCTION API
+      # when QA_BASE_URL is unset; a closed loopback port makes it report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-migration.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -604,9 +653,12 @@ jobs:
           python -m alembic upgrade head
           python -m alembic current
       - name: Offline release-pipeline and convergence checks (files only, no connection)
-        run: python -m pytest tests/test_release_pipeline.py tests/test_prod_convergence.py -q -rs -p no:cacheprovider
+        run: python -m pytest tests/test_release_pipeline.py tests/test_prod_convergence.py -q -rs -p no:cacheprovider -p pytest_outbound_recorder
         env:
           DATABASE_URL: postgresql+asyncpg://nobody:nothing@127.0.0.1:1/none
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Upload the schema dumps
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
