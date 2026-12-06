@@ -842,7 +842,7 @@ _NPI_INVALID_COUNTS_SQL = f"""
            count(*) FILTER (WHERE verdict = 'invalid') AS invalid_wellformed,
            array_agg(raw) FILTER (WHERE verdict = 'defer') AS deferred
     FROM classified GROUP BY intake_id
-"""  # nosec B608  # BEX-B608-07: constant SQL fragments and view name; values bound
+"""  # nosec B608  # BEX-B608-07: generated digit arithmetic over a literal alias; values bound
 
 
 async def _invalid_identifiers_promoted_by_intake(db, intake_ids) -> Dict[Any, int]:
@@ -905,16 +905,14 @@ async def _failed_required_verification_by_intake(db, intake_ids) -> Dict[Any, i
 
 async def _records_without_disposition_by_intake(db, intake_ids) -> Dict[Any, int]:
     """`dispositions.records_without_disposition`, grouped by intake."""
-    from app.tefca_registry.rce import traceability_models as tm
-
     if not intake_ids:
         return {}
-    rows = (await db.execute(text(f"""
+    rows = (await db.execute(text("""
         SELECT s.source_intake_id, count(*) AS n
         FROM rce_source_records s
-        LEFT JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = s.id
+        LEFT JOIN rce_current_dispositions d ON d.source_record_id = s.id
         WHERE s.source_intake_id = ANY(CAST(:ids AS uuid[])) AND d.id IS NULL
-        GROUP BY s.source_intake_id"""),  # nosec B608  # BEX-B608-07: constant SQL fragments and view name; values bound
+        GROUP BY s.source_intake_id"""),
         {"ids": [str(i) for i in intake_ids]})).all()
     return {row[0]: int(row[1] or 0) for row in rows}
 

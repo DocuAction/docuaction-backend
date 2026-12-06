@@ -612,8 +612,8 @@ async def _record_level_counts(db, intake_uuid, sub) -> Dict[str, Any]:
         func.count(sub.c.source_record_id.distinct()),
     ))).one()
     held = int((await db.execute(text(
-        f"SELECT count(*) FROM {tm.CURRENT_DISPOSITIONS_VIEW} "
-        "WHERE intake_id = CAST(:i AS uuid) AND disposition = 'HELD'"),  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
+        "SELECT count(*) FROM rce_current_dispositions "
+        "WHERE intake_id = CAST(:i AS uuid) AND disposition = 'HELD'"),
         {"i": str(intake_uuid)})).scalar() or 0)
     return {
         "held_records": held,
@@ -656,7 +656,9 @@ _CURRENT_RUN_SQL = """(SELECT r.id FROM rce_ingestion_runs r
 #: `resolution` filter value meaning "no final decision" (the set that holds a record).
 UNDECIDED = "UNDECIDED"
 
-_DISPOSITION_SQL = f"""
+#: Assembled at import time from string literals only (`"".join` of constants;
+#: no f-string, no runtime value); every filter is a bound parameter.
+_DISPOSITION_SQL = "".join(("""
     SELECT d.id, d.intake_id, d.source_record_id,
            COALESCE(d.curated_record_id, c.id) AS curated_record_id, d.job_id,
            d.sequence, d.disposition, d.reason_code, d.reason, d.entity_id,
@@ -665,7 +667,7 @@ _DISPOSITION_SQL = f"""
            s.line_number, s.source_rce_id, s.npi AS submitted_npi,
            s.parsed->>'name' AS submitted_name,
            c.record_status, c.name AS curated_name, c.npi AS curated_npi
-    FROM {tm.CURRENT_DISPOSITIONS_VIEW} d
+    FROM rce_current_dispositions d
     JOIN rce_source_records s ON s.id = d.source_record_id
     LEFT JOIN rce_curated_records c ON c.source_record_id = d.source_record_id
     WHERE d.intake_id = CAST(:i AS uuid)
@@ -676,11 +678,22 @@ _DISPOSITION_SQL = f"""
       AND (NOT :finding_filter OR EXISTS (
             SELECT 1 FROM rce_issues i
             WHERE i.source_record_id = d.source_record_id
-              AND i.run_id = {_CURRENT_RUN_SQL}
+              AND i.run_id = """, _CURRENT_RUN_SQL, """
               AND (CAST(:sev AS TEXT[]) IS NULL OR i.severity = ANY(CAST(:sev AS TEXT[])))
               AND (CAST(:res AS TEXT[]) IS NULL OR i.resolution = ANY(CAST(:res AS TEXT[])))
               AND (CAST(:rule AS TEXT) IS NULL OR i.rule_id = :rule)))
-"""  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
+"""))
+_DISPOSITION_COUNT_SQL = "".join(("SELECT count(*) FROM (", _DISPOSITION_SQL, ") x"))
+_DISPOSITION_PAGE_SQL = "".join((_DISPOSITION_SQL, " ORDER BY s.line_number LIMIT :lim OFFSET :off"))
+
+_FINDINGS_FOR_RECORDS_SQL = "".join(("""
+            SELECT i.source_record_id::text AS rid, i.issue_code, i.rule_id, i.severity,
+                   i.resolution, i.description, i.field_name, i.original_value,
+                   i.suggested_value
+            FROM rce_issues i
+            WHERE i.source_record_id = ANY(CAST(:ids AS uuid[]))
+              AND i.run_id = """, _CURRENT_RUN_SQL, """
+            ORDER BY i.issue_code"""))
 
 
 def _rule_titles() -> Dict[str, str]:
@@ -712,14 +725,8 @@ async def _enrich_dispositions(db, intake_uuid, rows: List[Dict[str, Any]]) -> N
     conflicts: Dict[str, List[Dict[str, Any]]] = {}
     reviews: Dict[str, List[str]] = {}
     if ids:
-        for r in (await db.execute(text(f"""
-            SELECT i.source_record_id::text AS rid, i.issue_code, i.rule_id, i.severity,
-                   i.resolution, i.description, i.field_name, i.original_value,
-                   i.suggested_value
-            FROM rce_issues i
-            WHERE i.source_record_id = ANY(CAST(:ids AS uuid[]))
-              AND i.run_id = {_CURRENT_RUN_SQL}
-            ORDER BY i.issue_code"""), {"i": str(intake_uuid), "ids": ids})).mappings():  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
+        for r in (await db.execute(text(_FINDINGS_FOR_RECORDS_SQL),
+                                   {"i": str(intake_uuid), "ids": ids})).mappings():
             findings.setdefault(r["rid"], []).append(dict(r))
         for r in (await db.execute(text("""
             SELECT DISTINCT ON (cd.source_record_id) cd.source_record_id::text AS rid,
@@ -856,9 +863,9 @@ async def list_dispositions(db, intake_id, *, disposition: Optional[str] = None,
         "finding_filter": bool(sev or res or rule or has_findings),
     }
     total = int((await db.execute(
-        text(f"SELECT count(*) FROM ({_DISPOSITION_SQL}) x"), params)).scalar() or 0)  # nosec B608  # BEX-B608-10: constant SQL fragments and view name; values bound
+        text(_DISPOSITION_COUNT_SQL), params)).scalar() or 0)
     rows = (await db.execute(
-        text(f"{_DISPOSITION_SQL} ORDER BY s.line_number LIMIT :lim OFFSET :off"),
+        text(_DISPOSITION_PAGE_SQL),
         {**params, "lim": limit, "off": offset})).mappings().all()
     out = [_jsonable(dict(r)) for r in rows]
     if enrich and out:

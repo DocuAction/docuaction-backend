@@ -83,16 +83,16 @@ async def record(db, *, intake_id, source_record_id, disposition: str,
 async def current_for_intake(db, intake_id, *, disposition: Optional[str] = None,
                              limit: int = 1000, offset: int = 0) -> List[Dict[str, Any]]:
     """Current disposition rows for one delivery, joined to the line number."""
-    sql = text(f"""
+    sql = text("""
         SELECT d.*, s.line_number, s.source_rce_id, s.npi AS submitted_npi,
                c.record_status, c.name AS curated_name, c.npi AS curated_npi
-        FROM {tm.CURRENT_DISPOSITIONS_VIEW} d
+        FROM rce_current_dispositions d
         JOIN rce_source_records s ON s.id = d.source_record_id
         LEFT JOIN rce_curated_records c ON c.id = d.curated_record_id
         WHERE d.intake_id = CAST(:i AS uuid)
           AND (CAST(:disp AS text) IS NULL OR d.disposition = CAST(:disp AS text))
         ORDER BY s.line_number
-        LIMIT :lim OFFSET :off""")  # nosec B608  # BEX-B608-09: module-constant view name; values bound
+        LIMIT :lim OFFSET :off""")
     rows = (await db.execute(sql, {"i": str(intake_id), "disp": disposition,
                                    "lim": limit, "off": offset})).mappings().all()
     return [dict(r) for r in rows]
@@ -100,10 +100,10 @@ async def current_for_intake(db, intake_id, *, disposition: Optional[str] = None
 
 async def counts_for_intake(db, intake_id) -> Dict[str, int]:
     """Current disposition counts, every category present (zero when absent)."""
-    rows = (await db.execute(text(f"""
+    rows = (await db.execute(text("""
         SELECT disposition, count(*) AS n
-        FROM {tm.CURRENT_DISPOSITIONS_VIEW}
-        WHERE intake_id = CAST(:i AS uuid) GROUP BY disposition"""),  # nosec B608  # BEX-B608-09: module-constant view name; values bound
+        FROM rce_current_dispositions
+        WHERE intake_id = CAST(:i AS uuid) GROUP BY disposition"""),
         {"i": str(intake_id)})).all()
     out = {d: 0 for d in tm.DISPOSITIONS}
     for disposition, n in rows:
@@ -122,10 +122,10 @@ async def history_for_record(db, source_record_id) -> List[Dict[str, Any]]:
 
 async def records_without_disposition(db, intake_id) -> int:
     """Source records of the delivery that have NO disposition event at all."""
-    return int((await db.execute(text(f"""
+    return int((await db.execute(text("""
         SELECT count(*) FROM rce_source_records s
-        LEFT JOIN {tm.CURRENT_DISPOSITIONS_VIEW} d ON d.source_record_id = s.id
-        WHERE s.source_intake_id = CAST(:i AS uuid) AND d.id IS NULL"""),  # nosec B608  # BEX-B608-09: module-constant view name; values bound
+        LEFT JOIN rce_current_dispositions d ON d.source_record_id = s.id
+        WHERE s.source_intake_id = CAST(:i AS uuid) AND d.id IS NULL"""),
         {"i": str(intake_id)})).scalar() or 0)
 
 

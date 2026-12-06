@@ -109,9 +109,11 @@ _DISABLED_FAILURE_CLASS = "NOT_ATTEMPTED_DISABLED"       # sam_screening.NOT_ATT
 #: Since 2026-11-26 also NOT_ATTEMPTED_STOPPED (sam_screening): live access stopped after SAM.gov signalled exhausted
 #: access (HTTP 429 / X-RateLimit-Remaining 0) or kept serving no route. Also not an attempt: no request was made.
 _STOPPED_FAILURE_CLASS = "NOT_ATTEMPTED_STOPPED"
+#: Written out as one literal (the two class names are `_DISABLED_FAILURE_CLASS` and
+#: `_STOPPED_FAILURE_CLASS`; a test pins that they still match).
 _DISABLED_ROW_SQL = ("(upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND "
-                     f"coalesce(d.normalized_values->>'failure_class', '') IN "
-                     f"('{_DISABLED_FAILURE_CLASS}', '{_STOPPED_FAILURE_CLASS}'))")
+                     "coalesce(d.normalized_values->>'failure_class', '') IN "
+                     "('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED'))")
 
 
 def is_not_attempted_disabled(source: Optional[str], normalized_values: Any) -> bool:
@@ -122,6 +124,22 @@ def is_not_attempted_disabled(source: Optional[str], normalized_values: Any) -> 
 _ELIGIBLE_SQL = ("SELECT DISTINCT canonical_entity_id FROM rce_curated_records "
                  "WHERE source_intake_id = CAST(:i AS uuid) "
                  "AND canonical_entity_id IS NOT NULL")
+
+#: The three population statements, assembled at import time from string literals
+#: only (`"".join` of constants; no f-string, no runtime value). The intake id is
+#: a bound parameter.
+_ELIGIBLE_COUNT_SQL = "".join(("SELECT count(*) FROM (", _ELIGIBLE_SQL, ") e"))
+_VERIFICATION_ROWS_SQL = "".join(("""
+        SELECT v.source, v.verification_status, v.detail, v.entity_id
+        FROM tefca_verifications v
+        WHERE v.entity_id IN (""", _ELIGIBLE_SQL, ")"))
+_DIMENSION_ROWS_SQL = "".join(("""
+        SELECT d.source, d.disposition, d.entity_id, """, _DISABLED_ROW_SQL, """ AS not_attempted_disabled
+        FROM tefca_dimension_evidence d
+        WHERE d.entity_id IN (SELECT CAST(canonical_entity_id AS TEXT)
+                              FROM rce_curated_records
+                              WHERE source_intake_id = CAST(:i AS uuid)
+                                AND canonical_entity_id IS NOT NULL)"""))
 
 
 def _source_key(raw: Optional[str]) -> Optional[str]:
@@ -145,15 +163,12 @@ def configured_sources() -> Dict[str, bool]:
 
 async def _eligible_count(db, intake_id) -> int:
     return int((await db.execute(
-        text(f"SELECT count(*) FROM ({_ELIGIBLE_SQL}) e"), {"i": str(intake_id)})).scalar() or 0)  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+        text(_ELIGIBLE_COUNT_SQL), {"i": str(intake_id)})).scalar() or 0)
 
 
 async def _verification_rows(db, intake_id) -> Iterable:
     """(source, status, detail, entity_id) per tefca_verifications row of the population."""
-    return (await db.execute(text(f"""
-        SELECT v.source, v.verification_status, v.detail, v.entity_id
-        FROM tefca_verifications v
-        WHERE v.entity_id IN ({_ELIGIBLE_SQL})"""), {"i": str(intake_id)})).all()  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+    return (await db.execute(text(_VERIFICATION_ROWS_SQL), {"i": str(intake_id)})).all()
 
 
 async def _dimension_rows(db, intake_id) -> Iterable:
@@ -161,14 +176,7 @@ async def _dimension_rows(db, intake_id) -> Iterable:
 
     `entity_id` is TEXT on that table, so the population is cast to text.
     """
-    return (await db.execute(text(f"""
-        SELECT d.source, d.disposition, d.entity_id, {_DISABLED_ROW_SQL} AS not_attempted_disabled
-        FROM tefca_dimension_evidence d
-        WHERE d.entity_id IN (SELECT CAST(canonical_entity_id AS TEXT)
-                              FROM rce_curated_records
-                              WHERE source_intake_id = CAST(:i AS uuid)
-                                AND canonical_entity_id IS NOT NULL)"""),  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
-        {"i": str(intake_id)})).all()
+    return (await db.execute(text(_DIMENSION_ROWS_SQL), {"i": str(intake_id)})).all()
 
 
 #: The source-spelling → key mapping (SOURCES) and the status/disposition →

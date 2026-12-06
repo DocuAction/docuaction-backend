@@ -28,7 +28,6 @@ from app.Tefca.evidence_version import current_filter, current_rule_version
 #: the definition in force when it was printed.
 REPORT_DATA_VERSION = "1.0.0"
 
-_EV = "tefca_dimension_evidence"
 
 
 @dataclass(frozen=True)
@@ -81,7 +80,7 @@ class ArcPopulationReport:
         """
         records = await self._scalar("select count(*) from rce_source_records")
         with_evidence = await self._scalar(
-            f"select count(distinct entity_id) from {_EV} where rule_version = :v")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select count(distinct entity_id) from tefca_dimension_evidence where rule_version = :v")
         intake = (await self.db.execute(text(
             "select id, sha256, schema_fingerprint, record_count, original_filename "
             "from rce_source_intakes"))).mappings().first()
@@ -106,10 +105,10 @@ class ArcPopulationReport:
         by exactly the overlap.
         """
         rows = (await self.db.execute(text(
-            f"select source, dimension_disposition, count(*) obs, "
-            f"count(distinct entity_id) ents from {_EV} "
-            f"where rule_version = :v and dimension_disposition is not null "
-            f"group by 1, 2"), {"v": current_rule_version()})).mappings().all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select source, dimension_disposition, count(*) obs, "
+            "count(distinct entity_id) ents from tefca_dimension_evidence "
+            "where rule_version = :v and dimension_disposition is not null "
+            "group by 1, 2"), {"v": current_rule_version()})).mappings().all()
         by_source: Dict[str, Dict[str, Dict[str, int]]] = {}
         for r in rows:
             by_source.setdefault(r["source"], {})[r["dimension_disposition"]] = {
@@ -117,15 +116,15 @@ class ArcPopulationReport:
         total = await self.denominator()
         n = total["delivery_records"]
         any_conflict = await self._scalar(
-            f"select count(distinct entity_id) from {_EV} "
-            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select count(distinct entity_id) from tefca_dimension_evidence "
+            "where rule_version = :v and dimension_disposition = 'CONFLICT'")
         conflict_obs = await self._scalar(
-            f"select count(*) from {_EV} "
-            f"where rule_version = :v and dimension_disposition = 'CONFLICT'")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select count(*) from tefca_dimension_evidence "
+            "where rule_version = :v and dimension_disposition = 'CONFLICT'")
         both = await self._scalar(
-            f"select count(*) from (select entity_id from {_EV} "
-            f"where rule_version = :v and dimension_disposition = 'CONFLICT' "
-            f"group by entity_id having count(distinct source) > 1) t")  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select count(*) from (select entity_id from tefca_dimension_evidence "
+            "where rule_version = :v and dimension_disposition = 'CONFLICT' "
+            "group by entity_id having count(distinct source) > 1) t")
         return {
             "by_source": by_source,
             "conflict": Metric(
@@ -154,13 +153,13 @@ class ArcPopulationReport:
     async def exceptions(self) -> Dict[str, Any]:
         """Adverse and ambiguous observations, as observations and as entities."""
         rows = (await self.db.execute(text(
-            f"select source, observation_result, count(*) obs, "
-            f"count(distinct entity_id) ents from {_EV} "
-            f"where rule_version = :v and evidence_dimension not like '%ADDRESS%' "
-            f"and observation_result in "
-            f"('MATCH_OBSERVED','AMBIGUOUS','MULTIPLE_MATCHES','NO_MATCH_OBSERVED') "
-            f"and source in ('OIG_LEIE','CMS_REVOCATION','NPPES') "
-            f"group by 1, 2 order by 1, 2"), {"v": current_rule_version()})).mappings().all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select source, observation_result, count(*) obs, "
+            "count(distinct entity_id) ents from tefca_dimension_evidence "
+            "where rule_version = :v and evidence_dimension not like '%ADDRESS%' "
+            "and observation_result in "
+            "('MATCH_OBSERVED','AMBIGUOUS','MULTIPLE_MATCHES','NO_MATCH_OBSERVED') "
+            "and source in ('OIG_LEIE','CMS_REVOCATION','NPPES') "
+            "group by 1, 2 order by 1, 2"), {"v": current_rule_version()})).mappings().all()
         return {"rows": [dict(r) for r in rows],
                 "note": ("A match is an observation from an authoritative source. "
                          "It becomes a finding only after analyst determination and "
@@ -168,8 +167,8 @@ class ArcPopulationReport:
 
     async def applicability(self) -> Dict[str, int]:
         rows = (await self.db.execute(text(
-            f"select dimension_applicability, count(*) from {_EV} "
-            f"where rule_version = :v group by 1"), {"v": current_rule_version()})).all()  # nosec B608  # BEX-B608-05: module-constant table name; values bound
+            "select dimension_applicability, count(*) from tefca_dimension_evidence "
+            "where rule_version = :v group by 1"), {"v": current_rule_version()})).all()
         return {r[0]: r[1] for r in rows}
 
     async def qa_status(self) -> Dict[str, Any]:
