@@ -13,6 +13,21 @@ logger = logging.getLogger("docuaction.pii")
 # ═══ PII PATTERNS ═══
 
 PATTERNS = [
+    # Employer / taxpayer identification number (EIN, FEIN, TIN, Tax ID).
+    # These two come first so a labelled nine-digit value is classified as a
+    # tax identifier before the nine-digit SSN rule below sees it.
+    #  1. A label followed by nine digits, with or without the dash after the
+    #     second digit. Between label and value: up to six of space, tab, new
+    #     line, colon, equals, #, quote, full stop or hyphen. The label is
+    #     replaced together with the value.
+    #  2. The dashed form NN-NNNNNNN on its own, when it is not part of a
+    #     longer run of letters, digits or hyphenated digits.
+    # Every repetition is bounded; neither pattern can backtrack at length.
+    (r'\b(?:F?EIN|TIN|Tax(?:payer)?[\s-]{0,3}(?:ID|Identification)|Employer[\s-]{0,3}(?:ID|Identification))'
+     r'(?:[\s-]{0,3}(?:Number|Num\.?|No\.?|\#))?'
+     r"""[\s:=#"'.\-]{0,6}\d{2}-?\d{7}(?!\d)""", '[TAX_ID_REDACTED]', 'TAX_ID'),
+    (r'(?<![\w-])\d{2}-\d{7}(?!-?\d)', '[TAX_ID_REDACTED]', 'TAX_ID'),
+
     # SSN: 123-45-6789 or 123456789
     (r'\b\d{3}-\d{2}-\d{4}\b', '[SSN_REDACTED]', 'SSN'),
     (r'\b\d{9}\b(?=\s|$|[.,;])', '[SSN_REDACTED]', 'SSN'),
