@@ -450,6 +450,7 @@ async def _fallback_status(db, job) -> Dict[str, Any]:
     review_state = status_model.review_state(
         outcome_code=outcome["code"],
         snapshot_passed=bool(snapshot_dict and snapshot_dict.get("passed")),
+        adjudication_open=outcome.get("adjudication_open"),
         **review)
     return {"processing_outcome": outcome, "review_state": review_state,
             "derived_by": "delivery_routes._fallback_status",
@@ -682,8 +683,32 @@ async def delivery_job_detail(
         return await status_for_job(s, job)
 
     async def _snapshot_pair(s):
+        # The snapshot is selected ONCE: the row displayed and the row the
+        # attribution describes are the same object, so a snapshot persisted
+        # while this request runs cannot make the two blocks name different
+        # sequences. The attribution's live read comes last: if it fails,
+        # nothing reads this session after it.
         snap = await latest_snapshot(s, job_id)
-        return snap, await snapshot_history_count(s, job_id)
+        history = await snapshot_history_count(s, job_id)
+        return snap, history, await _attribution_of(s, snap)
+
+    async def _attribution_of(s, snap):
+        # ADDITIVE (2026-11-26): which evaluation the snapshot shown below is, and
+        # what a live read finds now. A failure is reported in the block and
+        # never fails the page.
+        if intake_id is None:
+            return None
+        from app.tefca_registry.rce import reconciliation as _recon
+        try:
+            return await _recon.status_attribution(s, intake_id, snapshot=snap)
+        except Exception as exc:  # noqa: BLE001 - reported, never hidden
+            logger.warning("reconciliation status attribution unavailable: %s",
+                           type(exc).__name__, exc_info=True)
+            return {"status_source": "unavailable", "passed_now": None,
+                    "error_class": type(exc).__name__,
+                    "statement": ("The live read that qualifies the stored snapshot "
+                                  "could not be made; whether the delivery passes "
+                                  "now is not established by this read.")}
 
     fanout = [
         _own_session(stage_events.timeline, job_id),
@@ -703,7 +728,7 @@ async def delivery_job_detail(
     from app.tefca_registry.rce import disposition_followups as _followups
     disposition_processing = await _followups.summary(db, intake_id)
     results = await asyncio.gather(*fanout)
-    events, status, (snapshot, history_count), reports, verification = results[:5]
+    events, status, (snapshot, history_count, attribution), reports, verification = results[:5]
     exceptions_block_value = results[exceptions_idx] if exceptions_idx is not None else None
 
     summary = stage_events.summarise(events)
@@ -811,6 +836,10 @@ async def delivery_job_detail(
             # while any exist the snapshot above predates them (2026-11-18).
             "disposition_processing": disposition_processing,
             "current": bool(disposition_processing.get("reconciliation_current", True)),
+            # Which evaluation `snapshot.passed` is, and what a live read finds
+            # now (`passed_now`: false = a check fails now; null = not
+            # established). `current` above keeps its meaning.
+            "attribution": attribution,
         },
         "dispositions": disposition_block,
         "exceptions": blocks["exceptions"],
@@ -1798,6 +1827,11 @@ async def sam_extract_summary_route(
 
     intake = await _intake_or_404(db, intake_id)
     result = await se.extract_summary(db, intake.id)
+    # The edition IN MEMORY now (full sha256), so an operator can pin exactly that edition for
+    # `scope=sam_extract_edition` and RCE_SAM_EXTRACT_PINNED_SHA256. Read-only: it never loads or refreshes the
+    # extract; null fields mean nothing is loaded in this process yet (a screen or an edition-run attempt loads it).
+    from app.Tefca import sam_extract as _extract
+    result["loaded_edition"] = _extract.loaded_edition()
     result["correlation"] = {"request_id": request_context.get("request_id")}
     return result
 
@@ -1857,6 +1891,7 @@ async def sam_extract_backfill_route(
             "candidates": result["candidates"],
             "written": result["written"],
             "already_on_worklist": result["already_on_worklist"],
+            "identity_refused": result.get("identity_refused", 0),
             "correlation_id": request_context.correlation_id(),
         })
     result["correlation"] = {"request_id": request_context.get("request_id")}
@@ -1914,12 +1949,31 @@ async def _analyst_sample_summary(db, intake_id) -> Dict[str, Any]:
              summary="Run one batch of automated verification coverage over eligible entities")
 async def run_verification_coverage(
     intake_id: str,
+    request: Request,
     batch_size: int = Query(100, ge=1, le=500),
-    scope: str = Query("full", pattern="^(full|sam_extract)$", description=(
+    scope: str = Query("full", pattern="^(full|sam_extract|sam_extract_edition)$", description=(
         "full: all-source first lookup for entities with no evidence at all. "
         "sam_extract: append ONLY the SAM public-extract supplementary row to "
         "entities that have evidence but no SAM_EXTRACT_SUPPLEMENTARY row — "
-        "no other source is re-asked, no quota re-spent.")),
+        "no other source is re-asked, no quota re-spent. "
+        "sam_extract_edition: append ONLY the extract row, for every eligible entity that has no row for the "
+        "PINNED edition (`edition_sha256`); older editions' rows are kept untouched.")),
+    after_entity_id: Optional[uuid.UUID] = Query(None, description=(
+        "Continue after this entity id: the `next_after_entity_id` of a "
+        "response whose `identity_refusal_scan_limit_reached` is true. Omit "
+        "otherwise.")),
+    edition_sha256: Optional[str] = Query(None, pattern="^[0-9a-f]{64}$", description=(
+        "sam_extract_edition only (required there): SHA-256 of the extract edition this run is pinned to - "
+        "the loaded edition's `extract_sha256` (GET .../sam-extract or the extract readiness). Refused (409) "
+        "when the loaded edition is a different one.")),
+    name_only_submitted: bool = Query(False, description=(
+        "sam_extract_edition only. For a record identity validation refused whose delivered record submitted NO "
+        "NPI (the classifier's definition: the delivered value, stripped, is empty) in a delivery assessed on or "
+        "after the blank-NPI effective date: screen that record's submitted name only (no NPI sent), keep every "
+        "other identity check, and record the result RECORD-SCOPED (rce_record_sam_screenings, "
+        "screen_basis=SUBMITTED_VALUES_NAME_ONLY, identity_confirmed=false). Nothing is written to the entity "
+        "evidence store, so the entity is not counted as covered. Any other refusal stands. Every call is "
+        "audited.")),
     db: AsyncSession = Depends(get_db),
     user=Depends(require_role("program_manager")),
 ):
@@ -1928,17 +1982,94 @@ async def run_verification_coverage(
     is on. Never creates a ReviewRecord or a review cycle; see
     `automated_verification.py` for why that separation is deliberate. Call
     again (or let the scheduler, if enabled) until the response's `remaining`
-    is 0. Batches for one delivery are serialized; a concurrent call returns
-    `skipped_lock: true` and processes nothing."""
+    is 0 or `no_further_lookups_possible` is true. Batches for one delivery
+    are serialized; a concurrent call returns `skipped_lock: true` and
+    processes nothing.
+
+    A record refused at identity validation is not looked up and nothing is
+    persisted for it; it is reported in `outcomes` (`IDENTITY_REFUSED`, with
+    the reason) and counted in `identity_refused`, and stays in `remaining`.
+    A call that refused anything writes one audit row (the act and the
+    refused entity ids with their reasons, never delivered data), so the
+    refusals outlive the response."""
     from app.tefca_registry.rce import automated_verification as av
 
     intake = await _intake_or_404(db, intake_id)
+    if scope == av.SCOPE_SAM_EXTRACT_EDITION and not edition_sha256:
+        raise HTTPException(status_code=422, detail="scope=sam_extract_edition requires edition_sha256")
+    if scope != av.SCOPE_SAM_EXTRACT_EDITION and edition_sha256:
+        raise HTTPException(status_code=422, detail="edition_sha256 applies only to scope=sam_extract_edition")
+    if name_only_submitted and scope != av.SCOPE_SAM_EXTRACT_EDITION:
+        raise HTTPException(status_code=422, detail="name_only_submitted applies only to scope=sam_extract_edition")
     try:
-        return await av.run_coverage_batch(
+        result = await av.run_coverage_batch(
             db, intake.id, batch_size=batch_size, scope=scope,
-            actor=getattr(user, "email", None) or "SYSTEM")
-    except av.SamExtractScreeningDisabled as exc:
+            actor=getattr(user, "email", None) or "SYSTEM",
+            after_entity_id=after_entity_id, edition_sha256=edition_sha256,
+            name_only_submitted=name_only_submitted)
+    except (av.SamExtractScreeningDisabled, av.SamExtractEditionRefused, av.NameOnlyStoreNotApplied) as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    if result.get("identity_refused"):
+        await _audit(db, "verification_coverage_identity_refused", user, request,
+                     coverage_refusal_audit_metadata(intake.id, result))
+    if name_only_submitted:
+        # EVERY name-only call is audited (owner, 2026-11-27), including one that screened nothing: it is a
+        # deliberate change of screening basis. Ids and counts only - never a submitted name.
+        await _audit(db, "verification_coverage_name_only_screening", user, request,
+                     name_only_audit_metadata(intake.id, result, edition_sha256))
+    return result
+
+
+#: Screened records named in one name-only audit row; the counts are always exact.
+NAME_ONLY_AUDIT_CAP = 500
+
+
+def name_only_audit_metadata(intake_id, result: Dict[str, Any], edition_sha256: Optional[str]) -> Dict[str, Any]:
+    """What a name-only screening call leaves in the audit trail: the basis, the edition, exact counts by outcome,
+    and the delivered records screened (ids and outcome only; capped). No delivered value is included."""
+    from app.tefca_registry.rce import automated_verification as av
+
+    screened = [o for o in result.get("outcomes") or [] if o.get("outcome") == av.OUTCOME_NAME_ONLY_RECORDED]
+    return {
+        "intake_id": str(intake_id), "scope": result.get("scope"),
+        "screen_basis": av.SCREEN_BASIS_NAME_ONLY_SUBMITTED, "identity_confirmed": False,
+        "edition_sha256": edition_sha256,
+        "name_only_screened": len(screened),
+        "name_only_by_outcome": result.get("name_only_by_outcome") or {},
+        "name_only_recorded_for_edition": result.get("name_only_recorded_for_edition") or {},
+        "identity_refused": result.get("identity_refused"),
+        "retry_pending": (result.get("by_outcome") or {}).get(av.OUTCOME_RETRY_PENDING, 0),
+        "screened_records": [{"source_record_id": o.get("source_record_id"), "outcome": o.get("name_only_outcome")}
+                             for o in screened[:NAME_ONLY_AUDIT_CAP]],
+        "screened_records_truncated": len(screened) > NAME_ONLY_AUDIT_CAP,
+        "entity_evidence_written_for_name_only": False,
+        "correlation_id": request_context.correlation_id(),
+    }
+
+
+#: Refused entities named in one coverage audit row; the count is always exact.
+COVERAGE_REFUSAL_AUDIT_CAP = 200
+
+
+def coverage_refusal_audit_metadata(intake_id, result: Dict[str, Any]) -> Dict[str, Any]:
+    """What a coverage call that refused records leaves in the audit trail:
+    the counts, and the refused entity ids with the reason each was refused
+    (capped). No delivered value is included."""
+    from app.tefca_registry.rce import automated_verification as av
+
+    refused = [o for o in result.get("outcomes") or []
+               if o.get("outcome") == av.OUTCOME_IDENTITY_REFUSED]
+    return {
+        "intake_id": str(intake_id), "scope": result.get("scope"),
+        "identity_refused": result.get("identity_refused"),
+        "looked_up": result.get("processed_this_call"),
+        "remaining": result.get("remaining"),
+        "refused_entities": [{"entity_id": o.get("entity_id"), "reason": o.get("reason")}
+                             for o in refused[:COVERAGE_REFUSAL_AUDIT_CAP]],
+        "refused_entities_truncated": len(refused) > COVERAGE_REFUSAL_AUDIT_CAP,
+        "persisted_for_refused": False,
+        "correlation_id": request_context.correlation_id(),
+    }
 
 
 # ═══ audit ═══════════════════════════════════════════════════════════════════

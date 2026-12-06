@@ -196,6 +196,7 @@ jobs:
             tests/test_npi_snapshot_date_and_curation_integration_2026_10_26.py \
             tests/test_resolver_shared_npi_fallback_2026_10_25.py \
             tests/test_sam_extract_only_coverage.py \
+            tests/test_sam_extract_edition_scope_2026_11_26.py \
             tests/test_record_history_comparison_2026_10_20.py \
             tests/test_exclusion_name_screening_2026_10_04.py \
             tests/test_sam_extract_persistence_db_2026_10_29.py \
@@ -204,6 +205,10 @@ jobs:
             tests/test_manual_reconciliation_snapshot_2026_10_31.py \
             tests/test_recheck_enrollment_scope_2026_11_04.py \
             tests/test_october_review_loader_db_2026_11_12.py \
+            tests/test_record_review_evidence_attribution_db_2026_11_25.py \
+            tests/test_record_review_frozen_dataset_db_2026_11_25.py \
+            tests/test_record_review_concurrent_freeze_db_2026_11_25.py \
+            tests/test_export_job_state_guard_db_2026_11_25.py \
             tests/test_october_review_export_db_2026_11_12.py \
             tests/test_report_export_session_failure_2026_11_15.py \
             tests/test_extract_row_subject_identifier_2026_11_15.py \
@@ -230,10 +235,28 @@ jobs:
             tests/test_npi_research_replay_content_2026_11_15.py \
             tests/test_npi_outcome_record_anchoring_2026_11_16.py \
             tests/test_recheck_identity_validation_2026_11_16.py \
+            tests/test_coverage_identity_gate_2026_11_25.py \
+            tests/test_sam_name_only_submitted_2026_11_27.py \
+            tests/test_identity_refusal_no_endless_retry_2026_11_25.py \
+            tests/test_blank_npi_classified_on_submitted_values_2026_11_25.py \
+            tests/test_mandatory_sam_policy_cases_2026_11_26.py \
+            tests/test_sam_extract_bulk_run_trace_2026_11_26.py \
+            tests/test_sam_api_run_switch_2026_11_26.py \
+            tests/test_pending_extract_candidate_visibility_2026_11_26.py \
+            tests/test_sam_disabled_coverage_2026_11_26.py \
+            tests/test_sam_live_access_stop_2026_11_26.py \
+            tests/test_review_cycle_identity_precheck_2026_11_25.py \
+            tests/test_review_cycle_link_recovery_2026_11_26.py \
+            tests/test_review_cycle_batch_gate_characterization_2026_11_26.py \
+            tests/test_reconciliation_status_attribution_2026_11_26.py \
+            tests/test_review_cycle_open_adjudication_2026_11_26.py \
+            tests/test_delivery_report_adjudication_open_wording_2026_11_26.py \
             tests/test_deferred_disposition_processing_2026_11_18.py \
             tests/test_disposition_followups_schema_2026_11_19.py \
             tests/test_refused_correction_leaves_no_decision_2026_11_19.py \
             tests/test_zip_state_finding_not_correctable_2026_11_19.py \
+            tests/test_iqvia_flg07_db_2026_11_30.py \
+            tests/test_api_contract_fixes_2026_11_13.py \
             -v --tb=short -rs --junitxml=isolation-results.xml
       - name: Fail if any isolation test skip is not explicitly permitted
         # Replaces a case-sensitive `grep 'No database reachable'` that let

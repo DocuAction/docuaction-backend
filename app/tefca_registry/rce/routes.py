@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.path_ids import known_uuid
 from app.core.security import require_role
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,7 @@ async def get_delivery(
 ):
     from app.tefca_registry.rce import repository as repo
 
+    intake_id = known_uuid(intake_id, "delivery")
     intake = await repo.get_intake(db, intake_id)
     if intake is None:
         raise HTTPException(404, f"No delivery {intake_id}")
@@ -213,6 +215,7 @@ async def list_records(
 ):
     from app.tefca_registry.rce import repository as repo
 
+    intake_id = known_uuid(intake_id, "delivery")
     rows = await repo.list_source_records(
         db, intake_id, limit=limit, offset=offset,
         parse_status=parse_status, promotion_status=promotion_status)
@@ -253,6 +256,7 @@ async def verify_integrity(
     """
     from app.tefca_registry.rce import repository as repo
 
+    intake_id = known_uuid(intake_id, "delivery")
     hashes = await repo.verify_record_hashes(db, intake_id)
     stored = await repo.verify_stored_file(db, intake_id)
     immutability = await repo.verify_immutable(db)
@@ -297,6 +301,7 @@ async def list_runs(
     from sqlalchemy import select
     from app.tefca_registry.rce import models as m
 
+    intake_id = known_uuid(intake_id, "delivery")
     runs = (await db.execute(
         select(m.RceIngestionRun)
         .where(m.RceIngestionRun.source_intake_id == intake_id)
@@ -352,6 +357,8 @@ async def list_issues(
     from app.tefca_registry.rce import models as m
     from app.tefca_registry.rce.quality_engine import issue_summary
     from app.tefca_registry.rce.run_selection import current_run, issues_filter
+
+    intake_id = known_uuid(intake_id, "delivery")
 
     # DEFAULT IS THE CURRENT RUN. A delivery may be quality-run more than once,
     # and each run writes a full set of issues; returning the union by default
@@ -450,6 +457,7 @@ async def list_curated(
     from sqlalchemy import select
     from app.tefca_registry.rce import models as m
 
+    intake_id = known_uuid(intake_id, "delivery")
     stmt = select(m.RceCuratedRecord).where(
         m.RceCuratedRecord.source_intake_id == intake_id)
     if record_status:
@@ -484,6 +492,7 @@ async def lineage(
     from sqlalchemy import select
     from app.tefca_registry.rce import models as m
 
+    curated_id = known_uuid(curated_id, "curated record")
     curated = await db.get(m.RceCuratedRecord, curated_id)
     if curated is None:
         raise HTTPException(404, f"No curated record {curated_id}")
@@ -602,10 +611,19 @@ async def verify(
     `POST /api/tefca/workflow/deliveries/{id}/review-cycle`, which verifies the
     sample members; this route remains for an explicitly chosen supplementary
     run under the same authority.
+
+    NO HELD FILTER (noted 2026-11-25, behaviour unchanged). The default
+    selection below takes every promoted record of the delivery by reference
+    order, whatever its `record_status`; the sampling frame's HELD exclusion
+    (`qhin_sampling.resolve_qhin_strata`) does not apply here. A HELD record
+    is therefore verified and classified through this route. Since the
+    blank-NPI rule (`arc_pipeline.record_identity`) that includes a HELD
+    record that submitted no NPI, which used to be refused. Do not use this
+    route for an official delivery's classification run; use the review cycle.
     """
     from sqlalchemy import select
     from app.tefca_registry.rce import models as m
-    from app.tefca_registry.rce.arc_pipeline import verify_and_classify
+    from app.tefca_registry.rce.arc_pipeline import SamExtractEditionMismatch, verify_and_classify
 
     refs = list(body.entity_refs)
     if not refs:
@@ -615,9 +633,13 @@ async def verify(
                    m.RceCuratedRecord.canonical_entity_id.isnot(None))
             .order_by(m.RceCuratedRecord.rce_org_oid)
             .limit(body.limit))).scalars().all())
-    return await verify_and_classify(
-        db, refs, intake_id=intake_id,
-        actor=getattr(user, "email", None) or "SYSTEM")
+    try:
+        return await verify_and_classify(
+            db, refs, intake_id=intake_id,
+            actor=getattr(user, "email", None) or "SYSTEM")
+    except SamExtractEditionMismatch as exc:
+        await db.rollback()
+        raise HTTPException(409, str(exc)) from exc
 
 
 # ── P12 — reconciliation ─────────────────────────────────────────────────────
@@ -648,15 +670,31 @@ async def reconciliation(
 
     from app.core.security import role_at_least
     from app.tefca_registry.rce import traceability_models as _tm
-    from app.tefca_registry.rce.reconciliation import reconcile_delivery
+    from app.tefca_registry.rce import repository as repo
+    from app.tefca_registry.rce.reconciliation import reconcile_delivery, status_attribution
+
+    # ORDER MATTERS. The qalead requirement for `recompute=true` is decided
+    # first, from the caller alone - before the id is parsed or the delivery
+    # looked up - exactly where it stood before the 2026-11-13 id checks were
+    # added. A caller who may not recompute gets the same 403 for an existing,
+    # an unknown and a malformed id, so the answer says nothing about which
+    # deliveries exist.
+    if recompute and not role_at_least(user, "qalead"):
+        raise HTTPException(
+            403, "Live reconciliation recomputation requires the qalead role; "
+                 "the persisted snapshot is served without this flag.")
+
+    # The address of a delivery that does not exist is a 404, as it is on
+    # GET /deliveries/{id}. Without this, `reconcile_delivery` raised
+    # ValueError("No intake ...") and the caller got a 500 (found 2026-11-13).
+    intake_id = known_uuid(intake_id, "delivery")
+    if await repo.get_intake(db, intake_id) is None:
+        raise HTTPException(404, f"No delivery {intake_id}")
 
     if recompute:
-        if not role_at_least(user, "qalead"):
-            raise HTTPException(
-                403, "Live reconciliation recomputation requires the qalead role; "
-                     "the persisted snapshot is served without this flag.")
         result = await reconcile_delivery(db, intake_id)
         result["source"] = "live_recompute"
+        result["attribution"] = await status_attribution(db, intake_id, live_result=result)
         return result
 
     snap = (await db.execute(
@@ -668,13 +706,14 @@ async def reconciliation(
     if snap is None:
         result = await reconcile_delivery(db, intake_id)
         result["source"] = "live_compute_no_snapshot"
+        result["attribution"] = await status_attribution(db, intake_id, live_result=result)
         return result
 
     ev = snap.source_evidence or {}
     checks = list(snap.checks or [])
     accounted = (snap.created + snap.updated + snap.matched_unchanged
                  + snap.held + snap.rejected + snap.missing_key + snap.excluded)
-    return {
+    served = {
         "intake_id": str(intake_id),
         "passed": bool(snap.passed),
         "populations": ev.get("populations") or {},
@@ -708,11 +747,29 @@ async def reconciliation(
             "hash": snap.hash, "build_sha": snap.build_sha,
             "reconstructed": bool(snap.reconstructed),
         },
+        # ADDITIVE (2026-11-26): `passed` above is the STORED snapshot's verdict.
+        # This says so, and says what a live read finds now - see
+        # `reconciliation.status_attribution`. No existing field changed.
         "note": ("Served from the persisted reconciliation snapshot — the same "
                  "equation the snapshot's database CHECK constraint enforces. "
                  "Pass ?recompute=true (qalead or above) to re-derive every "
                  "population live."),
     }
+    # The live read comes LAST, after every stored value above has been read:
+    # if it fails, the snapshot is still served, with a block that says the
+    # live read could not be made. Nothing reads the session after this.
+    try:
+        served["attribution"] = await status_attribution(db, intake_id, snapshot=snap)
+    except Exception as exc:  # noqa: BLE001 - reported, never hidden
+        logger.warning("reconciliation status attribution unavailable: %s",
+                       type(exc).__name__, exc_info=True)
+        served["attribution"] = {
+            "status_source": "persisted_snapshot", "passed_now": None,
+            "live_read": "unavailable", "error_class": type(exc).__name__,
+            "statement": ("The stored snapshot is served; the live read that "
+                          "qualifies it could not be made, so whether the delivery "
+                          "passes now is not established by this read.")}
+    return served
 
 
 class ManualSnapshotRequest(BaseModel):
