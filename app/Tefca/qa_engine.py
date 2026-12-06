@@ -441,10 +441,20 @@ class PlatformReadinessCheck:
         score = round(100.0 * passed / len(checks), 1) if checks else 0.0
         result = {"ready": all(c["passed"] for c in checks), "score": score, "checks": checks,
                   "not_run": not_run, "checked_at": datetime.utcnow().isoformat()}
+        # "ready" and "score" describe only the checks that ran. "complete" says
+        # whether every intended check ran, so a reader of the result or of the
+        # audit row can tell a ready/100 result with a skipped check from a full one.
+        result["complete"] = not not_run
         if db is not None:
+            details = result
+            if not_run:
+                names = [n["name"] for n in not_run]
+                details = dict(result, not_run_names=names, note=(
+                    "partial run, not a full pass: %d check(s) not run (%s); passed/score "
+                    "cover only the %d check(s) that ran" % (len(names), ", ".join(names), len(checks))))
             await log_qa_audit(db, gate_name="platform_readiness", gate_type="platform",
                                passed=result["ready"], score=score, threshold=100.0,
-                               failures=[c["name"] for c in checks if not c["passed"]], details=result,
+                               failures=[c["name"] for c in checks if not c["passed"]], details=details,
                                triggered_by="automatic")
             await db.commit()
         return result

@@ -142,3 +142,105 @@ def test_no_project_host_literal_remains_in_the_probe():
     src = inspect.getsource(qa_engine.PlatformReadinessCheck.check_api_endpoints)
     for needle in ("docuaction.io", "azurewebsites.net", "azurecontainerapps.io", "https://"):
         assert needle not in src, needle
+
+
+# -- completeness: a result with a check that did not run is never a full pass --
+
+class _FakeDb:
+    async def commit(self):
+        return None
+
+
+def _capture_audit(monkeypatch):
+    """Record the audit row run() writes; stub the two checks that need a real session."""
+    rows = []
+
+    async def _log(db, **kw):
+        rows.append(kw)
+
+    async def _db_ok(self, db):
+        return {"name": "database", "passed": True, "detail": "stub"}
+
+    async def _sched_ok(self, db=None):
+        return {"name": "scheduler", "passed": True, "detail": "stub"}
+
+    monkeypatch.setattr(qa_engine, "log_qa_audit", _log)
+    monkeypatch.setattr(qa_engine.PlatformReadinessCheck, "check_database", _db_ok)
+    monkeypatch.setattr(qa_engine.PlatformReadinessCheck, "check_scheduler", _sched_ok)
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_result_says_incomplete_when_the_probe_did_not_run(monkeypatch):
+    for v in _VARS:
+        monkeypatch.delenv(v, raising=False)
+    _forbid_all_network(monkeypatch)
+
+    result = await qa_engine.PlatformReadinessCheck().run(db=None)
+    without_http = await qa_engine.PlatformReadinessCheck().run(db=None, skip_http=True)
+
+    assert result["complete"] is False
+    assert without_http["complete"] is True
+    # ready / score semantics are unchanged: they describe the checks that ran.
+    assert result["ready"] == without_http["ready"]
+    assert result["score"] == without_http["score"]
+
+
+@pytest.mark.asyncio
+async def test_audit_row_of_a_partial_run_names_what_did_not_run(monkeypatch):
+    for v in _VARS:
+        monkeypatch.delenv(v, raising=False)
+    _forbid_all_network(monkeypatch)
+    rows = _capture_audit(monkeypatch)
+
+    result = await qa_engine.PlatformReadinessCheck().run(db=_FakeDb())
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["gate_name"] == "platform_readiness"
+    # Status vocabulary unchanged: passed mirrors ready, failures lists failed checks only.
+    assert row["passed"] == result["ready"]
+    assert "api_endpoints" not in row["failures"]
+    details = row["details"]
+    assert details["complete"] is False
+    assert details["not_run_names"] == ["api_endpoints"]
+    assert [n["name"] for n in details["not_run"]] == ["api_endpoints"]
+    assert "not a full pass" in details["note"] and "api_endpoints" in details["note"]
+    # The returned result is not polluted with audit-only keys.
+    assert "note" not in result and "not_run_names" not in result
+
+
+@pytest.mark.asyncio
+async def test_audit_row_of_a_full_run_is_complete_and_carries_no_partial_note(monkeypatch):
+    import httpx
+
+    for v in _VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("QA_BASE_URL", "http://127.0.0.1:8103")
+
+    class _Resp:
+        status_code = 200
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url):
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    rows = _capture_audit(monkeypatch)
+
+    result = await qa_engine.PlatformReadinessCheck().run(db=_FakeDb())
+
+    assert result["complete"] is True and result["not_run"] == []
+    assert "api_endpoints" in [c["name"] for c in result["checks"]]
+    details = rows[0]["details"]
+    assert details["complete"] is True
+    assert "note" not in details and "not_run_names" not in details
