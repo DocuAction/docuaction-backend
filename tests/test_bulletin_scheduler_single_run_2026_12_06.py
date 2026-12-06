@@ -865,3 +865,80 @@ async def test_a_delivery_without_its_lock_still_warns_of_a_possible_second_copy
     await scheduler._job_weekday()
     assert live.sends() == 1
     assert any("second copy may have been sent" in body for _s, body, _k in live.alerts)
+
+
+# F8 ── the claim table missing, or refusing writes, in a real database ───────
+class _ClaimTable:
+    """Break bulletin_delivery_log in the disposable database, and always put it
+    back. `missing`: the table is renamed away. `read_only`: a trigger refuses
+    every INSERT and UPDATE, as a role without those grants would be refused."""
+
+    def __init__(self, mode):
+        self.mode = mode
+
+    async def _run(self, *statements):
+        from app.core.database import async_session_maker
+
+        async with async_session_maker() as s:
+            for statement in statements:
+                await s.execute(text(statement))
+            await s.commit()
+
+    async def __aenter__(self):
+        if self.mode == "missing":
+            await self._run("ALTER TABLE bulletin_delivery_log "
+                            "RENAME TO bulletin_delivery_log_a21_away")
+        else:
+            await self._run(
+                "CREATE OR REPLACE FUNCTION a21_refuse_write() RETURNS trigger AS $$ "
+                "BEGIN RAISE EXCEPTION 'permission denied for table bulletin_delivery_log' "
+                "USING ERRCODE = '42501'; END $$ LANGUAGE plpgsql",
+                "CREATE TRIGGER a21_refuse_write BEFORE INSERT OR UPDATE "
+                "ON bulletin_delivery_log FOR EACH ROW EXECUTE FUNCTION a21_refuse_write()")
+        return self
+
+    async def __aexit__(self, *_exc):
+        if self.mode == "missing":
+            await self._run("ALTER TABLE bulletin_delivery_log_a21_away "
+                            "RENAME TO bulletin_delivery_log")
+        else:
+            await self._run("DROP TRIGGER IF EXISTS a21_refuse_write ON bulletin_delivery_log",
+                            "DROP FUNCTION IF EXISTS a21_refuse_write()")
+
+
+@pytest.mark.parametrize("mode", ["missing", "read_only"])
+async def test_scheduled_fire_with_the_claim_table_unusable_sends_once_and_alerts(live, mode):
+    async with _ClaimTable(mode):
+        await scheduler._job_weekday()                      # must not raise
+        assert live.sends() == 1, "fails open: the morning bulletin still goes"
+        assert live.alerts, "and a person is told the guard was not there"
+        assert {key for _s, _b, key in live.alerts} == {f"single-run:unguarded:{live.agency}"}
+        stored = await live.briefings()
+        assert len(stored) == 1 and stored[0]["delivered_at"]
+    assert await live.store.rows("bulletin_delivery_log", "id") == []
+
+
+@pytest.mark.parametrize("mode", ["missing", "read_only"])
+async def test_catch_up_with_the_claim_table_unusable_sends_nothing_and_alerts(live, mode):
+    async with _ClaimTable(mode):
+        await scheduler.ensure_todays_briefing(source="startup")    # must not raise
+        await scheduler.ensure_todays_briefing(source="watchdog")
+        assert live.sends() == 0, "fails closed: it cannot know whether one was sent"
+        assert live.alerts
+        assert {key for _s, _b, key in live.alerts} == {f"single-run:catch-up:{live.agency}"}
+        if mode == "missing":
+            assert await live.briefings() == [], "held before generating anything"
+    assert await live.store.rows("bulletin_delivery_log", "id") == []
+
+
+@pytest.mark.parametrize("mode", ["missing", "read_only"])
+async def test_the_claim_functions_report_an_unusable_table_as_store_unavailable(store, mode):
+    async with _ClaimTable(mode):
+        with pytest.raises(store.store.StoreUnavailable):
+            await store.store.claim_scheduled_delivery(store.agency_id, "2026-12-08", "b")
+        assert await store.store.finish_scheduled_delivery(
+            store.agency_id, "2026-12-08", "b", "delivered") is False
+        if mode == "missing":
+            with pytest.raises(store.store.StoreUnavailable):
+                await store.store.scheduled_delivery_claim(store.agency_id, "2026-12-08")
+    assert await store.store.claim_scheduled_delivery(store.agency_id, "2026-12-08", "b") is True
