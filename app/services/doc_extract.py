@@ -29,11 +29,11 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
     return result.text
 
 
-def _decode_text(file_bytes: bytes) -> str:
+def _decode_text(file_bytes: bytes, as_csv: bool = False) -> str:
     """Decode a plain-text upload strictly. Content that is not text is refused."""
     from app.services.pdf_text import decode_text_strict
 
-    return decode_text_strict(file_bytes)
+    return decode_text_strict(file_bytes, as_csv=as_csv)
 
 
 def extract_text(file_bytes: bytes, filename: str) -> str:
@@ -46,7 +46,7 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
     elif fname.endswith('.docx'):
         return extract_text_from_docx(file_bytes)
     elif fname.endswith(('.txt', '.md', '.csv')):
-        return _decode_text(file_bytes)
+        return _decode_text(file_bytes, as_csv=fname.endswith('.csv'))
     else:
         # Spreadsheets and unknown types are binary here: never decoded as text.
         raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)

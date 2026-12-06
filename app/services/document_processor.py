@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 
 from app.services.pdf_text import (
-    DocumentExtractionError, PdfStatus, extract_pdf_text, is_pdf_file, read_text_strict, user_message,
+    DocumentExtractionError, PdfStatus, extract_pdf_text, is_pdf_file, read_text_detailed, user_message,
 )
 
 logger = logging.getLogger("docuaction.document_processor")
@@ -94,8 +94,9 @@ def _extract_text_file(file_path: str) -> dict:
     try:
         if is_pdf_file(file_path):
             return _extract_pdf(file_path)
-        text = read_text_strict(file_path)
-        return {"text": text, "method": "direct_read", "pages": 1, "word_count": len(text.split())}
+        text, decoding = read_text_detailed(file_path, as_csv=str(file_path).lower().endswith(".csv"))
+        return {"text": text, "method": "direct_read", "pages": 1, "word_count": len(text.split()),
+                "encoding": decoding}
     except DocumentExtractionError as e:
         return {"text": "", "method": "failed", "pages": 0, "word_count": 0,
                 "status": e.status.value, "error": e.user_message}

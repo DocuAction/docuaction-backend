@@ -155,7 +155,7 @@ def _try_extract_text(file_path: str) -> str:
     if not str(file_path).lower().endswith(text_suffixes) or is_pdf_file(file_path):
         return ""
     try:
-        text = read_text_strict(file_path)
+        text = read_text_strict(file_path, as_csv=str(file_path).lower().endswith(".csv"))
         if len(text.split()) > 20:
             return text
     except DocumentExtractionError as e:

@@ -8,15 +8,17 @@ import asyncio
 import base64
 import logging
 from pathlib import Path
+from typing import Optional
 
 from app.services.pdf_text import (
     DocumentExtractionError,
     PdfStatus,
     external_ocr_enabled,
+    check_upload_size,
     extract_pdf_text,
     is_pdf_file,
     looks_like_pdf_source,
-    read_text_strict,
+    read_text_detailed,
 )
 
 logger = logging.getLogger("docuaction.extractor")
@@ -39,14 +41,15 @@ def extraction_error_response(exc: DocumentExtractionError, document_id=None):
     """
     from app.core.error_handler import create_error_response
 
-    headers, extra = None, None
+    headers = None
+    extra = dict(exc.details())
     if exc.retry_after:
         headers = {"Retry-After": str(exc.retry_after)}
-        extra = {"retry_after_seconds": exc.retry_after}
+        extra["retry_after_seconds"] = exc.retry_after
         if document_id is not None:
             extra["document_id"] = str(document_id)
         logger.warning(f"Document reader not available: {exc.code} (http {exc.http_status})")
-    return create_error_response(exc.http_status, exc.user_message, exc.code, extra=extra, headers=headers)
+    return create_error_response(exc.http_status, exc.user_message, exc.code, extra=extra or None, headers=headers)
 
 
 def make_transfer_audit(db, user, doc):
@@ -96,7 +99,8 @@ async def _record_transfer(transfer_audit, kind: str, data: bytes) -> None:
     logger.warning("External OCR transfer: kind=%s bytes=%d", kind, len(data))
 
 
-async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=None) -> str:
+async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=None,
+                       user_key: Optional[str] = None) -> str:
     """
     Extract readable text from any supported document type.
     Supported: PDF, DOCX, XLSX, XLS, CSV, TXT, PNG, JPG, JPEG, TIFF, BMP
@@ -124,7 +128,7 @@ async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=
 
     try:
         if file_type == "pdf":
-            return await _read_pdf(path, transfer_audit)
+            return await _read_pdf(path, transfer_audit, user_key)
         elif file_type in ("png", "jpg", "jpeg", "tiff", "bmp"):
             return await _read_image(path, file_type, transfer_audit)
         elif file_type == "txt":
@@ -251,8 +255,8 @@ async def _ocr_with_claude_vision(image_data: bytes, media_type: str, source_nam
 def _read_txt(path: Path) -> str:
     """Read a plain text file. The whole file is checked and decoded strictly
     (see pdf_text.decode_text_strict); content that is not text is refused."""
-    text = read_text_strict(path)
-    logger.info(f"TXT: {len(text.split())} words extracted")
+    text, decoding = read_text_detailed(path)
+    logger.info(f"TXT: {len(text.split())} words extracted (decoding={decoding})")
     return text
 
 
@@ -263,7 +267,8 @@ def _read_csv(path: Path) -> str:
 
     rows = []
     try:
-        for i, row in enumerate(csv.reader(io.StringIO(read_text_strict(path), newline=""))):
+        raw, decoding = read_text_detailed(path, as_csv=True)
+        for i, row in enumerate(csv.reader(io.StringIO(raw, newline=""))):
             if i == 0:
                 rows.append("HEADERS: " + " | ".join(row))
             else:
@@ -275,11 +280,11 @@ def _read_csv(path: Path) -> str:
         # Not parseable as CSV (for example one field larger than the parser allows).
         raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
     text = "\n".join(rows)
-    logger.info(f"CSV: {len(rows)} rows, {len(text.split())} words extracted")
+    logger.info(f"CSV: {len(rows)} rows, {len(text.split())} words extracted (decoding={decoding})")
     return text
 
 
-async def _read_pdf(path: Path, transfer_audit=None) -> str:
+async def _read_pdf(path: Path, transfer_audit=None, user_key: Optional[str] = None) -> str:
     """Read a PDF's text layer locally (pypdf, in a limited child process).
 
     Returns the text, or raises DocumentExtractionError carrying the status:
@@ -287,7 +292,7 @@ async def _read_pdf(path: Path, transfer_audit=None) -> str:
     never returned as raw bytes and, unless DOCUMENT_EXTERNAL_OCR_ENABLED is
     on and an audit hook was supplied, never leaves this host.
     """
-    result = await asyncio.to_thread(extract_pdf_text, path)
+    result = await asyncio.to_thread(extract_pdf_text, path, None, user_key=user_key)
 
     if result.ok:
         text = result.text
@@ -306,7 +311,7 @@ async def _read_pdf(path: Path, transfer_audit=None) -> str:
     if result.status is PdfStatus.NO_EXTRACTABLE_TEXT and _ocr_permitted(transfer_audit):
         return await _ocr_pdf_with_vision(path, transfer_audit)
 
-    raise DocumentExtractionError(result.status, result.limit)
+    raise DocumentExtractionError(result.status, result.limit, group="pdf")
 
 
 async def _ocr_pdf_with_vision(path: Path, transfer_audit=None) -> str:
