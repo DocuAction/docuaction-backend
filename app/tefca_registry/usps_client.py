@@ -301,6 +301,7 @@ class CircuitBreaker:
         self.consecutive_failures = 0
         self.opened_at: Optional[float] = None
         self._half_open = False
+        self._probe_token = 0      # identifies the probe that is out, if any
 
     @property
     def status(self) -> str:
@@ -320,24 +321,37 @@ class CircuitBreaker:
             return False
         return self._clock() - self.opened_at < self.cooldown_s
 
-    def allows_request(self) -> bool:
+    def acquire_request(self) -> tuple:
+        """`(allowed, probe)`. `probe` is None unless this call took the one
+        half-open probe; then it is the token to hand to `release_probe`."""
         if self.opened_at is None:
-            return True
+            return True, None
         if self._clock() - self.opened_at < self.cooldown_s:
-            return False
+            return False, None
         if self._half_open:
             # A probe is already out. Everyone else keeps falling back.
-            return False
+            return False, None
         self._half_open = True
+        self._probe_token += 1
         logger.info("USPS circuit breaker half-open — probing with one request")
-        return True
+        return True, self._probe_token
 
-    def release_probe(self) -> None:
+    def allows_request(self) -> bool:
+        return self.acquire_request()[0]
+
+    def release_probe(self, probe) -> None:
         """Give the half-open probe slot back without a verdict. For a probe
-        that never reached the address endpoint (the token request was refused):
-        it says nothing about USPS's health, but leaving the slot taken would
-        make `allows_request` refuse every later call until restart."""
-        self._half_open = False
+        that never reached the address endpoint (the token request was refused,
+        the call was cancelled): it says nothing about USPS's health, but
+        leaving the slot taken would make `allows_request` refuse every later
+        call until restart.
+
+        Only the call that took the probe may give it back: `probe` is the
+        token from `acquire_request`. None (the call held no probe) and a token
+        from an earlier probe do nothing, so a call that began before the
+        circuit opened cannot free a probe another call is still using."""
+        if probe is not None and self._half_open and probe == self._probe_token:
+            self._half_open = False
 
     def record_success(self) -> None:
         was_open = self.opened_at is not None
@@ -945,7 +959,8 @@ class USPSClient:
             return self._credentials_rejected()
 
         # REFINEMENT 6 — refuse before spending a timeout, not after.
-        if not self.circuit.allows_request():
+        allowed, probe = self.circuit.acquire_request()
+        if not allowed:
             self.metrics.record_fallback()
             _safe_log(logging.INFO, "USPS circuit breaker open — falling back",
                       endpoint=ADDRESS_ENDPOINT, city=city, state=state)
@@ -981,14 +996,14 @@ class USPSClient:
             # this call held the half-open probe, give the slot back: otherwise
             # every later call is refused as `circuit_open` until restart. It
             # is not a verdict on USPS, so the breaker is not charged either.
-            self.circuit.release_probe()
+            self.circuit.release_probe(probe)
             raise
         latency_ms = (time.perf_counter() - started) * 1000
 
         if resp is None:
             if failure == FAILURE_CREDENTIALS_REJECTED or self._auth_on_hold():
                 # The token request itself was just rejected.
-                self.circuit.release_probe()   # if this was the half-open probe, free the slot
+                self.circuit.release_probe(probe)   # if this was the half-open probe, free the slot
                 self.metrics.record_error()
                 self.metrics.record_fallback()
                 return self._credentials_rejected().model_copy(
@@ -996,7 +1011,7 @@ class USPSClient:
             if failure in _NO_CALL_MADE:
                 # We declined to call. That says nothing about USPS's health:
                 # no circuit failure, and a half-open probe gets its slot back.
-                self.circuit.release_probe()
+                self.circuit.release_probe(probe)
                 self.metrics.record_fallback()
                 retry_in = int(math.ceil(refusal.retry_in_s)) if refusal else 0
                 when = f" (next call allowed in about {retry_in} s)" if retry_in else ""

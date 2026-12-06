@@ -126,3 +126,109 @@ def test_a_boolean_granted_value_still_means_what_it_says(value, state):
 
     limiter = PostgresQuotaLimiter("addresses", 60, store=Store(), clock=FakeClock())
     assert asyncio.run(limiter.acquire()).state == state
+
+
+# -- F-11: only the call that took the probe may give it back ----------------------------------
+
+def _hanging_client(clock, state):
+    async def handler(request):
+        if state["hang"]:
+            await asyncio.sleep(60)
+        if request.url.path == uc.OAUTH_ENDPOINT:
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 3600})
+        return httpx.Response(200, json=ADDRESS_OK)
+
+    return USPSClient(client_id="k", client_secret="s", environment="production",
+                      transport=httpx.MockTransport(handler), clock=clock,
+                      check_deadline_s=120, timeout_s=120)
+
+
+def test_a_cancelled_call_that_began_before_the_circuit_opened_leaves_the_probe_alone():
+    """Call A starts while the circuit is closed, so it holds no probe. The
+    circuit then opens, its cooldown passes, and call B takes the one probe.
+    A is cancelled. Before the fix A released B's probe, so a third call was
+    let through as a second probe."""
+    clock = FakeClock()
+    state = {"hang": True}
+    client = _hanging_client(clock, state)
+
+    async def run():
+        a = asyncio.create_task(client.standardize("1 Main St", city="X", state="VA"))
+        await asyncio.sleep(0.1)                                   # A is in flight, no probe
+        assert client.circuit._half_open is False
+        client.circuit.opened_at = clock() - uc.CIRCUIT_COOLDOWN_S - 1   # open, cooldown over
+        b = asyncio.create_task(client.standardize("2 Main St", city="X", state="VA"))
+        await asyncio.sleep(0.1)                                   # B holds the probe
+        assert client.circuit._half_open is True
+
+        a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await a
+        after_a = client.circuit._half_open
+        third = await client.standardize("3 Main St", city="X", state="VA")
+
+        b.cancel()                                                 # the holder itself
+        with pytest.raises(asyncio.CancelledError):
+            await b
+        return after_a, third, client.circuit._half_open
+
+    after_a, third, after_b = asyncio.run(run())
+    assert after_a is True, "a call that never held the probe released it"
+    assert third.failure_kind == uc.FAILURE_CIRCUIT_OPEN            # no second probe
+    assert after_b is False                                         # D-02 still holds
+
+
+def test_a_no_call_refusal_from_a_call_without_the_probe_leaves_the_probe_alone():
+    """The same rule for the other place a probe is given back: a call that
+    began before the circuit opened and is then refused by the limiter."""
+    clock = FakeClock()
+    client = _hanging_client(clock, {"hang": False})
+
+    class GatedLimiter:
+        def __init__(self):
+            self.release = None
+
+        async def acquire(self):
+            self.release = asyncio.get_running_loop().create_future()
+            await self.release
+            return QuotaDecision(False, "budget_used", 30.0)
+
+        async def block(self, seconds):
+            return None
+
+        def snapshot(self):
+            return {}
+
+    async def run():
+        limiter = GatedLimiter()
+        client.address_quota = limiter
+        a = asyncio.create_task(client.standardize("1 Main St", city="X", state="VA"))
+        await asyncio.sleep(0.1)                                   # A waits on the limiter
+        a_gate = limiter.release
+        client.circuit.opened_at = clock() - uc.CIRCUIT_COOLDOWN_S - 1
+        assert client.circuit.acquire_request()[1] is not None      # someone else takes the probe
+        a_gate.set_result(None)
+        result = await a
+        return result, client.circuit._half_open
+
+    result, half_open = asyncio.run(run())
+    assert result.failure_kind == uc.FAILURE_QUOTA_DEFERRED
+    assert half_open is True
+
+
+def test_a_stale_probe_token_cannot_release_a_later_probe():
+    clock = FakeClock()
+    circuit = uc.CircuitBreaker(clock=clock)
+    assert circuit.acquire_request() == (True, None)                # closed: no probe
+    circuit.opened_at = clock() - uc.CIRCUIT_COOLDOWN_S - 1
+    allowed, first = circuit.acquire_request()
+    assert allowed and first is not None
+    assert circuit.acquire_request() == (False, None)               # the probe is out
+    circuit.release_probe(first)
+    allowed, second = circuit.acquire_request()
+    assert allowed and second is not None and second != first
+    circuit.release_probe(first)                                    # stale
+    circuit.release_probe(None)                                     # never held one
+    assert circuit._half_open is True
+    circuit.release_probe(second)
+    assert circuit._half_open is False
