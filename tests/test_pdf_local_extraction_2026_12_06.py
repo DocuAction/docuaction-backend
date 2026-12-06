@@ -557,13 +557,19 @@ def _probe_client():
     (PdfStatus.LIMIT_EXCEEDED, "pages", 413, "DOCUMENT_LIMIT_EXCEEDED", None),
     (PdfStatus.READER_BUSY, "", 503, "DOCUMENT_READER_BUSY", "5"),
     (PdfStatus.SERVICE_UNAVAILABLE, "", 503, "DOCUMENT_SERVICE_UNAVAILABLE", "60"),
+    (PdfStatus.USER_BUSY, "", 429, "DOCUMENT_USER_BUSY", "5"),
 ])
 def test_rendered_response_carries_status_message_code_and_retry(status, limit, http, code, retry_after):
     """The response a client receives, not the exception object."""
     response = _probe_client().get(f"/probe/{status.value}", params={"limit": limit})
     body = response.json()
     assert response.status_code == http
-    assert set(body) == {"error", "code", "request_id"} | ({"retry_after_seconds"} if retry_after else set())
+    extra = {"retry_after_seconds"} if retry_after else set()
+    if status is PdfStatus.LIMIT_EXCEEDED:
+        extra = {"limit", "limit_value", "limit_unit"}
+        assert (body["limit"], body["limit_value"], body["limit_unit"]) == (
+            "pages", pdf_text.current_limits().max_pages, "pages")
+    assert set(body) == {"error", "code", "request_id"} | extra
     assert body.get("retry_after_seconds") == (int(retry_after) if retry_after else None)
     assert body["code"] == code and body["error"] == pdf_text.USER_MESSAGES[status]
     assert len(body["error"]) > 30 and body["request_id"]
@@ -578,7 +584,7 @@ def test_transient_messages_do_not_blame_the_document():
     assert "unavailable" in down and "damaged" not in down and "could not be read" not in down
     for status in PdfStatus:
         transient = DocumentExtractionError(status).transient
-        assert transient is (status in (PdfStatus.READER_BUSY, PdfStatus.SERVICE_UNAVAILABLE))
+        assert transient is (status in (PdfStatus.READER_BUSY, PdfStatus.SERVICE_UNAVAILABLE, PdfStatus.USER_BUSY))
 
 
 @pytest.mark.parametrize("relative, expected", [
@@ -802,28 +808,117 @@ def test_accepted_text_encodings(tmp_path, encoding, ok):
         assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
 
 
-def test_legacy_single_byte_text_is_refused_by_default_and_read_only_when_enabled(tmp_path, monkeypatch):
-    """A genuine Windows-1252 text file. Strict decoding refuses it unless the
-    operator turns the legacy setting on; this is recorded as an owner decision."""
+CP1252_SAMPLES = {
+    "french": "Le r\u00e9sum\u00e9 du d\u00e9partement a \u00e9t\u00e9 re\u00e7u \u00e0 No\u00ebl ; l\u2019\u0153uvre co\u00fbte 1\u00a0250\u00a0\u20ac. "
+              "\u00ab\u00a0Tr\u00e8s bien\u00a0\u00bb, dit-elle \u2014 \u00e7a va.\n" * 12,
+    "german": "Die Gr\u00f6\u00dfe der Stra\u00dfe in K\u00f6ln betr\u00e4gt f\u00fcnf Meter; \u00dcbergabe \u201eheute\u201c \u2013 gepr\u00fcft.\n".replace("\u201e", "\u201c") * 12,
+    "spanish": "\u00bfQu\u00e9 tal el ni\u00f1o? \u00a1Ma\u00f1ana llegar\u00e1 la se\u00f1ora Pe\u00f1a con el 1.\u00ba informe y la 2.\u00aa copia!\n" * 12,
+    "typography": "Section \u00a7 4 \u2013 \u201cquoted\u201d and \u2018single\u2019 \u2026 \u00a9 2020 Acme\u2122 \u00ae 20\u00b0C \u00b1 2 \u00bd \u00d7 3 \u00f7 4 \u00b5m \u00a3 5 \u20ac 6\n" * 12,
+    "rules": "Title\n" + "\u2014" * 40 + "\nBody caf\u00e9 text here\n" + "\u2022" * 12 + "\n" + "\u2026" * 6 + "\n" + " ".join(WORDS),
+    "one_accent": " ".join(WORDS) + " caf\u00e9 " + " ".join(WORDS),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CP1252_SAMPLES))
+def test_windows_1252_text_is_read_and_the_decoding_is_recorded(tmp_path, caplog, name):
     from app.core.config import Settings
 
-    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False
-    text = "Café résumé – “quoted” © 2020\n" + " ".join(WORDS)
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    text = CP1252_SAMPLES[name]
+    data = text.encode("cp1252")
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")                                      # so the legacy path is what reads it
+    f = tmp_path / "legacy.txt"
+    f.write_bytes(data)
+    with caplog.at_level("INFO"):
+        assert _run(document_extractor.extract_text(str(f), "txt")) == text
+    assert pdf_text.decode_text_detailed(data) == (text, "cp1252")
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "decoded as cp1252" in logged and "decoding=cp1252" in logged
+    assert "caf" not in logged and "sum" not in logged and "Stra" not in logged     # the decoding, never the content
+    assert document_processor.extract_text(str(f))["encoding"] == "cp1252"
+    assert doc_extract.extract_text(data, "legacy.txt") == text
+
+
+def test_utf8_text_reports_utf8(tmp_path):
+    assert pdf_text.decode_text_detailed("caf\u00e9 \u20ac".encode("utf-8")) == ("caf\u00e9 \u20ac", "utf-8")
+    assert pdf_text.decode_text_detailed("caf\u00e9".encode("utf-16"))[1] == "utf-16"
+
+
+def test_windows_1252_csv_is_read(tmp_path):
+    rows = "Rapport des co\u00fbts\nnom;pr\u00e9nom;montant\nLef\u00e8vre;Zo\u00e9;12,50\u00a0\u20ac\nM\u00fcller;J\u00fcrgen;7\u00a0\u20ac\nTotal;;19,50\u00a0\u20ac\n"
+    f = tmp_path / "export.csv"
+    f.write_bytes(rows.encode("cp1252"))
+    text = _run(document_extractor.extract_text(str(f), "csv"))
+    assert "Lef\u00e8vre;Zo\u00e9" in text and "\u20ac" in text
+    assert doc_extract.extract_text(rows.encode("cp1252"), "export.csv") == rows
+
+
+def _high(n, seed=7):
+    """n pseudo-random bytes in 0x80-0xFF with no cp1252-undefined value (worst case for the checks)."""
+    import random
+    rnd = random.Random(seed)
+    allowed = [b for b in range(0x80, 0x100) if b not in (0x81, 0x8D, 0x8F, 0x90, 0x9D)]
+    return bytes(rnd.choice(allowed) for _ in range(n))
+
+
+CP1252_NEGATIVES = {
+    # the shapes from the independent review
+    "every_byte_value_nul_free": bytes(range(1, 256)) * 40,
+    "png_header_then_high_bytes": bytes([0x89]) + b"PNG\r\n\x1a\n" + bytes(range(0x80, 0x100)) * 60,
+    "text_then_invalid_utf8_no_controls": b"readable start " * 800 + bytes([0xC3, 0x28, 0xA0, 0xA1, 0xFE, 0xFF]) * 50,
+    "text_then_one_control_run_past_64k": b"readable start " * 6000 + b"\x01\x02\x03 tail",
+    # the earlier probe case: ordinary text preamble, then control-free binary
+    "probe_text_preamble_then_binary": b"An ordinary line of report text for the preamble.\n" * 200 + _high(13_000),
+    # further binary-shaped content with no control byte at all
+    "all_high_bytes": _high(4000),
+    "high_bytes_in_short_runs_between_spaces": b" ".join(_high(4, seed=i) for i in range(800)),
+    "isolated_high_symbols": (b"word " + bytes([0x86]) + b" ") * 500,            # daggers: not text-like
+    "isolated_high_letters_not_in_words": (b"12 " + bytes([0xD8]) + b" 34 ") * 500,
+    "undefined_byte": b"caf\xe9 " * 500 + b"\x81",
+    "jpeg_signature": b"plain words " * 300 + b"\xff\xd8\xff" + b"plain words " * 300,
+    "zip_signature": b"plain caf\xe9 words " * 300 + b"PK\x03\x04",
+    "gif_at_start": b"GIF89a" + b"caf\xe9 words " * 300,
+    "pdf_marker_anywhere": b"caf\xe9 words " * 300 + b" %PDF-1.4 " + b"more words " * 50,
+    "damaged_utf8": ("r\u00e9sum\u00e9 d\u00e9partement \u00e9t\u00e9 " * 200).encode("utf-8") + b"\xff",
+    "mostly_high": (b"ab" + bytes([0xE9, 0xE8]) * 2) * 400,
+}
+
+
+@pytest.mark.parametrize("name", sorted(CP1252_NEGATIVES))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_binary_shaped_content_is_still_refused_with_windows_1252_reading_on(tmp_path, provider, name, declared):
+    from app.core.config import Settings
+
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    assert pdf_text._legacy_text_enabled() is True
+    blob = CP1252_NEGATIVES[name]
+    assert b"\x00" not in blob
+    f = tmp_path / f"blob.{declared}"
+    f.write_bytes(blob)
+    assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
+    assert document_processor.extract_text(str(f))["text"] == ""
+    assert ai_engine._try_extract_text(str(f)) == ""
+    with pytest.raises(DocumentExtractionError):
+        doc_extract.extract_text(blob, f"blob.{declared}")
+    assert provider == []
+
+
+def test_windows_1252_kill_switch(tmp_path, monkeypatch):
+    text = CP1252_SAMPLES["french"]
     f = tmp_path / "legacy.txt"
     f.write_bytes(text.encode("cp1252"))
-    assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
-
-    monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True, raising=False)
     assert _run(document_extractor.extract_text(str(f), "txt")) == text
-    # The setting widens the encoding only; the content checks still apply.
-    for blob in (bytes(range(1, 256)) * 40,
-                 b"line of text\n" * 900 + _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes(),
+    for off in (False, "true", 1, None):                         # only the real boolean True keeps it on
+        monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", off, raising=False)
+        assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
+    monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True, raising=False)
+    # With it on, PDF content behind a legacy-encoded preamble is still refused.
+    for blob in (b"line of text\n" * 900 + _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes(),
                  b"caf\xe9 line\n" * 900 + _ascii_pdf_source()):
         g = tmp_path / "g.txt"
         g.write_bytes(blob)
         assert _refused(g, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
-    monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", "true", raising=False)   # not a real boolean
-    assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-8"])
@@ -1131,7 +1226,6 @@ def test_http_text_pdf_is_read_locally_and_only_its_text_reaches_the_engine(http
     ("scan", "scan.pdf", "DOCUMENT_NO_EXTRACTABLE_TEXT", 400),
     ("encrypted", "locked.pdf", "DOCUMENT_ENCRYPTED", 422),
     ("damaged", "broken.pdf", "DOCUMENT_MALFORMED", 422),
-    ("image", "photo.png", "DOCUMENT_OCR_DISABLED", 422),
     ("preamble_then_pdf", "notes.txt", "DOCUMENT_UNSUPPORTED_CONTENT", 422),
     ("binary_txt", "blob.txt", "DOCUMENT_UNSUPPORTED_CONTENT", 422),
     ("binary_csv", "blob.csv", "DOCUMENT_UNSUPPORTED_CONTENT", 422),
@@ -1179,3 +1273,448 @@ def test_http_transient_reader_condition_is_retryable_and_does_not_fail_the_docu
     assert body["document_id"] == str(_document(http).id)       # retry through generate, not a second upload
     assert _document(http).status == "uploaded"                  # not "failed": nothing is wrong with the file
     assert http.model_calls == [] and http.outbound == [] and http.provider == []
+
+
+# ── one source of truth for size limits: upload refuses what processing refuses ──
+
+@pytest.mark.parametrize("file_type, head, group, setting", [
+    ("pdf", b"%PDF-1.4", "pdf", "PDF_MAX_FILE_BYTES"),
+    (".txt", b"%PDF-1.4", "pdf", "PDF_MAX_FILE_BYTES"),          # content decides, as in processing
+    ("txt", b"words", "text", "TEXT_MAX_FILE_BYTES"),
+    ("csv", b"a,b", "text", "TEXT_MAX_FILE_BYTES"),
+    ("docx", b"PK", "office", "DOCUMENT_MAX_UPLOAD_BYTES"),
+    ("xlsx", b"PK", "office", "DOCUMENT_MAX_UPLOAD_BYTES"),
+    ("png", b"\x89PNG", "image", "DOCUMENT_MAX_UPLOAD_BYTES"),
+    ("mp3", b"ID3", "other", "DOCUMENT_MAX_UPLOAD_BYTES"),
+])
+def test_upload_size_limit_per_type_comes_from_the_processing_settings(monkeypatch, file_type, head, group, setting):
+    from app.core.config import Settings
+
+    assert Settings.model_fields["DOCUMENT_MAX_UPLOAD_BYTES"].default == 50 * 1024 * 1024      # value unchanged
+    assert Settings.model_fields["PDF_MAX_FILE_BYTES"].default == 25 * 1024 * 1024
+    assert Settings.model_fields["TEXT_MAX_FILE_BYTES"].default == 25 * 1024 * 1024
+    monkeypatch.setattr(settings, setting, 1000, raising=False)
+    assert pdf_text.check_upload_size(file_type, 1000, head) == group
+    with pytest.raises(DocumentExtractionError) as exc:
+        pdf_text.check_upload_size(file_type, 1001, head)
+    error = exc.value
+    assert (error.status, error.limit, error.http_status, error.code) == (
+        PdfStatus.LIMIT_EXCEEDED, "file_size", 413, "DOCUMENT_LIMIT_EXCEEDED")
+    assert error.details() == {"limit": "file_size", "limit_value": 1000, "limit_unit": "bytes",
+                               "file_type_group": group}
+
+
+def test_a_type_limit_never_exceeds_the_general_upload_limit(monkeypatch):
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 500, raising=False)
+    assert pdf_text.max_bytes_for("pdf") == pdf_text.max_bytes_for("text") == pdf_text.max_bytes_for("image") == 500
+
+
+def test_no_second_copy_of_the_upload_limit_in_the_routes():
+    src = (ROOT / "app" / "api" / "routes.py").read_text(encoding="utf-8")
+    upload_part = src[src.index("# PROCESS FILE ENDPOINT"):src.index("# OUTPUT ENDPOINTS")]
+    assert "50 * 1024 * 1024" not in upload_part.replace(
+        upload_part[upload_part.index("# AUDIO"):upload_part.index("# DOCUMENT ENDPOINTS")]
+        if "# AUDIO" in upload_part else "", "")
+    assert upload_part.count("check_upload_size(ext, len(content), content[:1024])") == 2
+    assert "File too large (max 50MB)" not in src
+    assert 'max_size=max_bytes_for("other")' in src
+
+
+def _fake_execute(state):
+    async def _execute(*args, **kwargs):
+        return types.SimpleNamespace(scalar_one_or_none=lambda: state.lookup,
+                                     scalars=lambda: types.SimpleNamespace(all=lambda: []))
+    return _execute
+
+
+@pytest.fixture
+def http2(http, monkeypatch):
+    """`http`, plus a session that can answer a document lookup and give rows a timestamp."""
+    import datetime
+    import uuid
+
+    http.lookup = None
+    http.session.execute = _fake_execute(http)
+
+    async def _refresh(obj):
+        if getattr(obj, "id", None) is None:
+            obj.id = uuid.uuid4()
+        if getattr(obj, "created_at", None) is None:
+            obj.created_at = datetime.datetime(2026, 1, 1)
+
+    http.session.refresh = _refresh
+    return http
+
+
+def _stored_files(tmp_path):
+    return sorted(p.name for p in (tmp_path / "uploads" / "documents").iterdir())
+
+
+def _documents(state):
+    from app.models.database import Document
+    return [o for o in state.session.added if isinstance(o, Document)]
+
+
+@pytest.mark.parametrize("endpoint", ["/api/process-file", "/api/documents/upload"])
+@pytest.mark.parametrize("name, setting, group", [
+    ("big.pdf", "PDF_MAX_FILE_BYTES", "pdf"),
+    ("big.txt", "TEXT_MAX_FILE_BYTES", "text"),
+    ("big.docx", "DOCUMENT_MAX_UPLOAD_BYTES", "office"),
+])
+def test_http_oversize_file_is_refused_at_upload_with_the_processing_answer(
+        http2, tmp_path, monkeypatch, endpoint, name, setting, group):
+    data = _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes() if group == "pdf" else b"plain words here\n" * 200
+    monkeypatch.setattr(settings, setting, len(data) - 1, raising=False)
+    response = http2.client.post(endpoint, files={"file": (name, data, "application/octet-stream")})
+    body = response.json()
+    assert response.status_code == 413, response.text
+    assert body["code"] == "DOCUMENT_LIMIT_EXCEEDED"
+    assert body["error"] == pdf_text.USER_MESSAGES[PdfStatus.LIMIT_EXCEEDED]
+    assert (body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
+        "file_size", len(data) - 1, "bytes", group)
+    assert "retry_after_seconds" not in body and "document_id" not in body
+    # Refused before anything is stored.
+    assert _documents(http2) == [] and _stored_files(tmp_path) == []
+    assert http2.model_calls == [] and http2.outbound == []
+    if group == "pdf":
+        # Processing gives the same code, sentence and limit for the same file.
+        on_disk = tmp_path / "same.pdf"
+        on_disk.write_bytes(data)
+        with pytest.raises(DocumentExtractionError) as exc:
+            _run(document_extractor.extract_text(str(on_disk), "pdf"))
+        assert exc.value.code == body["code"] and exc.value.user_message == body["error"]
+        assert exc.value.details() == {k: body[k] for k in ("limit", "limit_value", "limit_unit", "file_type_group")}
+
+
+def test_http_file_within_its_limit_is_accepted_at_upload(http2, tmp_path):
+    data = _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes()
+    response = http2.client.post("/api/documents/upload", files={"file": ("ok.pdf", data, "application/pdf")})
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "uploaded" and len(_stored_files(tmp_path)) == 1
+
+
+def test_http_page_limit_is_a_processing_time_refusal_with_the_limit_in_the_body(http2, tmp_path, monkeypatch):
+    """The page count is only known once the file is parsed, so upload accepts
+    it and processing refuses it, with a clear status and the limit."""
+    monkeypatch.setattr(settings, "PDF_MAX_PAGES", 2, raising=False)
+    data = _text_pdf(tmp_path / "t.pdf", [WORDS, WORDS, WORDS]).read_bytes()
+    uploaded = http2.client.post("/api/documents/upload", files={"file": ("long.pdf", data, "application/pdf")})
+    assert uploaded.status_code == 201
+    http2.lookup = _documents(http2)[-1]
+    response = http2.client.post(f"/api/outputs/generate/{http2.lookup.id}")
+    body = response.json()
+    assert response.status_code == 413
+    assert (body["code"], body["limit"], body["limit_value"], body["limit_unit"]) == (
+        "DOCUMENT_LIMIT_EXCEEDED", "pages", 2, "pages")
+    assert "retry_after_seconds" not in body
+    assert http2.model_calls == []
+
+
+def test_http_image_is_refused_by_process_file_before_storing_and_stored_by_upload(http2, tmp_path):
+    from PIL import Image
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 40), (10, 20, 30)).save(buffer, format="PNG")
+    refused = _post(http2, "photo.png", buffer.getvalue())
+    assert (refused.status_code, refused.json()["code"]) == (422, "DOCUMENT_OCR_DISABLED")
+    assert _documents(http2) == [] and _stored_files(tmp_path) == []
+    stored = http2.client.post("/api/documents/upload", files={"file": ("photo.png", buffer.getvalue(), "image/png")})
+    assert stored.status_code == 201 and len(_stored_files(tmp_path)) == 1          # storage endpoint: kept
+    assert http2.provider == [] and http2.outbound == []
+
+
+# ── per-user cap on parses in flight ────────────────────────────────────────
+
+def _slow_worker(tmp_path, monkeypatch, seconds=1.5, body='{"status": "text_extracted", "text": "alpha beta gamma delta epsilon zeta", "pages": 1, "pages_read": 1}'):
+    fake = tmp_path / "slow.py"
+    fake.write_text(f"import sys, time\ntime.sleep({seconds})\nsys.stdout.buffer.write({body.encode()!r})\n",
+                    encoding="utf-8")
+    monkeypatch.setattr(pdf_text, "_WORKER", fake)
+    monkeypatch.setattr(pdf_text, "worker_ready", lambda: True)
+
+
+def _in_threads(calls):
+    import threading
+    import time
+
+    results = [None] * len(calls)
+    took = [0.0] * len(calls)
+
+    def _go(i, fn):
+        started = time.monotonic()
+        results[i] = fn()
+        took[i] = time.monotonic() - started
+
+    threads = []
+    for i, fn in enumerate(calls):
+        thread = threading.Thread(target=_go, args=(i, fn))
+        thread.start()
+        threads.append(thread)
+        time.sleep(0.3)                                           # the first call is in flight before the next starts
+    for thread in threads:
+        thread.join(30)
+    return results, took
+
+
+def test_per_user_cap_default_is_one():
+    from app.core.config import Settings
+
+    assert Settings.model_fields["PDF_MAX_CONCURRENT_PER_USER"].default == 1
+    assert Settings.model_fields["PDF_MAX_CONCURRENT"].default == 2
+    assert pdf_text._per_user_cap() == 1
+
+
+def test_one_user_two_uploads_second_is_refused_at_once_and_first_completes(tmp_path, monkeypatch):
+    _slow_worker(tmp_path, monkeypatch)
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    results, took = _in_threads([lambda: extract_pdf_text(pdf, user_key="user-a"),
+                                 lambda: extract_pdf_text(pdf, user_key="user-a")])
+    assert results[0].status is PdfStatus.TEXT_EXTRACTED
+    assert (results[1].status, results[1].text) == (PdfStatus.USER_BUSY, "")
+    assert took[1] < 0.5                                          # immediate: no queue, no slot wait
+    error = DocumentExtractionError(results[1].status)
+    assert (error.http_status, error.code, error.transient, error.retry_after) == (429, "DOCUMENT_USER_BUSY", True, 5)
+    assert pdf_text._user_inflight == {}
+
+
+def test_two_users_are_read_side_by_side_and_one_user_cannot_hold_both_slots(tmp_path, monkeypatch):
+    _slow_worker(tmp_path, monkeypatch)
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    results, took = _in_threads([lambda: extract_pdf_text(pdf, user_key="user-a"),
+                                 lambda: extract_pdf_text(pdf, user_key="user-a"),     # would be the second slot
+                                 lambda: extract_pdf_text(pdf, user_key="user-b")])
+    assert [r.status for r in results] == [PdfStatus.TEXT_EXTRACTED, PdfStatus.USER_BUSY, PdfStatus.TEXT_EXTRACTED]
+    assert took[2] < 3.0                                          # user-b did not wait behind user-a
+    assert pdf_text._user_inflight == {}
+
+
+def test_cap_is_configurable(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PDF_MAX_CONCURRENT_PER_USER", 2, raising=False)
+    _slow_worker(tmp_path, monkeypatch, seconds=1.0)
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    results, _ = _in_threads([lambda: extract_pdf_text(pdf, user_key="user-a")] * 2)
+    assert [r.status for r in results] == [PdfStatus.TEXT_EXTRACTED] * 2
+    for bad in (0, -1, "x", None):                                 # an unusable value falls back to 1, never to "no cap"
+        monkeypatch.setattr(settings, "PDF_MAX_CONCURRENT_PER_USER", bad, raising=False)
+        assert pdf_text._per_user_cap() == 1
+
+
+def test_calls_without_a_user_share_one_capped_key(tmp_path, monkeypatch):
+    """No key is not an exemption."""
+    _slow_worker(tmp_path, monkeypatch, seconds=1.0)
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    results, _ = _in_threads([lambda: extract_pdf_text(pdf), lambda: extract_pdf_text(pdf, user_key=None)])
+    assert [r.status for r in results] == [PdfStatus.TEXT_EXTRACTED, PdfStatus.USER_BUSY]
+
+
+@pytest.mark.parametrize("how", ["parser_error", "timeout", "unexpected_exception", "start_failure"])
+def test_user_slot_is_released_on_error_and_timeout(tmp_path, monkeypatch, how):
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    monkeypatch.setattr(pdf_text, "worker_ready", lambda: True)
+    if how == "parser_error":
+        fake = tmp_path / "boom.py"
+        fake.write_text("raise SystemExit(3)\n", encoding="utf-8")
+        monkeypatch.setattr(pdf_text, "_WORKER", fake)
+        first = extract_pdf_text(pdf, user_key="user-a")
+        assert first.status is PdfStatus.MALFORMED
+    elif how == "timeout":
+        fake = tmp_path / "hang.py"
+        fake.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        monkeypatch.setattr(pdf_text, "_WORKER", fake)
+        first = extract_pdf_text(pdf, _limits(max_seconds=0.4), user_key="user-a")
+        assert (first.status, first.limit) == (PdfStatus.LIMIT_EXCEEDED, "time")
+    elif how == "unexpected_exception":
+        monkeypatch.setattr(pdf_text, "_run_worker", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        first = extract_pdf_text(pdf, user_key="user-a")
+        assert (first.status, first.reason) == (PdfStatus.MALFORMED, "internal_error")
+    else:
+        monkeypatch.setattr(pdf_text.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(OSError("no exec")))
+        first = extract_pdf_text(pdf, user_key="user-a")
+        assert first.status is PdfStatus.SERVICE_UNAVAILABLE
+    assert pdf_text._user_inflight == {}
+    monkeypatch.undo()
+    assert extract_pdf_text(pdf, user_key="user-a").status is PdfStatus.TEXT_EXTRACTED      # not locked out
+
+
+def test_refusals_before_the_parser_do_not_take_a_user_slot(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pdf_text, "_user_enter", lambda key: seen.append(key) or True)
+    bad = tmp_path / "x.pdf"
+    bad.write_bytes(b"not a pdf at all")
+    assert extract_pdf_text(bad, user_key="user-a").status is PdfStatus.MALFORMED
+    assert seen == []
+
+
+def test_every_route_passes_the_requesting_user_to_the_reader():
+    for relative, expected in (("app/api/routes.py", 2), ("app/api/wow_routes.py", 2),
+                               ("app/api/healthcare_claims_routes.py", 1)):
+        src = (ROOT / relative).read_text(encoding="utf-8")
+        assert src.count("user_key=str(user.id))") == expected == src.count("await extract_text("), relative
+
+
+def test_http_user_at_the_cap_gets_429_with_retry_fields_and_the_document_is_kept(http2, tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf_text, "worker_ready", lambda: True)
+    monkeypatch.setattr(pdf_text, "_user_enter", lambda key: False)
+    response = _post(http2, "report.pdf", _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes(), "application/pdf")
+    body = response.json()
+    assert response.status_code == 429
+    assert body["code"] == "DOCUMENT_USER_BUSY" and body["error"] == pdf_text.USER_MESSAGES[PdfStatus.USER_BUSY]
+    assert body["retry_after_seconds"] == 5 and response.headers["retry-after"] == "5"
+    assert body["document_id"] == str(_document(http2).id) and _document(http2).status == "uploaded"
+    assert http2.model_calls == []
+
+
+# ── the retry path: process the stored document again, store nothing new ────
+
+@pytest.mark.parametrize("status", [PdfStatus.READER_BUSY, PdfStatus.SERVICE_UNAVAILABLE, PdfStatus.USER_BUSY])
+def test_http_retry_by_document_id_reads_the_stored_file_and_stores_nothing_new(http2, tmp_path, monkeypatch, status):
+    from app.models.database import Output
+
+    data = _text_pdf(tmp_path / "t.pdf", [WORDS, WORDS]).read_bytes()
+    monkeypatch.setattr(pdf_text, "worker_ready", lambda: True)
+    with monkeypatch.context() as busy:
+        busy.setattr(pdf_text, "_run_worker", lambda path, limits: pdf_text.PdfResult(status))
+        if status is PdfStatus.USER_BUSY:
+            busy.setattr(pdf_text, "_user_enter", lambda key: False)
+        first = _post(http2, "report.pdf", data, "application/pdf")
+    assert first.status_code in (429, 503)
+    document_id = first.json()["document_id"]
+    assert len(_documents(http2)) == 1 and len(_stored_files(tmp_path)) == 1
+
+    http2.lookup = _documents(http2)[0]
+    retry = http2.client.post(f"/api/outputs/generate/{document_id}", params={"action_type": "summary"})
+    assert retry.status_code == 201, retry.text
+    assert retry.json()["document_id"] == document_id
+    assert len(_documents(http2)) == 1 and len(_stored_files(tmp_path)) == 1        # no second row, no second file
+    assert len([o for o in http2.session.added if isinstance(o, Output)]) == 1
+    assert http2.lookup.status == "processed"
+    sent = http2.model_calls[0]["document_text"]
+    assert WORDS[0] in sent and "%PDF" not in sent
+    assert http2.outbound == [] and http2.provider == []
+
+
+def test_http_retry_route_answers_a_retryable_code_the_same_way(http2, tmp_path, monkeypatch):
+    data = _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes()
+    assert http2.client.post("/api/documents/upload", files={"file": ("r.pdf", data, "application/pdf")}).status_code == 201
+    http2.lookup = _documents(http2)[0]
+    monkeypatch.setattr(pdf_text, "worker_ready", lambda: True)
+    monkeypatch.setattr(pdf_text, "_run_worker", lambda path, limits: pdf_text.PdfResult(PdfStatus.READER_BUSY))
+    response = http2.client.post(f"/api/outputs/generate/{http2.lookup.id}")
+    body = response.json()
+    assert (response.status_code, body["code"], body["retry_after_seconds"]) == (503, "DOCUMENT_READER_BUSY", 5)
+    assert body["document_id"] == str(http2.lookup.id) and http2.lookup.status == "uploaded"
+
+
+# ── the external-OCR switch: remaining cases from the review ────────────────
+
+@pytest.mark.parametrize("value, expected", [
+    ("true", True), ("True", True), ("1", True), ("yes", True), ("on", True),
+    ("false", False), ("False", False), ("0", False), ("no", False), ("off", False),
+])
+def test_switch_parses_environment_strings(monkeypatch, value, expected):
+    from app.core.config import Settings
+
+    monkeypatch.setenv("DOCUMENT_EXTERNAL_OCR_ENABLED", value)
+    loaded = Settings()
+    assert loaded.DOCUMENT_EXTERNAL_OCR_ENABLED is expected
+    monkeypatch.setattr(pdf_text, "_settings_for_test", loaded, raising=False)
+    monkeypatch.setattr("app.core.config.settings", loaded)
+    assert pdf_text.external_ocr_enabled() is expected
+
+
+@pytest.mark.parametrize("value", ["maybe", "enabled", "2", "tru"])
+def test_switch_rejects_an_unclear_environment_value_instead_of_guessing(monkeypatch, value):
+    from pydantic import ValidationError
+    from app.core.config import Settings
+
+    monkeypatch.setenv("DOCUMENT_EXTERNAL_OCR_ENABLED", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_switch_is_off_when_unset_or_misnamed(monkeypatch):
+    from app.core.config import Settings
+
+    monkeypatch.delenv("DOCUMENT_EXTERNAL_OCR_ENABLED", raising=False)
+    monkeypatch.setenv("DOCUMENT_EXTERNAL_OCR", "true")
+    monkeypatch.setenv("EXTERNAL_OCR_ENABLED", "true")
+    assert Settings().DOCUMENT_EXTERNAL_OCR_ENABLED is False
+
+
+def test_make_transfer_audit_writes_and_commits_an_event_without_name_or_content(monkeypatch):
+    import uuid
+
+    from app.services import audit
+
+    events, order = [], []
+
+    async def _log(db, **kwargs):
+        order.append("log")
+        events.append(kwargs)
+
+    class _Db:
+        async def commit(self):
+            order.append("commit")
+
+    monkeypatch.setattr(audit, "log_audit_event", _log)
+    user = types.SimpleNamespace(id=uuid.uuid4(), email="tester@example.invalid")
+    doc = types.SimpleNamespace(id=uuid.uuid4(), filename="very-private-name.pdf")
+    hook = document_extractor.make_transfer_audit(_Db(), user, doc)
+    _run(hook(kind="pdf", size_bytes=1234, sha256="a" * 64))
+    assert order == ["log", "commit"]                             # durable before the caller sends anything
+    event = events[0]
+    assert event["action"] == "document.external_ocr_transfer" and event["user"] is user
+    assert event["resource_type"] == "document" and event["resource_id"] == str(doc.id)
+    assert event["details"]["kind"] == "pdf" and event["details"]["bytes"] == 1234
+    assert event["details"]["sha256"] == "a" * 64 and event["details"]["masked"] is False
+    assert "very-private-name" not in repr(event)
+
+
+def test_make_transfer_audit_failure_propagates(monkeypatch):
+    from app.services import audit
+
+    async def _log(db, **kwargs):
+        raise RuntimeError("audit store unavailable")
+
+    monkeypatch.setattr(audit, "log_audit_event", _log)
+    hook = document_extractor.make_transfer_audit(object(), object(), types.SimpleNamespace(id="d"))
+    with pytest.raises(RuntimeError):
+        _run(hook(kind="image", size_bytes=1, sha256="b" * 64))
+
+
+def _short_text_pdf(path):
+    return _text_pdf(path, [WORDS[:12]])                           # a real text layer, under 50 words
+
+
+def test_short_text_pdf_switch_off_is_returned_as_is_and_nothing_is_sent(tmp_path, provider, ocr_off):
+    async def _hook(**kwargs):
+        raise AssertionError("no transfer may be attempted with the switch off")
+
+    text = _run(document_extractor.extract_text(str(_short_text_pdf(tmp_path / "s.pdf")), "pdf", transfer_audit=_hook))
+    assert WORDS[0] in text and provider == []
+
+
+def test_short_text_pdf_switch_on_without_hook_sends_nothing(tmp_path, provider, ocr_on):
+    text = _run(document_extractor.extract_text(str(_short_text_pdf(tmp_path / "s.pdf")), "pdf"))
+    assert WORDS[0] in text and provider == []
+
+
+def test_short_text_pdf_switch_on_requires_the_audit_before_the_transfer(tmp_path, provider, ocr_on):
+    pdf = _short_text_pdf(tmp_path / "s.pdf")
+    audited = []
+
+    async def _hook(**kwargs):
+        assert provider == [], "audit event must be written before the provider is contacted"
+        audited.append(kwargs)
+
+    text = _run(document_extractor.extract_text(str(pdf), "pdf", transfer_audit=_hook))
+    assert len(audited) == 1 and audited[0]["kind"] == "pdf" and audited[0]["size_bytes"] == pdf.stat().st_size
+    assert [c[0] for c in provider] == ["client", "create"]
+    assert text.startswith("stub ocr text")
+
+
+def test_short_text_pdf_switch_on_audit_failure_keeps_the_local_text_and_sends_nothing(tmp_path, provider, ocr_on):
+    async def _hook(**kwargs):
+        raise DocumentExtractionError(PdfStatus.OCR_DISABLED)
+
+    text = _run(document_extractor.extract_text(str(_short_text_pdf(tmp_path / "s.pdf")), "pdf", transfer_audit=_hook))
+    assert WORDS[0] in text and provider == []
