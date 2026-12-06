@@ -177,6 +177,9 @@ class DocumentExtractionError(Exception):
             if self.limit == "file_size":
                 group = self.group or "other"
                 out.update(limit_value=_GROUP_LIMIT[group](), limit_unit="bytes", file_type_group=group)
+            elif self.limit == "expanded_size":
+                out.update(limit_value=office_max_expanded_bytes(), limit_unit="bytes",
+                           file_type_group=self.group or "office")
             elif self.limit == "pages":
                 out.update(limit_value=current_limits().max_pages, limit_unit="pages")
             elif self.limit == "time":
@@ -353,6 +356,39 @@ _GROUP_LIMIT = {
     "image": _upload_cap,
     "other": _upload_cap,
 }
+
+
+# DOCX and XLSX are zip archives. The sum of the sizes their entries expand
+# to is checked before anything is read, so a small upload cannot expand
+# without bound. The ceiling is this multiple of the upload limit.
+OFFICE_MAX_EXPANSION_FACTOR = 4
+
+
+def office_max_expanded_bytes() -> int:
+    return _upload_cap() * OFFICE_MAX_EXPANSION_FACTOR
+
+
+def check_office_archive(path: Union[str, os.PathLike]) -> None:
+    """Raise DocumentExtractionError(limit_exceeded, expanded_size) when the
+    entries of a DOCX/XLSX archive declare more uncompressed data than
+    allowed. A file that is not a zip archive (legacy .doc/.xls, or damaged)
+    is left to the reader, as before."""
+    import zipfile
+
+    try:
+        if os.path.getsize(path) > _upload_cap():
+            raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "file_size", group="office")
+        if not zipfile.is_zipfile(path):
+            return
+        with zipfile.ZipFile(path) as archive:
+            total = 0
+            limit = office_max_expanded_bytes()
+            for info in archive.infolist():
+                total += max(int(info.file_size), 0)
+                if total > limit:
+                    raise DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, "expanded_size", group="office")
+    except (OSError, zipfile.BadZipFile):
+        return
 
 
 def file_type_group(file_type: Optional[str], head: bytes = b"") -> str:

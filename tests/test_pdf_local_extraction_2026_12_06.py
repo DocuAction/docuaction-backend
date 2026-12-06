@@ -2176,3 +2176,96 @@ def test_known_limit_a_cut_off_character_at_the_start_of_a_word_cannot_be_told_f
     cut_off = _ASCII_BODY + b" \xc3gua fresca " + _ASCII_BODY      # "Agua" with A-acute, second byte lost
     assert pdf_text.decode_text_detailed(genuine)[1] == "cp1252"
     assert pdf_text.decode_text_detailed(cut_off)[1] == "cp1252"
+
+
+# ── Word and Excel files: off the loop, and bounded when expanded ───────────
+
+def _zip_with(path, entries, compress=True):
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED) as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+    return path
+
+
+@pytest.mark.parametrize("declared", ["docx", "xlsx"])
+def test_office_archive_that_expands_past_the_limit_is_refused_before_reading(tmp_path, monkeypatch, declared):
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1_000_000, raising=False)
+    assert pdf_text.office_max_expanded_bytes() == 4_000_000
+    # A few kilobytes on disk, five megabytes when expanded, spread over entries.
+    bomb = _zip_with(tmp_path / f"big.{declared}", [(f"word/part{i}.xml", b"\0" * 1_000_000) for i in range(5)])
+    assert bomb.stat().st_size < 50_000
+
+    def _reader(path):
+        raise AssertionError("the reader must not open an archive that is over the limit")
+
+    monkeypatch.setattr(document_extractor, "_read_docx", _reader)
+    monkeypatch.setattr(document_extractor, "_read_xlsx", _reader)
+    error = _refused(bomb, declared)
+    assert (error.status, error.limit, error.http_status, error.code) == (
+        PdfStatus.LIMIT_EXCEEDED, "expanded_size", 413, "DOCUMENT_LIMIT_EXCEEDED")
+    assert error.details() == {"limit": "expanded_size", "limit_value": 4_000_000, "limit_unit": "bytes",
+                               "file_type_group": "office"}
+
+
+def test_office_archive_within_the_limit_is_read(tmp_path):
+    docx = pytest.importorskip("docx")
+
+    document = docx.Document()
+    document.add_paragraph("A synthetic paragraph for the reader, long enough to count as text.")
+    path = tmp_path / "ok.docx"
+    document.save(str(path))
+    pdf_text.check_office_archive(path)                            # no error
+    assert "synthetic paragraph" in _run(document_extractor.extract_text(str(path), "docx"))
+
+
+def test_office_check_limit_is_the_upload_setting_times_a_named_factor(tmp_path, monkeypatch):
+    assert pdf_text.OFFICE_MAX_EXPANSION_FACTOR == 4
+    assert pdf_text.office_max_expanded_bytes() == 4 * pdf_text.max_bytes_for("office")
+    archive = _zip_with(tmp_path / "a.docx", [("a.xml", b"x" * 3000)])
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1000, raising=False)
+    pdf_text.check_office_archive(archive)                         # 3000 <= 4000
+    archive = _zip_with(tmp_path / "b.docx", [("a.xml", b"x" * 2500), ("b.xml", b"x" * 2500)])
+    with pytest.raises(DocumentExtractionError) as exc:
+        pdf_text.check_office_archive(archive)
+    assert exc.value.limit == "expanded_size"
+    not_a_zip = tmp_path / "legacy.doc"
+    not_a_zip.write_bytes(b"\xd0\xcf\x11\xe0 legacy")
+    pdf_text.check_office_archive(not_a_zip)                       # left to the reader, as before
+
+
+@pytest.mark.parametrize("declared, reader", [("docx", "_read_docx"), ("xlsx", "_read_xlsx")])
+def test_word_and_excel_reads_do_not_block_the_event_loop(tmp_path, monkeypatch, declared, reader):
+    import threading
+    import time
+
+    f = _zip_with(tmp_path / f"a.{declared}", [("content.xml", b"<x/>")])
+    where = {}
+
+    def _slow(path):
+        where["thread"] = threading.get_ident()
+        time.sleep(0.6)
+        return "text from the stand-in reader, long enough to be returned"
+
+    monkeypatch.setattr(document_extractor, reader, _slow)
+
+    async def _main():
+        where["loop"] = threading.get_ident()
+        return await _ticks_while(lambda: document_extractor.extract_text(str(f), declared))
+
+    text, ticks = _run(_main())
+    assert text.startswith("text from the stand-in reader")
+    assert where["thread"] != where["loop"] and ticks >= 10
+
+
+def test_http_expanded_size_refusal_carries_the_limit(http2, tmp_path, monkeypatch):
+    data = _zip_with(tmp_path / "big.docx", [(f"word/p{i}.xml", b"\0" * 300_000) for i in range(5)]).read_bytes()
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 200_000, raising=False)
+    assert len(data) < 200_000
+    response = _post(http2, "big.docx", data)
+    body = response.json()
+    assert response.status_code == 413, response.text
+    assert (body["code"], body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
+        "DOCUMENT_LIMIT_EXCEEDED", "expanded_size", 800_000, "bytes", "office")
+    assert http2.model_calls == []

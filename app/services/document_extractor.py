@@ -14,6 +14,7 @@ from app.services.pdf_text import (
     DocumentExtractionError,
     PdfStatus,
     external_ocr_enabled,
+    check_office_archive,
     check_upload_size,
     extract_pdf_text,
     is_pdf_file,
@@ -138,10 +139,14 @@ async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=
             text = await asyncio.to_thread(_read_txt, path)
         elif file_type == "csv":
             text = await asyncio.to_thread(_read_csv, path)
+        # Word and Excel files: the archive's expanded size is checked first,
+        # and both the check and the read run in a worker thread.
         elif file_type in ("docx", "doc"):
-            text = _read_docx(path)
+            await asyncio.to_thread(check_office_archive, path)
+            text = await asyncio.to_thread(_read_docx, path)
         elif file_type in ("xlsx", "xls"):
-            text = _read_xlsx(path)
+            await asyncio.to_thread(check_office_archive, path)
+            text = await asyncio.to_thread(_read_xlsx, path)
         else:
             # Not a type this service reads. It is never decoded as text.
             raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
