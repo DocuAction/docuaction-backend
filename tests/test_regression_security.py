@@ -185,42 +185,103 @@ class TestRegressionSecurity:
 
 
 class TestSignupEmailRegexNotPolynomial:
-    """CodeQL py/polynomial-redos, alert #22 (app/api/routes.py:242,
-    `_EMAIL_RE = r'^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'`). One timing point on one
-    input shape is not a disposition; this exercises several adversarial
-    shapes and asserts the FULL-SIZE case stays well under what would
-    indicate polynomial behaviour, rather than only comparing relative
-    growth."""
+    """CodeQL py/polynomial-redos, alert #22 (sign-up e-mail shape check in
+    app/api/routes.py). The check used to be a regular expression whose time
+    grew with the square of the input length on some inputs that do not
+    match. It is now plain string operations. These tests hold the time on
+    full-size inputs, and hold the accepted set equal to the old pattern's."""
+
+    #: The pattern the check replaced. Kept here only as the reference for the
+    #: accepted set; it is never run on a long input.
+    _OLD_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
     @staticmethod
-    def _email_re():
-        from app.api.routes import _EMAIL_RE
-        return _EMAIL_RE
+    def _check():
+        from app.api.routes import _email_shape_ok
+        return _email_shape_ok
 
     @pytest.mark.parametrize("make_input", [
         lambda n: "a" * n,                      # no "@" at all
         lambda n: "a@" + "b" * n,                # "@" present, no "." ever
-        lambda n: "a@" + ("x." * (n // 2)),      # many dots, ends ON a dot (every one must be tried and fail)
-        lambda n: "a@" + ("x." * (n // 2)) + "y",  # many dots, final match still succeeds
-    ], ids=["no-at", "at-no-dot", "many-dots-all-fail", "many-dots-succeeds"])
+        lambda n: "a@" + ("x." * (n // 2)),      # many dots, ends on a dot
+        lambda n: "a@" + ("x." * (n // 2)) + "y",  # many dots, accepted
+        lambda n: "a@" + ("x." * (n // 2)) + "@",  # many dots, then refused at the very end
+        lambda n: "!@!." + ("!." * (n // 2)) + "@",
+        lambda n: "a@" + ("x." * (n // 2)) + " y",
+        lambda n: "@" * n,
+        lambda n: "." * n,
+    ], ids=["no-at", "at-no-dot", "many-dots-end-on-dot", "many-dots-succeeds",
+            "many-dots-then-at", "scanner-shape", "many-dots-then-space", "all-at", "all-dots"])
     def test_adversarial_shapes_stay_linear(self, make_input):
         import time
 
-        pattern = self._email_re()
+        check = self._check()
         s = make_input(100_000)
         t0 = time.perf_counter()
-        pattern.match(s)
+        check(s)
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        # A polynomial (let alone exponential) backtracker would not finish a
-        # 100k-char adversarial input in low-double-digit milliseconds on any
-        # machine; a linear one does this in under 1ms. 50ms gives generous
-        # headroom for a slow CI runner while still failing hard on a real
-        # polynomial regression.
+        # A linear check needs a few milliseconds at this size; 50 ms leaves
+        # room for a slow CI runner.
         assert elapsed_ms < 50, f"{elapsed_ms:.2f}ms for 100k chars -- looks polynomial, not linear"
 
+    def test_time_grows_in_step_with_length(self):
+        import time
+
+        check = self._check()
+
+        def best(n):
+            s = "a@" + ("x." * (n // 2)) + "@"
+            times = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                check(s)
+                times.append(time.perf_counter() - t0)
+            return min(times)
+
+        small, large = best(20_000), best(200_000)
+        # Ten times the input. Linear gives about 10x; quadratic gives 100x.
+        assert large < max(small, 1e-4) * 40
+
+    @pytest.mark.parametrize("email", [
+        "a@b.c", "first.last@example.org", "a+tag@sub.example.co.uk", "a@b..c", "a@x.x.",
+        "a@-.b", "ü@exämple.de", "a.b.c@d.e.f", "x@y.z9", "a@b.c.",
+    ])
+    def test_ordinary_addresses_are_still_accepted(self, email):
+        import re
+
+        assert re.match(self._OLD_PATTERN, email)
+        assert self._check()(email) is True
+
+    @pytest.mark.parametrize("email", [
+        "", "a", "@", "a@", "@b.c", "a@b", "a@.b", "a@b.", "a@.", "a@@b.c", "a@b@c.d",
+        "a b@c.d", "a@b .c", "a@b.c d", "a@b\t.c", "a b@c.d", "a@b.c@", ".", "a.b",
+    ])
+    def test_malformed_addresses_are_still_refused(self, email):
+        import re
+
+        assert not re.match(self._OLD_PATTERN, email)
+        assert self._check()(email) is False
+
+    def test_same_answer_as_the_old_pattern_on_every_short_string(self):
+        """Every string of up to five characters over an alphabet that covers
+        each character class the old pattern distinguished."""
+        import itertools
+        import re
+
+        old = re.compile(self._OLD_PATTERN)
+        check = self._check()
+        alphabet = ["a", ".", "@", " ", "é", " "]
+        compared = 0
+        for length in range(0, 6):
+            for chars in itertools.product(alphabet, repeat=length):
+                s = "".join(chars)
+                assert check(s) is bool(old.match(s)), repr(s)
+                compared += 1
+        assert compared == sum(len(alphabet) ** n for n in range(0, 6))
+
     def test_signup_schema_caps_email_length(self):
-        """The regex is linear (above), but the field was unbounded until
-        this round -- defence in depth, RFC 5321's 254-octet cap."""
+        """The field is capped at RFC 5321's 254 octets before the handler
+        runs. The cap stays whatever the shape check costs."""
         from app.models.schemas import SignupRequest
 
         field = SignupRequest.model_fields["email"]

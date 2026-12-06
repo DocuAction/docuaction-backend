@@ -213,13 +213,51 @@ async def auto_process_document(
     generated = []
     skipped = []
 
+    # Read the document's text once, the same way POST /api/documents/{id}/generate
+    # does, and only when something is still to be generated. The engine takes
+    # text; it was being handed the database row, so every call ended in the
+    # engine's error result and that was saved as the output.
+    document_text = ""
+    if any(t not in existing_types for t in all_types):
+        from app.services.plan_enforcement import check_ai_action_limit
+        from app.services.document_extractor import (
+            DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+        )
+        await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
+        try:
+            text = await extract_text(doc.file_path, doc.file_type,
+                                      transfer_audit=make_transfer_audit(db, user, doc),
+                                      user_key=str(user.id))
+        except DocumentExtractionError as e:
+            return extraction_error_response(e, document_id=doc.id)
+        except Exception as e:
+            logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+            raise HTTPException(500, "Failed to read document.")
+        if not text or len(text.strip()) < 20:
+            raise HTTPException(400, "Could not extract readable text from this document. Try uploading a text-based PDF or DOCX file.")
+        document_text = text[:50000]
+
     for action_type in all_types:
         if action_type in existing_types:
             skipped.append(action_type)
             continue
 
         try:
-            result = await process_document(doc, action_type)
+            result = await process_document(
+                document_text=document_text,
+                action_type=action_type,
+                user_id=str(user.id),
+                document_id=str(doc.id),
+            )
+            meta = result.pop("_meta", {}) if isinstance(result, dict) else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            if meta.get("status") == "error":
+                # The engine could not produce this output. Saving its error
+                # result would count as "generated" and, because existing
+                # outputs are skipped, would never be replaced.
+                logger.error(f"Auto-process {action_type} produced no output for document {doc.id}")
+                continue
 
             output = Output(
                 user_id=user.id,
@@ -228,8 +266,8 @@ async def auto_process_document(
                 action_type=action_type,
                 content=json.dumps(result) if isinstance(result, dict) else str(result),
                 confidence=result.get("confidence", 0) if isinstance(result, dict) else 0,
-                model_used=result.get("model_used", "") if isinstance(result, dict) else "",
-                processing_time_ms=result.get("processing_time_ms", 0) if isinstance(result, dict) else 0,
+                model_used=meta.get("model_used", ""),
+                processing_time_ms=meta.get("processing_time_ms", 0),
             )
             db.add(output)
             await db.flush()

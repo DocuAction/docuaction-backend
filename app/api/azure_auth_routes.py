@@ -65,7 +65,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import create_token_pair, hash_password, ROLE_HIERARCHY
+from app.core.security import create_token_pair, hash_password, ROLE_HIERARCHY, wait_out_revocation_second
 from app.models.database import User
 
 logger = logging.getLogger("docuaction.azure_auth")
@@ -484,6 +484,7 @@ async def callback_azure(
 
     logger.info("Azure SSO login: %s (%s, role=%s)", email, "new" if created else "existing", user.role)
 
+    await wait_out_revocation_second(user)
     tokens = create_token_pair(str(user.id), user.role, user.email)
     # Deliver the token to the frontend via URL fragment (not query) so it never lands
     # in server logs or Referer headers. Frontend wiring to read it is a follow-up
