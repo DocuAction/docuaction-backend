@@ -477,6 +477,137 @@ async def test_the_worker_copies_the_utc_value_to_the_intake_and_the_evidence_su
     assert job.stage_detail[rt.STAGE_DETAIL_KEY] == evidence
 
 
+# ── the deprecated synchronous route, same rules (2026-12-06) ────────────────
+# `POST /deliveries` has no job row; what was submitted is kept on the intake's
+# own row. The route body is called with a rolled-back session; the upload scan
+# and the file write are replaced, `ingest_delivery` and its INSERT are real.
+
+async def _sync_upload_with_receipt(db, monkeypatch, raw, received_date, *, preserved=None,
+                                    delimiter="pipe"):
+    from types import SimpleNamespace
+
+    from app.tefca_registry.rce import intake as intake_module
+    from app.tefca_registry.rce import routes as sync_routes
+
+    async def no_scan(*args, **kwargs):
+        return None
+
+    def no_write(raw_bytes, sha256, filename):
+        if preserved is not None:
+            preserved.append(sha256)
+        return "(synthetic)"
+
+    monkeypatch.setattr(intake_module, "preserve_original", no_write)
+    request = SimpleNamespace(headers={}, client=SimpleNamespace(host="127.0.0.1"))
+    user = SimpleNamespace(id=None, email="pm@test.local", role="program_manager")
+    return await sync_routes._upload_delivery_body(
+        request, _ReceiptUpload(raw), f"{SYN}-SYNC-RECEIPT", delimiter, received_date, db, user,
+        no_scan, intake_module.IntakeError, intake_module.ingest_delivery)
+
+
+async def _intakes_for_bytes(db, raw):
+    import hashlib
+
+    from app.tefca_registry.rce import models as m
+    return (await db.execute(select(m.RceSourceIntake).where(
+        m.RceSourceIntake.sha256 == hashlib.sha256(raw).hexdigest()))).scalars().all()
+
+
+@_pytest.mark.parametrize("submitted,stored", [
+    ("2026-12-03T23:30:00-05:00", datetime(2026, 12, 4, 4, 30)),     # west, next UTC day
+    ("2026-12-04T02:00:00+05:30", datetime(2026, 12, 3, 20, 30)),    # east, previous UTC day
+    ("2026-12-04T04:30:00Z", datetime(2026, 12, 4, 4, 30)),
+])
+async def test_sync_upload_stores_an_offset_receipt_timestamp_as_utc(
+        rolled_back_db, monkeypatch, submitted, stored):
+    db = rolled_back_db
+    raw = _receipt_bytes(f"sync {submitted}")
+    out = await _sync_upload_with_receipt(db, monkeypatch, raw, submitted)
+    (intake,) = await _intakes_for_bytes(db, raw)
+    await db.refresh(intake)
+    assert str(intake.id) == str(out["intake_id"])
+    assert intake.received_at == stored
+    assert intake.source_metadata["ip"] == "127.0.0.1"
+    assert intake.source_metadata["receipt_timestamp"] == {
+        "received_date_submitted": submitted,
+        "received_date_normalised": stored.isoformat(),
+        "received_date_had_offset": True,
+        "received_date_normalisation": "converted_to_utc",
+        "received_date_utc": stored.isoformat() + "+00:00",
+    }
+
+
+@_pytest.mark.parametrize("submitted", ["2026-08-21", "2026-08-21T10:15:00"])
+async def test_sync_upload_stores_a_receipt_timestamp_without_an_offset_as_written(
+        rolled_back_db, monkeypatch, submitted):
+    db = rolled_back_db
+    raw = _receipt_bytes(f"sync {submitted}")
+    await _sync_upload_with_receipt(db, monkeypatch, raw, submitted)
+    (intake,) = await _intakes_for_bytes(db, raw)
+    await db.refresh(intake)
+    assert intake.received_at == datetime.fromisoformat(submitted)      # what main stored
+    assert intake.source_metadata["ip"] == "127.0.0.1"
+    assert intake.source_metadata["receipt_timestamp"] == {
+        "received_date_submitted": submitted,
+        "received_date_normalised": datetime.fromisoformat(submitted).isoformat(),
+        "received_date_had_offset": False,
+        "received_date_normalisation": "none_no_offset_submitted",
+    }
+
+
+async def test_sync_upload_without_a_receipt_date_is_what_it_was(rolled_back_db, monkeypatch):
+    db = rolled_back_db
+    raw = _receipt_bytes("sync none")
+    before = datetime.utcnow()
+    await _sync_upload_with_receipt(db, monkeypatch, raw, None)
+    (intake,) = await _intakes_for_bytes(db, raw)
+    await db.refresh(intake)
+    assert intake.source_metadata["ip"] == "127.0.0.1"
+    assert "receipt_timestamp" not in intake.source_metadata      # nothing added
+    assert intake.received_at >= before.replace(microsecond=0)          # the upload time
+
+
+@_pytest.mark.parametrize("submitted", [
+    "yesterday", "2026-13-01", " 2026-08-21", "2026-12-03T23:30:00+15:00",
+    "2026-12-03T23:30:00+05:30:15", "0001-01-01T00:00:00+14:00",
+])
+async def test_sync_upload_refuses_a_bad_receipt_timestamp_and_stores_nothing(
+        rolled_back_db, monkeypatch, submitted):
+    from fastapi import HTTPException
+
+    db = rolled_back_db
+    raw = _receipt_bytes("sync refused")
+    preserved = []
+    with _pytest.raises(HTTPException) as refused:
+        await _sync_upload_with_receipt(db, monkeypatch, raw, submitted, preserved=preserved)
+    assert refused.value.status_code == 422
+    assert refused.value.detail.startswith("received_date ")
+    assert preserved == [] and await _intakes_for_bytes(db, raw) == []
+
+
+async def test_sync_upload_evidence_makes_no_false_claim_on_a_failed_intake(
+        rolled_back_db, monkeypatch):
+    """When the structure cannot be established, `ingest_delivery` records a FAILED intake
+    with the caller's metadata but WITHOUT the stated receipt date (existing behaviour, not
+    changed here: `received_at` is then the ingest time). The evidence therefore says what
+    the request's value normalises to, never that it was stored."""
+    from fastapi import HTTPException
+
+    db = rolled_back_db
+    raw = _receipt_bytes("sync failed intake")
+    with _pytest.raises(HTTPException) as refused:
+        await _sync_upload_with_receipt(db, monkeypatch, raw, "2026-12-03T23:30:00-05:00",
+                                        delimiter="semicolon")
+    assert refused.value.status_code == 422
+    (intake,) = await _intakes_for_bytes(db, raw)
+    await db.refresh(intake)
+    assert intake.status == "FAILED"
+    evidence = intake.source_metadata["receipt_timestamp"]
+    assert evidence["received_date_normalised"] == "2026-12-04T04:30:00"
+    assert "received_date_stored" not in evidence
+    assert intake.received_at != datetime(2026, 12, 4, 4, 30)           # the existing drop
+
+
 async def test_reaper_recovers_a_job_whose_worker_died_after_reconciliation_passed(
         rolled_back_db):
     """Reproduces DEV job bb116cd7-d579-4cd4-9f97-bf7e9d31ef4a (2026-09-17).

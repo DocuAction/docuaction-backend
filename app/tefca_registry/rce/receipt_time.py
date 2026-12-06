@@ -18,8 +18,14 @@ that reads the stored date sees the UTC day: job identity, `received_on`, the
 "received" line of the processing report, the relationship supersession
 boundary, and the snapshot-date "not after the receipt date" check.
 
-The exact submitted string is never lost: the caller records `evidence()` on
-the job row and in the registration audit row.
+The exact submitted string is never lost. Where it is kept depends on the route:
+
+  * `POST /official-deliveries`: `evidence()` on the job row
+    (`stage_detail[STAGE_DETAIL_KEY]`, in the job's own INSERT) and in the
+    registration audit row.
+  * `POST /deliveries` (deprecated, synchronous; no job row, and its only audit
+    row is written before the body runs): `request_evidence()` on the intake
+    row (`source_metadata[SOURCE_METADATA_KEY]`, in the intake's own INSERT).
 
 Pure: no database, no clock.
 """
@@ -44,12 +50,19 @@ MAX_INPUT_CHARS = 64
 #: written in the job's own INSERT.
 STAGE_DETAIL_KEY = "RECEIPT_TIMESTAMP"
 
+#: Key under which the synchronous route keeps `request_evidence()` in
+#: `rce_source_intakes.source_metadata`.
+SOURCE_METADATA_KEY = "receipt_timestamp"
+
 SUBMITTED_KEY = "received_date_submitted"
 STORED_KEY = "received_date_stored"
 HAD_OFFSET_KEY = "received_date_had_offset"
 NORMALISATION_KEY = "received_date_normalisation"
 #: Present only when an offset was submitted: the stored value with `+00:00`.
 UTC_KEY = "received_date_utc"
+#: What the REQUEST's value normalises to (`request_evidence()`); a statement
+#: about the request, not about any row.
+NORMALISED_KEY = "received_date_normalised"
 
 CONVERTED = "converted_to_utc"
 NOT_CONVERTED = "none_no_offset_submitted"
@@ -79,6 +92,21 @@ class ReceivedDate:
         if self.had_offset:
             out[UTC_KEY] = self.value.replace(tzinfo=timezone.utc).isoformat()
         return out
+
+
+def request_evidence(received: "ReceivedDate") -> Dict[str, Any]:
+    """`evidence()` worded as a fact about the REQUEST: `received_date_normalised`
+    in place of `received_date_stored`.
+
+    For a carrier that is written whether or not the value was stored. The
+    synchronous route's intake is one: when the file's structure cannot be
+    established, `ingest_delivery` records a FAILED intake carrying the caller's
+    metadata but NOT the stated receipt date (its `received_at` is the ingest
+    time). "Stored" would be false on that row; "normalised" is true on both.
+    """
+    out = received.evidence()
+    out[NORMALISED_KEY] = out.pop(STORED_KEY)
+    return out
 
 
 def _refuse(text: str, why: str) -> ReceivedDateRefused:

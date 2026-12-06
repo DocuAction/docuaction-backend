@@ -179,3 +179,24 @@ def test_the_evidence_is_displayed_unaltered_by_the_stage_detail_sanitizer():
         assert shown[rt.STAGE_DETAIL_KEY] == evidence
         job = RceDeliveryJob(received_date=rt.normalise_received(raw).value, stage_detail=detail)
         assert job.to_dict()["stage_detail"][rt.STAGE_DETAIL_KEY] == evidence
+
+
+# ── the deprecated synchronous route: evidence worded about the request ──────
+
+@pytest.mark.parametrize("raw", ["2026-12-03T23:30:00-05:00", "2026-12-04T04:30:00Z", "2026-08-21"])
+def test_request_evidence_says_normalised_never_stored(raw):
+    received = rt.normalise_received(raw)
+    stored_form, request_form = received.evidence(), rt.request_evidence(received)
+    assert "received_date_stored" not in request_form
+    assert request_form["received_date_normalised"] == stored_form["received_date_stored"]
+    assert ({k: v for k, v in request_form.items() if k != "received_date_normalised"}
+            == {k: v for k, v in stored_form.items() if k != "received_date_stored"})
+    assert received.evidence() == stored_form            # the job-side evidence is not mutated
+
+
+def test_the_synchronous_route_uses_the_same_function_and_refuses_before_ingest():
+    import app.tefca_registry.rce.routes as sync_routes
+    source = inspect.getsource(sync_routes._upload_delivery_body)
+    assert "datetime.fromisoformat" not in source and "_datetime.fromisoformat" not in source
+    assert source.index("receipt_time.normalise_received(received_date)") < source.index(
+        "await ingest_delivery(")
