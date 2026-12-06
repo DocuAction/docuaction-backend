@@ -2269,3 +2269,29 @@ def test_http_expanded_size_refusal_carries_the_limit(http2, tmp_path, monkeypat
     assert (body["code"], body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
         "DOCUMENT_LIMIT_EXCEEDED", "expanded_size", 800_000, "bytes", "office")
     assert http2.model_calls == []
+
+
+# ── a busy reader is never passed off silently as "no text" ─────────────────
+
+@pytest.mark.parametrize("status", ["user_busy", "reader_busy", "service_unavailable"])
+def test_callers_that_return_empty_text_say_so_when_the_reader_was_not_available(tmp_path, monkeypatch, caplog, status):
+    pdf = _text_pdf(tmp_path / "t.pdf", [WORDS])
+    monkeypatch.setattr(document_processor, "extract_pdf_text",
+                        lambda path, limits=None, *, user_key=None: pdf_text.PdfResult(PdfStatus(status)))
+    with caplog.at_level("WARNING"):
+        assert ai_engine._try_extract_text(str(pdf), "user-1") == ""
+        document = types.SimpleNamespace(id="d", user_id="user-1", file_path=str(pdf), content="")
+        assert _run(document_processor.ensure_document_text(document)) == ""
+    warnings = [r.getMessage() for r in caplog.records if "NOT ATTEMPTED" in r.getMessage()]
+    assert len(warnings) == 2 and all(status in message for message in warnings)
+    # The processor's own result is not silent: it carries the status and the fixed sentence.
+    result = document_processor.extract_text(str(pdf), "user-1")
+    assert result["status"] == status and result["text"] == "" and result["error"] == pdf_text.USER_MESSAGES[PdfStatus(status)]
+
+
+def test_routes_answer_user_busy_as_a_typed_error_not_as_empty_text():
+    for relative in ("app/api/routes.py", "app/api/wow_routes.py", "app/api/healthcare_claims_routes.py"):
+        src = (ROOT / relative).read_text(encoding="utf-8")
+        for block in re.findall(r"await extract_text\(.*?except Exception as e:", src, flags=re.S):
+            assert "except DocumentExtractionError as e:" in block
+            assert "return extraction_error_response(e, document_id=doc.id)" in block
