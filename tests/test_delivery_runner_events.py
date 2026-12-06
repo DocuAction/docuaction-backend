@@ -491,3 +491,244 @@ async def test_close_stage_survives_an_event_expired_by_intervening_commits(
     again = await db.execute(select(tm.RceDeliveryStageEvent)
                              .where(tm.RceDeliveryStageEvent.id == ev.id))
     assert again.scalar_one().status == "COMPLETED"
+
+
+# ── snapshot date given at registration (2026-12-06) ─────────────────────────
+# Database-backed half of tests/test_registration_snapshot_date_2026_12_06.py.
+
+_BASIS = "synthetic transmittal naming the extract date"
+
+
+def _registration_carrier(snapshot):
+    from app.tefca_registry.rce import snapshot_date as sd
+    return sd.registration_carrier(snapshot_date=snapshot, basis=_BASIS,
+                                   recorded_by="pm@test.local", actor_role="program_manager")
+
+
+async def _snapshot_audit_rows(db, intake_id):
+    from app.tefca_registry import models as reg
+    rows = (await db.execute(
+        select(reg.TefcaRegAuditLog)
+        .where(reg.TefcaRegAuditLog.action == "source_snapshot_date_recorded"))).scalars().all()
+    return [r for r in rows if (r.metadata_ or {}).get("source_intake_id") == str(intake_id)]
+
+
+async def test_a_snapshot_date_given_at_registration_is_on_the_intake_for_the_first_quality_run(
+        rolled_back_db, monkeypatch):
+    from datetime import timedelta
+
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import quality_rules as qr
+    from app.tefca_registry.rce import run_selection
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    db = rolled_back_db
+    today = datetime.utcnow().date()
+    intake_id, job = await seed_intake(db, make_rows(3, arc="9.99.777.71"))
+    carrier = _registration_carrier(today)
+    job.stage_detail = {sd.REGISTRATION_KEY: carrier}     # as request_job writes it
+    await db.commit()
+
+    applied = await delivery_runner._apply_registration_snapshot(
+        db, carrier, job=job, job_id=job.id, intake_id=intake_id, actor=SYN)
+    assert applied == {"applied": True, "snapshot_date": today.isoformat()}
+
+    intake = await db.get(m.RceSourceIntake, intake_id)
+    await db.refresh(intake)
+    meta = intake.source_metadata
+    assert meta["snapshot_date"] == today.isoformat() and meta["snapshot_date_basis"] == _BASIS
+    assert meta["snapshot_date_recorded_by"] == "pm@test.local"
+    assert meta["snapshot_date_recorded_via"] == "registration"
+    assert meta["origin"] == "synthetic test fixture"          # nothing else replaced
+    (audit,) = await _snapshot_audit_rows(db, intake_id)
+    assert audit.actor_email == "pm@test.local"
+    assert audit.metadata_["job_id"] == str(job.id)
+    assert audit.metadata_["executor"] == "delivery_worker"
+    assert audit.metadata_["recorded_via"] == "registration"
+    assert audit.metadata_["previous_snapshot_date"] is None
+
+    # The FIRST quality run of this delivery (effective date set only here).
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", today - timedelta(days=1))
+    state, _ = await _run_recoverable(db, job, intake_id, 3)
+    assert state == RceDeliveryJob.STATE_SUCCEEDED
+    runs = await run_selection.run_history(db, intake_id)
+    assert len(runs) == 1
+    run = await run_selection.current_run(db, intake_id)
+    block = run.assessment_metadata["fmt_003"]
+    assert (block["version"], block["snapshot_date"]) == ("1.1.0", today.isoformat())
+
+    # The carrier survives every stage report merged into stage_detail.
+    await db.refresh(job)
+    assert job.stage_detail[sd.REGISTRATION_KEY] == carrier
+    assert job.stage_detail["RECONCILIATION"]["passed"] is True
+
+
+async def test_a_delivery_registered_without_a_date_is_processed_as_before(
+        rolled_back_db, monkeypatch):
+    from datetime import timedelta
+
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import quality_rules as qr
+    from app.tefca_registry.rce import run_selection
+
+    db = rolled_back_db
+    intake_id, job = await seed_intake(db, make_rows(3, arc="9.99.777.72"))
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE",
+                        datetime.utcnow().date() - timedelta(days=1))
+    state, _ = await _run_recoverable(db, job, intake_id, 3)
+    assert state == RceDeliveryJob.STATE_SUCCEEDED
+    intake = await db.get(m.RceSourceIntake, intake_id)
+    assert "snapshot_date" not in (intake.source_metadata or {})
+    assert await _snapshot_audit_rows(db, intake_id) == []
+    run = await run_selection.current_run(db, intake_id)
+    assert (run.assessment_metadata["fmt_003"]["version"],
+            run.assessment_metadata["fmt_003"]["reason"]) == ("1.0.0", "snapshot_date_absent")
+
+
+async def test_a_date_refused_at_ingest_does_not_stop_the_delivery(rolled_back_db):
+    from datetime import timedelta
+
+    from app.tefca_registry.rce import models as m
+
+    db = rolled_back_db
+    intake_id, job = await seed_intake(db, make_rows(2, arc="9.99.777.73"))
+    after_receipt = _registration_carrier(datetime.utcnow().date() + timedelta(days=2))
+    applied = await delivery_runner._apply_registration_snapshot(
+        db, after_receipt, job=job, job_id=job.id, intake_id=intake_id, actor=SYN)
+    assert applied["applied"] is False and applied["reason"] == "refused"
+    # The rollback expired the job; the runner reloaded it, so the stages that
+    # follow can read it (they failed with MissingGreenlet before that reload).
+    intake = await db.get(m.RceSourceIntake, intake_id)
+    assert "snapshot_date" not in (intake.source_metadata or {})
+    assert await _snapshot_audit_rows(db, intake_id) == []
+    state, _ = await _run_recoverable(db, job, intake_id, 2)
+    assert state == RceDeliveryJob.STATE_SUCCEEDED
+
+
+class _Upload:
+    def __init__(self, raw, filename="synthetic-registration.csv"):
+        self._raw, self.filename = raw, filename
+
+    async def read(self):
+        return self._raw
+
+
+async def _register(db, monkeypatch, raw, *, snapshot_date=None, basis=None, preserved=None):
+    """Call the registration route's function with a rolled-back session. The
+    upload scan and the file write are replaced; everything else is real."""
+    from types import SimpleNamespace
+
+    from fastapi import Response
+
+    import app.api.routes as api_routes
+    from app.tefca_registry.rce import delivery_routes, intake
+
+    async def no_scan(*args, **kwargs):
+        return None
+
+    def no_write(raw_bytes, sha256, filename):
+        if preserved is not None:
+            preserved.append(sha256)
+        return "(synthetic)"
+
+    monkeypatch.setattr(api_routes, "_scan_upload_or_reject", no_scan)
+    monkeypatch.setattr(intake, "preserve_original", no_write)
+    request = SimpleNamespace(headers={}, client=SimpleNamespace(host="127.0.0.1"))
+    user = SimpleNamespace(id=None, email="pm@test.local", role="program_manager")
+    return await delivery_routes.register_official_delivery(
+        request=request, response=Response(), file=_Upload(raw),
+        delivery_period=f"{SYN}-REG", source="ONC/RCE", received_date=None,
+        government_reference=None, notes=None, delimiter="pipe",
+        snapshot_date=snapshot_date, snapshot_date_basis=basis, db=db, user=user)
+
+
+async def _registered_audit_rows(db, job_id):
+    from app.tefca_registry import models as reg
+    rows = (await db.execute(
+        select(reg.TefcaRegAuditLog)
+        .where(reg.TefcaRegAuditLog.action == "rce_official_delivery_registered"))).scalars().all()
+    return [r for r in rows if (r.metadata_ or {}).get("job_id") == str(job_id)]
+
+
+async def test_registration_carries_the_snapshot_date_in_the_job_s_own_insert(
+        rolled_back_db, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    db = rolled_back_db
+    today = datetime.utcnow().date().isoformat()
+    raw = f"id|name\r\n{uuid.uuid4()}|{SYN} registration with date\r\n".encode()
+
+    first = await _register(db, monkeypatch, raw, snapshot_date=today, basis=_BASIS)
+    job = await db.get(RceDeliveryJob, uuid.UUID(first["job"]["job_id"]))
+    carrier = job.stage_detail[sd.REGISTRATION_KEY]
+    assert (carrier["snapshot_date"], carrier["basis"]) == (today, _BASIS)
+    assert carrier["recorded_by"] == "pm@test.local"
+    assert first["job"]["stage_detail"][sd.REGISTRATION_KEY]["basis"] == _BASIS
+    (audit,) = await _registered_audit_rows(db, job.id)
+    assert audit.metadata_["snapshot_date"] == today
+    assert audit.metadata_["snapshot_date_basis"] == _BASIS
+
+    # A second click with the same values is the same registration.
+    again = await _register(db, monkeypatch, raw, snapshot_date=today, basis=_BASIS)
+    assert again["job"]["job_id"] == first["job"]["job_id"]
+
+    # A different date, a different basis, or none: refused, nothing written.
+    audits_before = len(await _registered_audit_rows(db, job.id))
+    for kwargs in ({"snapshot_date": "2026-01-05", "basis": _BASIS},
+                   {"snapshot_date": today, "basis": _BASIS + " (revised)"},
+                   {}):
+        with pytest.raises(HTTPException) as refused:
+            await _register(db, monkeypatch, raw, **kwargs)
+        assert refused.value.status_code == 409
+        assert str(job.id) in refused.value.detail
+    assert len(await _registered_audit_rows(db, job.id)) == audits_before
+    await db.refresh(job)
+    assert job.stage_detail[sd.REGISTRATION_KEY] == carrier
+
+
+async def test_registration_without_a_date_is_what_it_was_and_a_later_date_is_refused(
+        rolled_back_db, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    db = rolled_back_db
+    raw = f"id|name\r\n{uuid.uuid4()}|{SYN} registration without date\r\n".encode()
+    first = await _register(db, monkeypatch, raw)
+    job = await db.get(RceDeliveryJob, uuid.UUID(first["job"]["job_id"]))
+    assert job.stage_detail == {}
+    (audit,) = await _registered_audit_rows(db, job.id)
+    assert "snapshot_date" not in audit.metadata_ and "snapshot_date_basis" not in audit.metadata_
+    assert sorted(audit.metadata_) == ["correlation_id", "delivery_period", "file_size_bytes",
+                                       "government_reference", "job_id", "original_filename",
+                                       "sha256", "source"]
+    with pytest.raises(HTTPException) as refused:
+        await _register(db, monkeypatch, raw,
+                        snapshot_date=datetime.utcnow().date().isoformat(), basis=_BASIS)
+    assert refused.value.status_code == 409
+
+
+async def test_a_refused_snapshot_date_leaves_no_trace(rolled_back_db, monkeypatch):
+    from datetime import timedelta
+
+    import pytest
+    from fastapi import HTTPException
+
+    db = rolled_back_db
+    raw = f"id|name\r\n{uuid.uuid4()}|{SYN} refused registration\r\n".encode()
+    sha = __import__("hashlib").sha256(raw).hexdigest()
+    preserved = []
+    future = (datetime.utcnow().date() + timedelta(days=2)).isoformat()
+    for kwargs in ({"snapshot_date": future, "basis": _BASIS},
+                   {"snapshot_date": "2026-12-02", "basis": "short"},
+                   {"snapshot_date": None, "basis": _BASIS},
+                   {"snapshot_date": "2026-12-02T00:00:00", "basis": _BASIS}):
+        with pytest.raises(HTTPException) as refused:
+            await _register(db, monkeypatch, raw, preserved=preserved, **kwargs)
+        assert refused.value.status_code == 422
+    assert preserved == []
+    jobs_for_file = (await db.execute(
+        select(RceDeliveryJob).where(RceDeliveryJob.sha256 == sha))).scalars().all()
+    assert jobs_for_file == []
