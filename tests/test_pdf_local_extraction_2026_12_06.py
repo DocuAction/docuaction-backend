@@ -463,7 +463,7 @@ def test_unknown_type_is_refused_not_read_as_text(tmp_path):
 def test_extractor_source_has_no_bracket_sentinel_returns_or_raw_fallbacks():
     src = (ROOT / "app" / "services" / "document_extractor.py").read_text(encoding="utf-8")
     assert not re.search(r'return f?"\[', src)
-    assert src.count("_read_txt(path)") == 1            # only the txt branch
+    assert src.count("to_thread(_read_txt, path)") == 1 and "_read_txt(path)" not in src.replace("def _read_txt(path", "")   # only the txt branch, off the loop
     assert "PyPDF2" not in src
     # No decode that cannot fail, and no decode that drops what it cannot read.
     assert "latin-1" not in src and "latin1" not in src and "iso-8859" not in src.lower()
