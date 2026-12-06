@@ -732,3 +732,117 @@ async def test_a_refused_snapshot_date_leaves_no_trace(rolled_back_db, monkeypat
     jobs_for_file = (await db.execute(
         select(RceDeliveryJob).where(RceDeliveryJob.sha256 == sha))).scalars().all()
     assert jobs_for_file == []
+
+
+# ── the worker splice itself: `_run_stages`, Area 1 included (2026-12-06) ────
+# The tests above call `_apply_registration_snapshot` directly and skip Area 1.
+# These run `_run_stages` on a QUEUED-style job whose bytes are on disk, so what
+# they prove is the ORDER: the date reaches the intake after Area 1 created it
+# and before the quality stage reads it. Moving the splice after the quality
+# stage, or reading the carrier from another key, fails the first test
+# (mutations run and recorded in the evidence folder, 2026-12-06).
+
+async def _job_with_bytes_on_disk(db, tmp_path, monkeypatch, *, arc, stage_detail):
+    import hashlib
+
+    from app.tefca_registry.rce import intake as intake_module
+    from app.tefca_registry.rce.field_map import RCE_FIELDS
+
+    rows = make_rows(3, arc=arc)
+    raw = ("\r\n".join(["|".join(RCE_FIELDS)]
+                       + ["|".join(r[f] for f in RCE_FIELDS) for r in rows])
+           + "\r\n").encode("utf-8")
+    sha = hashlib.sha256(raw).hexdigest()
+    path = tmp_path / f"{sha}.csv"
+    path.write_bytes(raw)
+    # Area 1 preserves again by content hash; keep that write inside tmp_path.
+    monkeypatch.setattr(intake_module, "preserve_original",
+                        lambda raw_bytes, sha256, filename: str(path))
+    job = RceDeliveryJob(
+        id=uuid.uuid4(), identity=hashlib.sha256(f"{sha}|{SYN}|{arc}".encode()).hexdigest(),
+        delivery_label=f"{SYN}-RUN-STAGES", original_filename="synthetic.csv",
+        storage_path=str(path), sha256=sha, file_size_bytes=len(raw),
+        declared_delimiter="|", state=RceDeliveryJob.STATE_RUNNING,
+        stage=RceDeliveryJob.STAGE_ACCEPTED, active_marker=True, registered_by=SYN,
+        created_at=datetime.utcnow(), started_at=datetime.utcnow(),
+        heartbeat_at=datetime.utcnow(), attempt_count=1, stage_detail=dict(stage_detail))
+    db.add(job)
+    await db.commit()
+    return job
+
+
+async def _first_quality_run(db, job):
+    from app.tefca_registry.rce import run_selection
+
+    await db.refresh(job)
+    intake_id = job.source_intake_id
+    assert intake_id is not None
+    runs = await run_selection.run_history(db, intake_id)
+    assert len(runs) == 1                       # the FIRST and only quality run
+    return intake_id, await run_selection.current_run(db, intake_id)
+
+
+async def test_run_stages_records_the_registration_date_before_the_first_quality_run(
+        rolled_back_db, monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import quality_rules as qr
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    db = rolled_back_db
+    today = datetime.utcnow().date()
+    carrier = _registration_carrier(today)
+    job = await _job_with_bytes_on_disk(db, tmp_path, monkeypatch, arc="9.99.777.81",
+                                        stage_detail={sd.REGISTRATION_KEY: carrier})
+    # Set only here, so the quality stage reports which period it saw.
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", today - timedelta(days=1))
+
+    state = await delivery_runner._run_stages(db, job, {})
+    assert state == RceDeliveryJob.STATE_SUCCEEDED
+
+    intake_id, run = await _first_quality_run(db, job)
+    # What the quality stage OBSERVED on its first run: the audited date.
+    block = run.assessment_metadata["fmt_003"]
+    assert (block["version"], block["reason"], block["snapshot_date"]) == (
+        "1.1.0", "snapshot_and_assessment_on_or_after_effective_date", today.isoformat())
+
+    intake = await db.get(m.RceSourceIntake, intake_id)
+    await db.refresh(intake)
+    assert intake.source_metadata["snapshot_date"] == today.isoformat()
+    assert intake.source_metadata["snapshot_date_recorded_via"] == "registration"
+    (audit,) = await _snapshot_audit_rows(db, intake_id)
+    assert audit.metadata_["job_id"] == str(job.id)
+    # The audit row was written before the quality run started.
+    assert audit.created_at <= run.started_at
+    assert job.stage_detail[sd.APPLIED_KEY] == {"applied": True,
+                                                "snapshot_date": today.isoformat()}
+    assert job.stage_detail[sd.REGISTRATION_KEY] == carrier
+
+
+async def test_run_stages_without_a_registration_date_records_none(
+        rolled_back_db, monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    from app.tefca_registry.rce import models as m
+    from app.tefca_registry.rce import quality_rules as qr
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    db = rolled_back_db
+    job = await _job_with_bytes_on_disk(db, tmp_path, monkeypatch, arc="9.99.777.82",
+                                        stage_detail={})
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE",
+                        datetime.utcnow().date() - timedelta(days=1))
+
+    state = await delivery_runner._run_stages(db, job, {})
+    assert state == RceDeliveryJob.STATE_SUCCEEDED
+
+    intake_id, run = await _first_quality_run(db, job)
+    block = run.assessment_metadata["fmt_003"]
+    assert (block["version"], block["reason"]) == ("1.0.0", "snapshot_date_absent")
+    intake = await db.get(m.RceSourceIntake, intake_id)
+    await db.refresh(intake)
+    assert "snapshot_date" not in intake.source_metadata
+    assert await _snapshot_audit_rows(db, intake_id) == []
+    assert sd.APPLIED_KEY not in job.stage_detail
+    assert sd.REGISTRATION_KEY not in job.stage_detail

@@ -268,10 +268,10 @@ def test_an_intake_that_already_has_a_snapshot_date_is_left_alone():
     assert intake.source_metadata == before and db.added == [] and db.commits == 0
 
 
-def test_registration_without_a_date_leaves_the_runner_and_the_metadata_as_they_were():
-    import inspect
-    source = inspect.getsource(runner._run_stages)
-    assert "if registration_snapshot:" in source          # no date given, no call
+def test_registration_without_a_date_leaves_the_registration_metadata_as_it_was():
+    # That the runner makes no call without a date, and makes it between Area 1
+    # and the quality stage with one, is proved by running `_run_stages` against
+    # PostgreSQL in tests/test_delivery_runner_events.py, not by reading source.
     job = types.SimpleNamespace(id=uuid.uuid4(), registered_by="pm@test.local",
                                 government_reference=None, notes=None, source_name="ONC/RCE")
     assert sorted(runner._registration_metadata(job)) == [
