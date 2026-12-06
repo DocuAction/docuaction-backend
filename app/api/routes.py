@@ -57,7 +57,8 @@ async def _scan_upload_or_reject(db, user, request, content, filename, ext, reso
     written to disk or processed. Records a `file_scan` audit event (pass/fail
     with the SHA-256 checksum) and, on failure, raises a GENERIC 422 that never
     discloses which check tripped. Returns the SHA-256 checksum on success."""
-    result = FileScanner().scan(content, filename, ext, max_size=50 * 1024 * 1024)
+    from app.services.pdf_text import max_bytes_for
+    result = FileScanner().scan(content, filename, ext, max_size=max_bytes_for("other"))
     await log_audit_event(
         db, user=user, action="file_scan", resource_type=resource_type,
         result="pass" if result.ok else "fail", ip_address=_client_ip(request),
@@ -489,8 +490,17 @@ async def process_file(
     # the body (client filename never touches the path — see app/core/upload_security).
     fpath, ext = safe_upload_path(UPLOAD_DIR / "documents", file.filename, allowed=ALLOWED_DOCS)
     content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(400, "File too large (max 50MB)")
+    # Refuse here, before anything is stored, what processing would always
+    # refuse: a file over the size limit for its type, or an image while image
+    # reading is off. Same code and message as processing gives.
+    from app.services.document_extractor import (
+        DocumentExtractionError, PdfStatus, check_upload_size, external_ocr_enabled, extraction_error_response,
+    )
+    try:
+        if check_upload_size(ext, len(content), content[:1024]) == "image" and not external_ocr_enabled():
+            raise DocumentExtractionError(PdfStatus.OCR_DISABLED)
+    except DocumentExtractionError as e:
+        return extraction_error_response(e)
     # Malware/file security scan (SSP §4.2 Stage 2) — BEFORE writing or processing.
     checksum = await _scan_upload_or_reject(db, user, request, content, file.filename, ext.replace(".", ""), "document")
     fpath.write_bytes(content)
@@ -503,13 +513,25 @@ async def process_file(
     await db.commit()
     await db.refresh(doc)
     # Extract text properly
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+    )
     try:
-        text = await extract_text(str(fpath), ext.replace(".", ""))
+        text = await extract_text(str(fpath), ext.replace(".", ""),
+                                  transfer_audit=make_transfer_audit(db, user, doc), user_key=str(user.id))
+    except DocumentExtractionError as e:
+        # Known outcome (encrypted, scanned, damaged, over a limit): a clear
+        # answer with a machine code, never a 500 and never the file as text.
+        # A transient outcome (reader busy / unavailable) says nothing about
+        # the document, so the document stays available for another attempt.
+        doc.status = "uploaded" if e.transient else "failed"
+        await db.commit()
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
         doc.status = "failed"
         await db.commit()
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         doc.status = "failed"
         await db.commit()
@@ -621,8 +643,17 @@ async def upload_document(
     # app/core/upload_security) — the client filename is never used to build the path.
     fpath, ext = safe_upload_path(UPLOAD_DIR / "documents", file.filename, allowed=(ALLOWED_DOCS | ALLOWED_AUDIO))
     content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(400, "File too large (max 50MB)")
+    # The size limit of the file's type is the one processing applies, so a
+    # file is not accepted here that processing always refuses for size. (The
+    # page limit of a PDF is only known once it is parsed: that refusal comes
+    # from processing. Images are stored; reading them is refused there too.)
+    from app.services.document_extractor import (
+        DocumentExtractionError, check_upload_size, extraction_error_response,
+    )
+    try:
+        check_upload_size(ext, len(content), content[:1024])
+    except DocumentExtractionError as e:
+        return extraction_error_response(e)
     # Malware/file security scan (SSP §4.2 Stage 2) — BEFORE writing to disk.
     checksum = await _scan_upload_or_reject(db, user, request, content, file.filename, ext.replace(".", ""), "document")
     fpath.write_bytes(content)
@@ -676,11 +707,17 @@ async def generate_output(
     from app.services.plan_enforcement import check_ai_action_limit
     await check_ai_action_limit(db, user.id, getattr(user, 'plan', 'free'))
     # Extract text PROPERLY using document_extractor
-    from app.services.document_extractor import extract_text
+    from app.services.document_extractor import (
+        DocumentExtractionError, extract_text, extraction_error_response, make_transfer_audit,
+    )
     try:
-        text = await extract_text(doc.file_path, doc.file_type)
+        text = await extract_text(doc.file_path, doc.file_type,
+                                  transfer_audit=make_transfer_audit(db, user, doc), user_key=str(user.id))
+    except DocumentExtractionError as e:
+        return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
-        raise HTTPException(500, f"Failed to read document: {str(e)}")
+        logger.error(f"Failed to read document {doc.id}: {type(e).__name__}")
+        raise HTTPException(500, "Failed to read document.")
     if not text or len(text.strip()) < 20:
         raise HTTPException(400, "Could not extract readable text from this document. Try uploading a text-based PDF or DOCX file.")
 

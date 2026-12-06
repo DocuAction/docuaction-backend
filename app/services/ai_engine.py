@@ -127,43 +127,40 @@ Return ONLY valid JSON:
 # ═══════════════════════════════════════════════════════
 # OCR / TEXT EXTRACTION
 # ═══════════════════════════════════════════════════════
-def _try_extract_text(file_path: str) -> str:
+def _try_extract_text(file_path: str, user_key: Optional[str] = None) -> str:
     """
-    Extract text from a document file. Handles scanned PDFs and images
-    using Claude Vision as OCR fallback.
+    Extract text from a document file, locally. Blocking: from async code
+    call it through asyncio.to_thread.
+
+    PDFs are read only through the limited local extractor (via
+    document_processor). A PDF, or any file that is not plain text, is never
+    read as raw bytes, and nothing here calls an external OCR provider.
     """
+    from app.services.pdf_text import DocumentExtractionError, is_pdf_file, read_text_strict
+
     try:
         from app.services.document_processor import extract_text
-        result = extract_text(file_path)
+        result = extract_text(file_path, user_key)
         if result.get("text") and len(result["text"].split()) > 20:
-            logger.info(f"OCR extraction: {result['word_count']} words via {result['method']}")
+            logger.info(f"Text extraction: {result['word_count']} words via {result['method']}")
             return result["text"]
+        if result.get("status"):
+            logger.info(f"Text extraction outcome: {result['status']}")
     except ImportError:
         logger.warning("document_processor not available, using basic extraction")
     except Exception as e:
-        logger.warning(f"Document processor error: {e}")
+        logger.warning(f"Document processor error: {type(e).__name__}")
 
-    # Basic fallback: try reading as text
+    # Plain-text fallback, for text files only.
+    text_suffixes = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
+    if not str(file_path).lower().endswith(text_suffixes) or is_pdf_file(file_path):
+        return ""
     try:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
+        text = read_text_strict(file_path, as_csv=str(file_path).lower().endswith(".csv"))
         if len(text.split()) > 20:
             return text
-    except Exception:
-        pass
-
-    # PDF fallback without document_processor
-    try:
-        from PyPDF2 import PdfReader
-        reader = PdfReader(file_path)
-        texts = []
-        for page in reader.pages:
-            t = page.extract_text()
-            if t:
-                texts.append(t)
-        text = "\n\n".join(texts)
-        if len(text.split()) > 20:
-            return text
+    except DocumentExtractionError as e:
+        logger.info(f"Text fallback outcome: {e.status.value}")
     except Exception:
         pass
 
@@ -227,7 +224,7 @@ async def process_document(
             # Try using provided file_path first
             extracted = ""
             if file_path:
-                extracted = _try_extract_text(file_path)
+                extracted = await asyncio.to_thread(_try_extract_text, file_path, user_id)
                 if extracted:
                     ocr_method = "file_path"
 
@@ -235,7 +232,7 @@ async def process_document(
             if not extracted and document_id:
                 found_path = _find_document_file(document_id)
                 if found_path:
-                    extracted = _try_extract_text(found_path)
+                    extracted = await asyncio.to_thread(_try_extract_text, found_path, user_id)
                     if extracted:
                         ocr_method = "document_search"
 
@@ -246,6 +243,14 @@ async def process_document(
                 logger.warning("OCR extraction produced no usable text")
                 if not document_text:
                     document_text = ""
+
+        # PDF file syntax is not document text. If it ever arrives here (a
+        # caller read a file as bytes), drop it: it is not masked, not sent
+        # to the model, and the "no text" answer below is returned.
+        from app.services.pdf_text import looks_like_pdf_source
+        if looks_like_pdf_source(document_text):
+            logger.error("Refused raw PDF source passed as document text")
+            document_text = ""
 
         # ─── Step 1: PII Masking ───
         masked_text, pii_count = mask_pii(document_text)
@@ -263,7 +268,7 @@ async def process_document(
                 "recommendations": [
                     "Resubmit as a text-based PDF or native Word document",
                     "For scanned documents, ensure the file is not corrupted",
-                    "Try uploading as PNG/JPG image — the system will use vision OCR",
+                    "Scanned documents and images are not read on this system; upload a text-based PDF or DOCX",
                     "Contact support if the issue persists",
                 ],
                 "confidence": 0,

@@ -147,6 +147,47 @@ class Settings(BaseSettings):
     # withhold `verified` for every entity.
     ENFORCE_COMPLETE_EXCLUSION_SCREENING: bool = False
 
+    # ── Uploaded-document text extraction (app/services/pdf_text.py) ──
+    # OFF by default. While it is off, no uploaded PDF or image is sent to an
+    # external OCR / AI provider for text extraction: text-based PDFs are read
+    # locally, and scanned PDFs and image uploads return a controlled
+    # "no_extractable_text" / "ocr_disabled" outcome. Turning it on restores
+    # the provider-based OCR path, which sends the WHOLE file, unmasked, to
+    # the configured AI provider. That transfer has not been approved for
+    # Government or sensitive data; enabling it is an owner decision.
+    DOCUMENT_EXTERNAL_OCR_ENABLED: bool = False
+    # Limits for locally parsing an uploaded (untrusted) PDF. A file over the
+    # size or page limit, or one that exhausts the time or memory budget, is
+    # refused with "limit_exceeded"; extracted text stops at the character
+    # limit and is marked truncated.
+    PDF_MAX_FILE_BYTES: int = 25 * 1024 * 1024
+    PDF_MAX_PAGES: int = 500
+    PDF_MAX_EXTRACTED_CHARS: int = 1_000_000
+    PDF_MAX_SECONDS: float = 20.0
+    # Parser processes running at once, per API worker process. A request that
+    # cannot get a slot within PDF_MAX_SECONDS is answered 503, not queued.
+    PDF_MAX_CONCURRENT: int = 2
+    # Address-space ceiling for the parser process (Linux only).
+    PDF_MAX_MEMORY_MB: int = 1024
+    # Largest decompressed size accepted for any single stream in the file.
+    PDF_MAX_STREAM_BYTES: int = 25 * 1024 * 1024
+    # Fewer extracted characters than this counts as "no extractable text".
+    PDF_MIN_TEXT_CHARS: int = 20
+    # Text and CSV uploads: the whole file is checked and decoded strictly:
+    # UTF-8, UTF-16 with a BOM, or Windows-1252 text that passes the content
+    # and plausibility checks in pdf_text.decode_text_strict.
+    TEXT_MAX_FILE_BYTES: int = 25 * 1024 * 1024
+    # Kill switch for the Windows-1252 reading above. ON by default; turn OFF
+    # to accept UTF-8 / UTF-16 only (such files are then answered
+    # "unsupported_content").
+    TEXT_LEGACY_CP1252_ENABLED: bool = True
+    # Largest upload of any document type. A type with a lower processing
+    # limit (PDF_MAX_FILE_BYTES, TEXT_MAX_FILE_BYTES) is refused at upload at
+    # that lower limit, so nothing is accepted that processing always refuses.
+    DOCUMENT_MAX_UPLOAD_BYTES: int = 50 * 1024 * 1024
+    # PDF parses one user may have in flight at once (per worker process).
+    PDF_MAX_CONCURRENT_PER_USER: int = 1
+
     class Config:
         env_file = ".env"
         extra = "allow"

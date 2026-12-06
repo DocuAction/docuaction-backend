@@ -5,26 +5,39 @@ import io
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Extract text from PDF using pdfplumber."""
-    import pdfplumber
-    text_parts = []
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page in pdf.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text_parts.append(page_text)
-    return "\n\n".join(text_parts)
+    """Extract a PDF's text layer through the limited local extractor.
+
+    Raises DocumentExtractionError (typed status) when there is no usable text.
+    """
+    import os
+    import tempfile
+
+    from app.services.pdf_text import DocumentExtractionError, extract_pdf_text
+
+    fd, tmp = tempfile.mkstemp(suffix=".pdf")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(file_bytes)
+        result = extract_pdf_text(tmp)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    if not result.ok:
+        raise DocumentExtractionError(result.status, result.limit)
+    return result.text
 
 
 def extract_text_from_docx(file_bytes: bytes) -> str:
-    """Extract text from Word document."""
+    """Extract text from a Word document (paragraphs, then table rows)."""
     from docx import Document
+
     doc = Document(io.BytesIO(file_bytes))
     text_parts = []
     for para in doc.paragraphs:
         if para.text.strip():
             text_parts.append(para.text)
-    # Also extract from tables
     for table in doc.tables:
         for row in table.rows:
             row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
@@ -33,26 +46,24 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
     return "\n".join(text_parts)
 
 
+def _decode_text(file_bytes: bytes, as_csv: bool = False) -> str:
+    """Decode a plain-text upload strictly. Content that is not text is refused."""
+    from app.services.pdf_text import decode_text_strict
+
+    return decode_text_strict(file_bytes, as_csv=as_csv)
+
+
 def extract_text(file_bytes: bytes, filename: str) -> str:
-    """Extract text based on file extension."""
+    """Extract text based on file extension. A PDF by content is always a PDF."""
+    from app.services.pdf_text import DocumentExtractionError, PdfStatus
+
     fname = filename.lower()
-    if fname.endswith('.pdf'):
+    if fname.endswith('.pdf') or file_bytes.lstrip()[:5] == b"%PDF-" or b"%PDF-" in file_bytes[:1024]:
         return extract_text_from_pdf(file_bytes)
     elif fname.endswith('.docx'):
         return extract_text_from_docx(file_bytes)
     elif fname.endswith(('.txt', '.md', '.csv')):
-        try:
-            return file_bytes.decode('utf-8')
-        except UnicodeDecodeError:
-            return file_bytes.decode('latin-1')
-    elif fname.endswith('.xlsx') or fname.endswith('.xls'):
-        # Basic Excel reading - just extract as text
-        try:
-            return file_bytes.decode('utf-8')
-        except:
-            return "[Excel file detected — paste text content for analysis]"
+        return _decode_text(file_bytes, as_csv=fname.endswith('.csv'))
     else:
-        try:
-            return file_bytes.decode('utf-8')
-        except:
-            return file_bytes.decode('latin-1')
+        # Spreadsheets and unknown types are binary here: never decoded as text.
+        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
