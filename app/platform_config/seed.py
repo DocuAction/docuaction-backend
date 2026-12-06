@@ -588,7 +588,9 @@ def _print_report(counts: dict) -> bool:
 
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    from app.core.logging_config import redacting_stream_handler
+    logging.basicConfig(level=logging.INFO, handlers=[redacting_stream_handler(
+        "%(levelname)s %(name)s: %(message)s")])
     counts = asyncio.run(run())
     ok = _print_report(counts)
     return 0 if ok else 1

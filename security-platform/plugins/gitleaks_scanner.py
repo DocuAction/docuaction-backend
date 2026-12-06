@@ -131,7 +131,8 @@ class GitleaksPlugin(ScannerPlugin):
                 collected += [(i, "working tree") for i in tree]
 
             if not modes_used:
-                raise RuntimeError(f"gitleaks failed on target '{target.name}'")
+                detail = getattr(self, "last_error", "") or "no report"
+                raise RuntimeError(f"gitleaks failed on target '{target.name}': {detail}")
 
             self.modes[target.name] = " + ".join(modes_used)
             seen = set()
@@ -173,6 +174,14 @@ class GitleaksPlugin(ScannerPlugin):
                    "--no-banner", "-l", "error"]
             rc, stdout, stderr, timed_out = self.exec_bounded(cmd, timeout=timeout)
             if timed_out:
+                return None
+            # `--exit-code 0` makes findings exit 0, so ANY non-zero exit is a
+            # gitleaks failure (e.g. "unknown command" on a version without the
+            # `git`/`dir` subcommands). mkstemp pre-creates the report file, so
+            # without this check an empty file from a failed run parsed as
+            # "0 findings" (FS-15, 2026-12-05: nightly showed 0 findings in 0.0s).
+            if rc != 0:
+                self.last_error = (stderr or stdout or f"exit {rc}").strip()[:300]
                 return None
             if not out_path.exists():
                 return None

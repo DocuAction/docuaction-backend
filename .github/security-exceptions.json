@@ -1,0 +1,4 @@
+{
+  "_readme": "Reviewed, time-boxed exceptions for the Security Scan (security-scan.yml). Validated by scripts/ci/scanner_exceptions.py. Each pip_audit entry needs id (GHSA/PYSEC/CVE as pip-audit reports it), package, justification (>= 30 chars), owner, approved_on and expires (ISO dates, expires at most 90 days after approved_on). An expired or malformed entry fails the job. Adding an entry is an owner decision recorded in the PR that adds it. Bandit has no entries here: suppress a reviewed Bandit finding inline with `# nosec BXXX  <reason>` so the justification sits next to the code.",
+  "pip_audit": []
+}
