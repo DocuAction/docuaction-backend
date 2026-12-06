@@ -22,6 +22,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # ONE switch for the whole workflow. '0' (today): the outbound recorder records every
+  # non-loopback attempt and refuses only the project's own deployed hosts. '1': it
+  # refuses ALL non-loopback name resolution and connects. Leave at '0' until the tests
+  # that still call the public federal sources (NPPES, OIG, SAM) run from fixtures;
+  # turning it on before that fails those tests.
+  OUTBOUND_REFUSE_NON_LOOPBACK: '0'
+
 jobs:
   pytest:
     runs-on: ubuntu-latest
@@ -48,17 +56,33 @@ jobs:
         run: python scripts/ci/check_db_test_coverage.py
 
       - name: Run tests (no live database - boundary/routing/auth coverage)
-        run: python -m pytest tests/ -v --tb=short --junitxml=test-results.xml
+        run: python -m pytest tests/ -v --tb=short --junitxml=test-results.xml -p pytest_outbound_recorder
         env:
           SECRET_KEY: ${{ github.sha }}${{ github.sha }}
           ALLOWED_HOSTS: '*'
+          # 2026-12-06: no CI job may reach a project environment. The QA readiness
+          # probe (app/Tefca/qa_engine.py) used to default its base URL to the Production API
+          # when QA_BASE_URL was unset (default removed 2026-12-06: unset now means no request). A closed loopback port still makes it run and report "not
+          # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+          # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+          # project names outright. Third-party public sources are recorded, not blocked.
+          QA_BASE_URL: http://127.0.0.1:9
+          API_PUBLIC_URL: http://127.0.0.1:9
+          PYTHONPATH: scripts/ci
+          OUTBOUND_RECORD_FILE: outbound-attempts-pytest.tsv
+
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-pytest.tsv
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-test-results-${{ github.sha }}
-          path: test-results.xml
+          path: |
+            test-results.xml
+            outbound-attempts-pytest.tsv
           retention-days: 30
 
   # 2026-09-20 (QA-034/035/036 review gate): the P0 report-isolation, rollup
@@ -88,6 +112,16 @@ jobs:
       DB_MIGRATION_ROLE: docuaction_owner
       DB_APP_ROLE: docuaction_app
       PGPASSWORD: isolationtest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) used to default its base URL to the Production API
+      # when QA_BASE_URL was unset (default removed 2026-12-06: unset now means no request). A closed loopback port still makes it run and report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-isolation.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -258,7 +292,11 @@ jobs:
             tests/test_iqvia_flg07_db_2026_11_30.py \
             tests/test_api_contract_fixes_2026_11_13.py \
             tests/test_disposition_save_verification_2026_12_05.py \
-            -v --tb=short -rs --junitxml=isolation-results.xml
+            tests/test_usps_shared_quota_db_2026_12_05.py \
+            -v --tb=short -rs --junitxml=isolation-results.xml -p pytest_outbound_recorder
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Fail if any isolation test skip is not explicitly permitted
         # Replaces a case-sensitive `grep 'No database reachable'` that let
         # lowercase "no database reachable ..." / "no sandbox database ..." skips pass.
@@ -270,7 +308,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: isolation-postgres-results-${{ github.sha }}
-          path: isolation-results.xml
+          path: |
+            isolation-results.xml
+            outbound-attempts-isolation.tsv
           retention-days: 30
 
   # 2026-10-04: six more DATABASE-BACKED tests were only ever skipped (or,
@@ -311,6 +351,16 @@ jobs:
       DB_APP_ROLE: docuaction_app
       ENABLE_IQVIA_SOURCES: 'true'
       PGPASSWORD: journeytest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) used to default its base URL to the Production API
+      # when QA_BASE_URL was unset (default removed 2026-12-06: unset now means no request). A closed loopback port still makes it run and report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-journey.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -338,8 +388,13 @@ jobs:
       # legacy, non-Alembic-tracked tables app/main.py creates at startup
       # never hit a privilege error on a brand-new database.
       - name: Start the live server (127.0.0.1:8103)
+        # Started through scripts/ci/uvicorn_recorded.py so the SERVER process is measured
+        # too: the pytest plugin only sees the test process. Same uvicorn, same arguments.
+        env:
+          OUTBOUND_RECORD_FILE: outbound-attempts-journey-server.tsv
+          OUTBOUND_RECORD_LABEL: (uvicorn server process)
         run: |
-          nohup python -m uvicorn app.main:app --host 127.0.0.1 --port 8103 > journey-server.log 2>&1 &
+          nohup python scripts/ci/uvicorn_recorded.py app.main:app --host 127.0.0.1 --port 8103 > journey-server.log 2>&1 &
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8103/health > /dev/null; then echo "server is up"; exit 0; fi
             sleep 1
@@ -354,10 +409,16 @@ jobs:
             tests/test_journey_iqvia_live_2026_10_04.py \
             tests/test_journey_qa_live_2026_10_04.py \
             tests/test_journey_reporting_live_2026_10_04.py \
-            -v -s --tb=short -rs --junitxml=journey-results.xml
+            -v -s --tb=short -rs --junitxml=journey-results.xml -p pytest_outbound_recorder
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
       - name: Stop the live server
         if: always()
-        run: pkill -f "uvicorn app.main:app" || true
+        run: pkill -f "uvicorn_recorded.py app.main:app" || true
+      - name: Report outbound network attempts of the live server process
+        if: always()
+        run: python scripts/ci/outbound_report.py outbound-attempts-journey-server.tsv
       - name: Fail if any journey test was skipped for want of a database
         if: always()
         run: |
@@ -370,4 +431,309 @@ jobs:
           path: |
             journey-results.xml
             journey-server.log
+            outbound-attempts-journey.tsv
+            outbound-attempts-journey-server.tsv
+          retention-days: 30
+
+  # 2026-12-06: EVERY test file against a disposable PostgreSQL, not a hand list.
+  #
+  # The isolation-postgres list above is maintained by hand, and the no-database
+  # `pytest` job skips a database-backed test with an explicit reason and stays
+  # green. Between the two, a database-backed test file that nobody added to the
+  # list was collected, skipped and reported green on every run: on candidate
+  # a8699df9 that was 646 tests in 92 files executed by NO job (exception ledger,
+  # priority review, supervisor operations, ONC review workbook, export jobs,
+  # USPS shared quota, ...). This job removes the list from the question: it runs
+  # the whole suite (scripts/ci/shard_test_files.py assigns every tests/**/test_*.py
+  # to one of six shards by a hash of its path) against the same disposable
+  # database layout isolation-postgres uses, so a new test file is covered the
+  # moment it exists.
+  #
+  # A skip for want of a database (or for a reason nobody has classified) is a
+  # PROBLEM here, exactly like a failure - a database is configured, so such a
+  # skip means "did not run", never "green" (scripts/ci/db_skip_guard.py).
+  #
+  # ~75 files share one process and one database in a shard, so a test can fail
+  # for a reason that is not its subject (rows, caches or accounts another file
+  # left behind). scripts/ci/isolate_and_judge.py therefore runs every FILE that
+  # had a problem again, ALONE, in a fresh process on a freshly migrated
+  # database, and the clean result is the verdict: still failing -> the job is
+  # red; passing alone -> a visible "order- or state-dependent" warning. Nothing
+  # is deselected or skipped to get there.
+  #
+  # scripts/ci/pytest_outbound_recorder.py records (never blocks) every attempt
+  # to reach a non-loopback address, per test, so "did a test call a third party
+  # from the runner?" has an artifact to read.
+  #
+  # Never DEV, never PROD, never Government data: the service container below is
+  # the only database, and it is destroyed with the job.
+  #
+  # A test that FAILS here once it finally runs is a finding to be read, not a
+  # reason to skip it. isolation-postgres and journey-live stay as they are.
+  db-full-suite:
+    name: db-full-suite (shard ${{ matrix.shard }} of 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    services:
+      postgres:
+        # 16 = the deployed major version (infra/modules/postgresql.bicep
+        # postgresVersion '16'; docs/prod_rehearsal_plan.md: DEV and PROD both PG16).
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolationtest
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      # A SECOND, pristine cluster for the convergence / managed-migration
+      # fixtures. They drop and recreate the docuaction_owner / docuaction_app
+      # ROLES themselves, which cannot work on a cluster where a migrated
+      # database already depends on those roles (first run of this job: 16
+      # "role docuaction_app cannot be dropped" failures). Same layout as
+      # convergence-fixture.yml: a bare superuser postgres:16.
+      postgres-conv:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolationtest
+          POSTGRES_DB: postgres
+        ports:
+          - 5433:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SECRET_KEY: isolationtestisolationtestisolationtestisolationtestisolationtest
+      ALLOWED_HOSTS: '*'
+      DATABASE_URL: postgresql+asyncpg://postgres:isolationtest@127.0.0.1:5432/test
+      DB_MIGRATION_ROLE: docuaction_owner
+      DB_APP_ROLE: docuaction_app
+      PGPASSWORD: isolationtest
+      CONV_SUPERUSER_URL: postgresql://postgres:isolationtest@127.0.0.1:5433/postgres
+      SHARD: ${{ matrix.shard }}
+      SHARD_TOTAL: '6'
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) used to default its base URL to the Production API
+      # when QA_BASE_URL was unset (default removed 2026-12-06: unset now means no request). A closed loopback port still makes it run and report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-${{ matrix.shard }}.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        # psycopg2-binary: the throwaway-database migration tests and the
+        # convergence fixtures use a synchronous driver; without it they skip.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx psycopg2-binary
+      - name: Create the disposable databases and roles (owner / app split, UTC)
+        # `test` is the migrated application database. `docuaction` is the empty
+        # sandbox the two-committing-session concurrency tests create their own
+        # throwaway schema in.
+        run: |
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE docuaction_owner LOGIN PASSWORD 'x';" -c "CREATE ROLE docuaction_app LOGIN PASSWORD 'x';" -c "CREATE DATABASE test OWNER docuaction_owner;" -c "ALTER DATABASE test SET timezone = 'UTC';" -c "CREATE DATABASE docuaction OWNER docuaction_owner;" -c "ALTER DATABASE docuaction SET timezone = 'UTC';"
+          psql -h 127.0.0.1 -U postgres -d test -v ON_ERROR_STOP=1 -c "ALTER SCHEMA public OWNER TO docuaction_owner;" -c "GRANT ALL ON SCHEMA public TO docuaction_owner;" -c "GRANT USAGE, CREATE ON SCHEMA public TO docuaction_app;"
+          psql -h 127.0.0.1 -U postgres -d postgres -At -c "SHOW server_version;"
+      - name: Migrate to head (Alembic, owner role)
+        run: python -m alembic upgrade head
+      - name: Run this shard of the whole suite against the database
+        timeout-minutes: 45
+        # Exit 1 (some test failed) does not end the job here: the next step gives
+        # every problem a clean second hearing and decides. Any other non-zero exit
+        # (interrupted, internal error, usage error, nothing collected) fails now.
+        run: |
+          FILES=$(python scripts/ci/shard_test_files.py --shard "$SHARD" --total "$SHARD_TOTAL")
+          echo "shard $SHARD of $SHARD_TOTAL: $(echo "$FILES" | wc -w) test file(s)"
+          set +e
+          python -m pytest $FILES -v --tb=short -rs --durations=25 -p no:cacheprovider -p pytest_outbound_recorder -o faulthandler_timeout=900 --junitxml="db-full-suite-$SHARD.xml"
+          code=$?
+          set -e
+          echo "pytest exit code: $code"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then echo "::error::pytest did not complete (exit $code)"; exit "$code"; fi
+      - name: Run this shard's own-process files (one pytest process each)
+        timeout-minutes: 20
+        # scripts/ci/shard_test_files.py OWN_PROCESS: files that repoint the process
+        # at a database of their own. Same services, same verdict rules.
+        run: |
+          n=0
+          for f in $(python scripts/ci/shard_test_files.py --shard "$SHARD" --total "$SHARD_TOTAL" --own-process); do
+            n=$((n+1))
+            set +e
+            python -m pytest "$f" -v --tb=short -rs -p no:cacheprovider -p pytest_outbound_recorder -o faulthandler_timeout=900 --junitxml="db-full-suite-$SHARD-own-$n.xml"
+            code=$?
+            set -e
+            echo "pytest exit code for $f: $code"
+            if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then echo "::error::pytest did not complete for $f (exit $code)"; exit "$code"; fi
+          done
+          echo "$n own-process file(s) in this shard"
+      - name: Run the test files that live under app/ (own process)
+        # Not under pytest.ini's testpaths, so no job collected them before. They
+        # put their own package directory on sys.path, hence a separate process.
+        if: always() && matrix.shard == 0
+        run: |
+          FILES=$(python scripts/ci/shard_test_files.py --app-tree)
+          if [ -z "$FILES" ]; then echo "no test files under app/"; exit 0; fi
+          python -m pytest $FILES -v --tb=short -rs -p no:cacheprovider -p pytest_outbound_recorder --junitxml=db-app-tree.xml
+      - name: Rerun every file that had a problem, alone on a fresh database, and judge
+        timeout-minutes: 30
+        run: python scripts/ci/isolate_and_judge.py db-full-suite-*.xml --pytest-args "-p pytest_outbound_recorder"
+      - name: Fail if an app-tree test was skipped for want of a database
+        if: always() && matrix.shard == 0
+        run: python scripts/ci/db_skip_guard.py db-app-tree.xml
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: db-full-suite-results-${{ matrix.shard }}-${{ github.sha }}
+          path: |
+            db-*.xml
+            isolation-verdict.json
+            outbound-attempts-*.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+  # 2026-12-06: migration compatibility on a disposable database. Empty -> head,
+  # exactly one head, downgrade the newest revisions that claim to be reversible,
+  # head again, and the schema at head must be byte-identical before and after
+  # (scripts/ci/migration_roundtrip.py). Then the offline release-pipeline and
+  # convergence checks, which read files only. Connects to nothing but the
+  # service container; empty-database DDL only, so it says nothing about locking
+  # or duration on a populated database.
+  migration-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: migrationtest
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SECRET_KEY: migrationtestmigrationtestmigrationtestmigrationtestmigrationtest
+      ALLOWED_HOSTS: '*'
+      DATABASE_URL: postgresql+asyncpg://postgres:migrationtest@127.0.0.1:5432/test_migrations
+      DB_MIGRATION_ROLE: docuaction_owner
+      DB_APP_ROLE: docuaction_app
+      PGPASSWORD: migrationtest
+      # 2026-12-06: no CI job may reach a project environment. The QA readiness
+      # probe (app/Tefca/qa_engine.py) used to default its base URL to the Production API
+      # when QA_BASE_URL was unset (default removed 2026-12-06: unset now means no request). A closed loopback port still makes it run and report "not
+      # reachable" instead. scripts/ci/pytest_outbound_recorder.py records every
+      # non-loopback attempt per test and refuses *.docuaction.io / Azure-hosted
+      # project names outright. Third-party public sources are recorded, not blocked.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+      PYTHONPATH: scripts/ci
+      OUTBOUND_RECORD_FILE: outbound-attempts-migration.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx
+      - name: Create the empty database and roles (owner / app split, UTC)
+        run: |
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE docuaction_owner LOGIN PASSWORD 'x';" -c "CREATE ROLE docuaction_app LOGIN PASSWORD 'x';" -c "CREATE DATABASE test_migrations OWNER docuaction_owner;" -c "ALTER DATABASE test_migrations SET timezone = 'UTC';"
+          psql -h 127.0.0.1 -U postgres -d test_migrations -v ON_ERROR_STOP=1 -c "ALTER SCHEMA public OWNER TO docuaction_owner;" -c "GRANT ALL ON SCHEMA public TO docuaction_owner;" -c "GRANT USAGE, CREATE ON SCHEMA public TO docuaction_app;"
+          psql -h 127.0.0.1 -U postgres -d postgres -At -c "SHOW server_version;"
+          pg_dump --version
+      - name: Single head, upgrade from empty, downgrade newest reversible revisions, upgrade again
+        run: python scripts/ci/migration_roundtrip.py --steps 3 --compare-schema
+      - name: A second upgrade at head is a no-op
+        run: |
+          python -m alembic upgrade head
+          python -m alembic current
+      - name: Offline release-pipeline and convergence checks (files only, no connection)
+        run: python -m pytest tests/test_release_pipeline.py tests/test_prod_convergence.py -q -rs -p no:cacheprovider -p pytest_outbound_recorder
+        env:
+          DATABASE_URL: postgresql+asyncpg://nobody:nothing@127.0.0.1:1/none
+      - name: Report outbound network attempts (recorded; project hosts refused)
+        if: always()
+        run: python scripts/ci/outbound_report.py "$OUTBOUND_RECORD_FILE"
+      - name: Upload the schema dumps
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: migration-compat-schema-${{ github.sha }}
+          path: schema-at-head-*.sql
+          if-no-files-found: warn
+          retention-days: 30
+
+  # 2026-12-06: one row per unique test across every job of this workflow -
+  # which job(s) collected it, what happened in each, and whether ANY job
+  # executed it. Fails if a collected test is executed by no job for want of a
+  # database, or if a test file on disk is collected by no job at all. The CSV
+  # and summary are uploaded so "N passed, M skipped" can be checked against
+  # "which tests never ran".
+  test-inventory:
+    runs-on: ubuntu-latest
+    needs: [pytest, isolation-postgres, journey-live, db-full-suite]
+    if: always()
+    timeout-minutes: 10
+    # actions: read is what `gh run download` needs to fetch this run's own
+    # artifacts; nothing here writes anywhere.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Download every job's JUnit results
+        run: |
+          mkdir -p results
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir results \
+            --pattern 'pr-test-results-*' --pattern 'isolation-postgres-results-*' \
+            --pattern 'journey-live-results-*' --pattern 'db-full-suite-results-*'
+          find results -name '*.xml' | sort
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build the collected-versus-executed inventory
+        run: |
+          ARGS=""
+          for f in results/pr-test-results-*/test-results.xml; do ARGS="$ARGS --junit pytest=$f"; done
+          for f in results/isolation-postgres-results-*/isolation-results.xml; do ARGS="$ARGS --junit isolation-postgres=$f"; done
+          for f in results/journey-live-results-*/journey-results.xml; do ARGS="$ARGS --junit journey-live=$f"; done
+          for f in results/db-full-suite-results-*/db-full-suite-*.xml results/db-full-suite-results-*/db-app-tree.xml; do if [ -e "$f" ]; then ARGS="$ARGS --junit db-full-suite=$f"; fi; done
+          for f in results/db-full-suite-results-*/db-isolated-*.xml; do if [ -e "$f" ]; then ARGS="$ARGS --junit db-full-suite-isolated=$f"; fi; done
+          python scripts/ci/test_inventory.py $ARGS --root . --csv test-inventory.csv --md test-inventory.md --require-executed
+          cat test-inventory.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the inventory
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-inventory-${{ github.sha }}
+          path: |
+            test-inventory.csv
+            test-inventory.md
+          if-no-files-found: warn
           retention-days: 30

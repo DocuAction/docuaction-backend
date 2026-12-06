@@ -361,7 +361,13 @@ async def test_long_multiline_notes_are_not_truncated_or_clipped(rolled_back_db)
     the issue-resolution Notes column or the review-record Analyst-rationale column. Synthetic
     fixture only -- no real record is altered. This does not assert PDF page-layout wrapping (not
     testable from the HTML string alone); it asserts the one thing a clipped cell would violate:
-    the full text, byte for byte, reaching the rendered output."""
+    the full text reaching the rendered output, in both columns.
+
+    Not byte for byte: both cells render through the template's `brk` macro, which adds an invisible
+    zero-width space (U+200B) after every underscore and slash so that codes can wrap. The note
+    below contains `REQUEST_EVIDENCE`, so the comparison removes U+200B -- and nothing else -- from
+    the rendered HTML first. Every other character must be present, in order, exactly once per
+    column."""
     from app.tefca_registry import models as reg
     from app.tefca_registry.rce import models as m
     from sqlalchemy import select
@@ -400,7 +406,11 @@ async def test_long_multiline_notes_are_not_truncated_or_clipped(rolled_back_db)
     # so this does not false-fail on escaping while still proving nothing was cut or ellipsised.
     from markupsafe import escape
     escaped = str(escape(long_note))
-    assert escaped in result["html"]
+    assert "​" not in escaped, "the fixture note itself carries no zero-width space"
+    visible = result["html"].replace("​", "")
+    assert visible.count(escaped) == 2, (
+        "the full note must appear once in the issue-resolution Notes column and once in the "
+        f"review-record Analyst-rationale column; found {visible.count(escaped)}")
     assert "…" not in result["html"].replace("hellip", "") and "[...]" not in result["html"]
 
 

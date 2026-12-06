@@ -24,29 +24,43 @@ from datetime import datetime, timezone
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-#: The chain's actual head. Bumped again 2026-10-04 (Round 22) past
-#: 20261003_preflight_shadow to 20261004_stage_event_preflight -- two new
-#: migrations (20261004_preflight_exec_held, 20261004_stage_event_preflight)
-#: widen two CHECK constraints (rce_preflight_finding.execution;
-#: rce_delivery_stage_events.stage, one of this module's own TABLES) to
-#: admit new enum values. Neither touches ownership or GRANTs on any of
-#: the five evidence tables -- a CHECK constraint is independent of both --
-#: so "upgrade to head" testing those grants stays valid with the head
-#: moved again, same as every prior bump recorded in this comment's history.
-#: Bumped again 2026-11-08 past 20261009 to 20261108_source_policy: the
-#: 2026-10-10..2026-11-08 revisions add IQVIA observation/snapshot
-#: bookkeeping, preflight/recheck columns, the HCP NPI index, the run
-#: assessment_metadata column (column-level UPDATE grant on
-#: rce_verification_runs only) and the read-only rce_source_policies
-#: table (SELECT grant only). None touches ownership or GRANTs on the
-#: five evidence tables, so the grant-matrix contract below is unchanged.
-HEAD = "20261108_source_policy"   # 20261006 added column-level UPDATE(record_count, metadata) on source_snapshot; 20261007 added column-level UPDATE on the completion columns of rce_preflight_run (preflight finalize) plus a guard trigger; this head adds one append-only per-record result table (SELECT+INSERT) and three nullable rule-history columns; no grant on the five evidence tables; 20261008 is now the parent of this head, and the head adds two partial expression indexes only (no data, no grant)
 PREVIOUS = "20260915_curated_text_columns"
 MIG_DB = "mig_test"
 OWNER, APP = "docuaction_owner", "docuaction_app"
 TABLES = ("rce_delivery_stage_events", "rce_disposition_events", "rce_reconciliation_snapshots",
           "tefca_identifier_decision_events", "rce_delivery_report_links")
 VIEW = "rce_current_dispositions"
+
+#: HEAD is "the chain's current single head", not a particular revision: every
+#: step below runs `alembic upgrade head` and then asserts the database landed
+#: on it. It was a hand-maintained literal, moved by hand each time a revision
+#: was added (last to 20261108_source_policy on 2026-11-08) and left behind by
+#: the next one (20261112_rce_record_comments). It is now read from the script
+#: directory, so the assertion keeps meaning what it says: the version recorded
+#: in the database equals the one head the revision files define. More than one
+#: head is a failure here, never a choice between them.
+#:
+#: The earlier hand bumps each recorded a reading that the new revisions do not
+#: change ownership or GRANTs on the five evidence tables. That is not left to
+#: a comment: steps 3 and 8 assert the grant matrix at whatever the head is.
+#:
+#: PREVIOUS is different: a specific historical revision, the parent of
+#: 20260917_delivery_traceability, and stays a literal.
+
+
+def _single_head() -> str:
+    """The one head of the Alembic script directory; fails if there is not exactly one."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(os.path.join(REPO, "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(REPO, "alembic"))
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert len(heads) == 1, f"the migration chain must have exactly one head, found {heads}"
+    assert script.get_revision(PREVIOUS) is not None
+    assert heads[0] != PREVIOUS
+    return heads[0]
 
 
 def _sync(url: str) -> str:
@@ -143,6 +157,7 @@ def test_traceability_migration_end_to_end(throwaway_db):
     from sqlalchemy import text
 
     url, eng = throwaway_db
+    HEAD = _single_head()
 
     # 1. empty -> head
     _alembic(url, "upgrade", "head")

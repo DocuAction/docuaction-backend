@@ -137,11 +137,24 @@ async def test_a_rerun_does_not_duplicate_the_conflict(rolled_back_db):
 
 # ── a valid but different value: conflict is the only hold ───────────────────
 
-async def _conflict_only_setup(db, arc):
+async def _conflict_only_setup(db, arc, *, entity_purposes=None):
+    """One delivered row whose only difference from the registry is the NPI.
+
+    The seeded entity carries the SAME purposes as the delivered row unless a
+    test asks otherwise. ``exchange_purposes`` is a material field: if it
+    differed, releasing the hold would also (correctly) write an ordinary
+    delivery update, and the tests below could not tell what the identifier
+    decision itself wrote. The row builder's default purpose changed with
+    BR-NPI-TRTMNT-001; ``seed_entity`` keeps its own default, so the alignment
+    is stated here.
+    """
     rows = make_rows(1, arc=arc)
     rows[0]["NPI"] = NPI_VALID_OTHER
+    assert rows[0]["purposesofuse"] == "T-PYMNT"
+    purposes = ["T-PYMNT"] if entity_purposes is None else entity_purposes
     entity_id = await seed_entity(db, oid=rows[0]["id"], name=rows[0]["name"],
-                                  npi=NPI_REGISTERED, tefcaid=rows[0]["TEFCAID"])
+                                  npi=NPI_REGISTERED, tefcaid=rows[0]["TEFCAID"],
+                                  purposes=purposes)
     intake_id, job = await seed_intake(db, rows)
     await run_quality_and_curation(db, intake_id)
     curated = await curated_by_oid(db, intake_id, rows[0]["id"])
@@ -260,6 +273,62 @@ async def test_confirm_submitted_writes_identifier_version_and_audit(rolled_back
     # Re-promotion compares the submitted value with the NEW active row: equal.
     again = await promote_delivery(db, intake_id, actor=SYN)
     assert again["conflicts_raised"] == 0
+
+
+async def test_releasing_the_hold_applies_a_material_difference_as_one_audited_update(
+        rolled_back_db):
+    """The identifier decision releases the hold; the record is then promoted
+    like any other matched record. If the delivered row differs from the
+    registry in a material field (here the purposes of use), that difference is
+    applied as exactly ONE additional version, reason ``rce_promotion_update``,
+    audited and attributed to the deciding analyst, and the record is accounted
+    UPDATED. The identifier itself is not touched by CONFIRM_EXISTING."""
+    db = rolled_back_db
+    rows, entity_id, intake_id, job, curated, conflict = await _conflict_only_setup(
+        db, "9.99.777.29", entity_purposes=["T-TRTMNT"])
+    before = await _entity_state(db, entity_id)
+    assert before["versions"] == 1
+
+    out = await curation.apply_disposition(
+        db, conflict.id, decision="CONFIRM_EXISTING",
+        reason="Registered NPI confirmed against NPPES; delivered value is a typo.",
+        actor=ANALYST)
+
+    assert out["identifier_decision"]["decision"] == "CONFIRM_EXISTING"
+    assert out["registry_changed"] is False, "reports the identifier leg only"
+    assert out["re_promoted"] is True and out["hold_released"] is True
+
+    versions = await _versions(db, entity_id)
+    assert [v.version_number for v in versions] == [1, 2], "exactly one more version"
+    assert versions[1].change_reason == "rce_promotion_update"
+    entity = await db.get(reg.TefcaRegEntity, entity_id)
+    await db.refresh(entity)
+    assert entity.current_version == 2
+    assert entity.exchange_purposes == {"purposes": ["T-PYMNT"]}
+    after = await _entity_state(db, entity_id)
+    assert after["npi_rows"] == before["npi_rows"] == [(NPI_REGISTERED, "active")],         "the registered identifier is kept"
+
+    audit = (await db.execute(
+        select(reg.TefcaRegAuditLog).where(
+            reg.TefcaRegAuditLog.entity_id == entity_id,
+            reg.TefcaRegAuditLog.action == "entity_updated"))).scalars().all()
+    assert len(audit) == 1 and audit[0].actor_email == ANALYST
+    assert (await db.execute(
+        select(func.count()).select_from(reg.TefcaRegAuditLog).where(
+            reg.TefcaRegAuditLog.entity_id == entity_id,
+            reg.TefcaRegAuditLog.action == "identifier_changed"))).scalar() == 0
+
+    history = await disp.history_for_record(db, curated.source_record_id)
+    assert [(h["sequence"], h["disposition"], h["actor_type"]) for h in history] == [
+        (1, "HELD", "SYSTEM"), (2, "UPDATED", "HUMAN")]
+    current = (await disp.current_for_intake(db, intake_id))[0]
+    assert current["disposition"] == "UPDATED"
+    assert "exchange_purposes" in current["changed_fields"]
+
+    # The update is applied once: a further promotion writes nothing more.
+    again = await promote_delivery(db, intake_id, actor=SYN)
+    assert again["conflicts_raised"] == 0
+    assert len(await _versions(db, entity_id)) == 2
 
 
 async def test_a_decision_without_a_reason_is_refused(rolled_back_db):

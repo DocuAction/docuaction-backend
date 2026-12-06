@@ -144,7 +144,23 @@ def test_worker_takes_a_queued_job_to_succeeded_and_the_report_is_servable(clien
 
     html = client.get(f"{BASE}/{report_id}/html", headers=headers_for("reviewer"))
     assert html.status_code == 200
-    assert "text/html" in html.headers["content-type"]
+    # A generated report is served from its REGISTERED artifact, and on purpose
+    # not as text/html (DEF-2026-10-26-06): the route declares the registered
+    # bytes application/octet-stream, always as a forced download, so that
+    # nothing renders them on this origin and a client can check them against
+    # the registered hash. The declared type and the headers that make it safe
+    # are one contract; they are asserted together.
+    assert html.headers["x-report-source"] == "artifact-registry"
+    assert html.headers["content-type"] == "application/octet-stream"
+    disposition = html.headers["content-disposition"]
+    assert disposition.startswith('attachment; filename="') and disposition.endswith('.html"'), disposition
+    assert html.headers["x-content-type-options"] == "nosniff"
+    assert html.headers["cache-control"] == "no-store, private"
+    assert html.headers["x-artifact-verified"] == "true"
+    # Servable: the body is the report itself, and it is the registered bytes.
+    import hashlib
+    assert html.content.lstrip().lower().startswith(b"<!doctype html")
+    assert html.headers["x-artifact-sha256"] == hashlib.sha256(html.content).hexdigest()
 
 
 def test_a_nonexistent_delivery_is_refused_before_any_job_is_created(client):

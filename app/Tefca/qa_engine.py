@@ -279,7 +279,18 @@ class PlatformReadinessCheck:
             return {"name": "database", "passed": False, "detail": str(e)[:120]}
 
     async def check_api_endpoints(self) -> Dict[str, Any]:
-        base = os.getenv("QA_BASE_URL") or os.getenv("API_PUBLIC_URL") or "https://api-prod.docuaction.io"
+        # No default host (2026-12-06). This probe used to fall back to the
+        # Production API when neither variable was set, so any process that ran
+        # it unconfigured - a CI test job, a developer machine, DEV - sent
+        # requests to Production. Unconfigured now means NO request: the check is
+        # reported as not run (see run()), neither passed nor failed, because
+        # nothing was observed.
+        base = ((os.getenv("QA_BASE_URL") or "").strip()
+                or (os.getenv("API_PUBLIC_URL") or "").strip())
+        if not base:
+            return {"name": "api_endpoints", "not_run": True, "passed": None,
+                    "detail": "not configured: set QA_BASE_URL or API_PUBLIC_URL; no request made"}
+        base = base.rstrip("/")
         # Public endpoints only (QA-059). /api/tefca/dashboard/summary is
         # viewer-gated, so an unauthenticated probe answered 401 forever and
         # the check could never pass. /api/tefca/status is the public
@@ -410,8 +421,18 @@ class PlatformReadinessCheck:
         checks = []
         if db is not None:
             checks.append(await self.check_database(db))
+        # A check that could not run is listed under "not_run" and kept out of
+        # checks / score / ready / failures: every reader of "checks" treats a
+        # falsy "passed" as a failure, and a failure nobody observed would be a
+        # permanent false red.
+        not_run = []
         if not skip_http:
-            checks.append(await self.check_api_endpoints())
+            api = await self.check_api_endpoints()
+            if api.get("not_run"):
+                not_run.append({"name": api["name"], "detail": api["detail"]})
+                logger.warning("platform readiness: api_endpoints not run (%s)", api["detail"])
+            else:
+                checks.append(api)
         checks.append(self.check_auth())
         checks.append(await self.check_scheduler(db))
         checks.append(self.check_required_config())
@@ -419,7 +440,7 @@ class PlatformReadinessCheck:
         passed = sum(1 for c in checks if c["passed"])
         score = round(100.0 * passed / len(checks), 1) if checks else 0.0
         result = {"ready": all(c["passed"] for c in checks), "score": score, "checks": checks,
-                  "checked_at": datetime.utcnow().isoformat()}
+                  "not_run": not_run, "checked_at": datetime.utcnow().isoformat()}
         if db is not None:
             await log_qa_audit(db, gate_name="platform_readiness", gate_type="platform",
                                passed=result["ready"], score=score, threshold=100.0,
