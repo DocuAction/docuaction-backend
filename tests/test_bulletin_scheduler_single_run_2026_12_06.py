@@ -754,3 +754,88 @@ async def test_the_unconfirmed_check_never_raises_when_the_database_is_down(
     live.alerts.clear()
     await scheduler._alert_if_delivery_unconfirmed(live.agency, scheduler.et_date(datetime.now(UTC)))
     assert live.alerts == []
+
+
+# F5 ── cancellation around the lock ──────────────────────────────────────────
+class _HangingConnection:
+    """A real connection whose next statement never returns."""
+
+    def __init__(self, real):
+        self.real = real
+        self.reached = asyncio.Event()
+        self.discarded = False
+
+    async def invalidate(self, *args, **kwargs):
+        self.discarded = True
+        await self.real.invalidate(*args, **kwargs)
+
+    async def execute(self, *_args, **_kwargs):
+        self.reached.set()
+        await asyncio.Event().wait()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+async def _lock_is_free(live, key):
+    conn = await live.store.store.acquire_run_lock(key)
+    await live.store.store.release_run_lock(conn, key)
+    return conn is not None
+
+
+async def test_a_release_cancelled_midway_discards_the_connection_and_re_raises(live):
+    key = scheduler.single_run_key("delivery", live.agency, scheduler.et_date(datetime.now(UTC)))
+    real = await live.store.store.acquire_run_lock(key)
+    hanging = _HangingConnection(real)
+    task = asyncio.ensure_future(live.store.store.release_run_lock(hanging, key))
+    await hanging.reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hanging.discarded, "a connection that may still hold the lock is not pooled"
+    assert await _lock_is_free(live, key)
+
+
+async def test_an_acquire_cancelled_midway_discards_the_connection_and_re_raises(
+        live, monkeypatch):
+    from app.core import database
+
+    key = scheduler.single_run_key("delivery", live.agency, scheduler.et_date(datetime.now(UTC)))
+    real_engine = database.engine
+    made = []
+
+    class _Engine:
+        async def connect(self):
+            made.append(_HangingConnection(await real_engine.connect()))
+            return made[-1]
+
+    monkeypatch.setattr(database, "engine", _Engine())
+    task = asyncio.ensure_future(live.store.store.acquire_run_lock(key))
+    while not made:
+        await asyncio.sleep(0)
+    await made[0].reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert made[0].discarded
+    monkeypatch.setattr(database, "engine", real_engine)
+    assert await _lock_is_free(live, key)
+
+
+async def test_a_scheduled_run_cancelled_midway_releases_the_lock(live, monkeypatch):
+    key = scheduler.single_run_key("delivery", live.agency, scheduler.et_date(datetime.now(UTC)))
+    started = asyncio.Event()
+
+    async def _hangs(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(live.engine, "run_daily_cycle", _hangs)
+    task = asyncio.ensure_future(scheduler._job_weekday())
+    await started.wait()
+    assert not await _lock_is_free(live, key)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await _lock_is_free(live, key)
+    assert live.sends() == 0 and live.alerts == []

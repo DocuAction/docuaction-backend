@@ -846,39 +846,50 @@ async def acquire_run_lock(key: int):
             return conn
         await conn.close()
         return None
-    except Exception as e:
+    except BaseException as e:
+        # BaseException, not Exception: a task cancelled while it waits here
+        # (CancelledError) must not leave a connection that may hold the lock in
+        # the pool. Returning a connection to the pool does not drop a session
+        # lock; discarding the connection does.
         if conn is not None:
             try:
                 await conn.invalidate()
-            except Exception:
+            except BaseException:
                 pass
-        raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+        if isinstance(e, Exception):
+            raise StoreUnavailable(f"{type(e).__name__}: {e}") from e
+        raise
 
 
 async def release_run_lock(conn, key: int) -> None:
-    """Release on the SAME connection that acquired it. Never raises.
+    """Release on the SAME connection that acquired it.
 
-    If the unlock cannot be confirmed the connection is discarded, not returned
-    to the pool: closing it is what makes PostgreSQL drop the lock.
+    Never raises an ordinary error. If the unlock cannot be confirmed the
+    connection is discarded, not returned to the pool: closing it is what makes
+    PostgreSQL drop the lock. A cancellation (or any other BaseException) while
+    unlocking discards the connection the same way and is then re-raised.
     """
     if conn is None:
         return
+    confirmed = False
     try:
         released = (await conn.execute(
             text("SELECT pg_advisory_unlock(CAST(:k AS bigint))"), {"k": key})).scalar()
         await conn.commit()
-        if not released:
-            await conn.invalidate()
+        confirmed = bool(released)
     except Exception as e:
         logger.warning(f"run lock release failed; discarding the connection: {e}")
-        try:
-            await conn.invalidate()
-        except Exception:
-            pass
     finally:
+        # Runs for a normal return, an error and a cancellation alike. Only a
+        # confirmed unlock lets the connection go back to the pool.
+        if not confirmed:
+            try:
+                await conn.invalidate()
+            except BaseException:
+                pass
         try:
             await conn.close()
-        except Exception:
+        except BaseException:
             pass
 
 
