@@ -31,10 +31,15 @@ and the rest of the app is unaffected):
 
 LOCKOUT RISK (explicit, not yet retired): enforcement means every SSO sign-in
 depends on the tenant's published signing keys passing jwt_codec's key rules (RSA,
->= 2048 bits, signature use, no private members). The live tenant JWKS has never
-been checked against those rules. Before this code reaches an environment, an
-operator must save the tenant JWKS and run scripts/entra_jwks_key_check.py on
-it; a FAIL there means SSO users would be locked out. There is no configuration
+>= 2048 bits, `use` absent or sig, `alg` absent or RS256, no private members). The
+live tenant JWKS has never been checked against those rules. Before this code
+reaches an environment, an operator must save the tenant JWKS and run
+scripts/entra_jwks_key_check.py on it; a FAIL there means SSO users would be
+locked out. That check covers the keys ONLY. Enforcement also depends on real
+tokens carrying an acceptable iss, aud, exp/nbf, tid, nonce and sub, and on the
+JWKS endpoint being reachable at sign-in when no key is cached; none of that has
+been observed against the live tenant. The first proof is a real SSO sign-in on
+DEV, with the revision to roll back to named beforehand. There is no configuration
 switch back: rollback is reactivating the previous revision. Accounts created by
 SSO have no usable password, so only accounts with a real password can still
 sign in during such an outage.
