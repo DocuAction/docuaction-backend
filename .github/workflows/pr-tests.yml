@@ -454,6 +454,13 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARD_TOTAL: '6'
       PYTHONPATH: scripts/ci
+      # The QA readiness probe (app/Tefca/qa_engine.py) calls QA_BASE_URL, and
+      # defaults to the PRODUCTION API when it is unset. Point it at a closed
+      # loopback port: the probe reports "api_endpoints not passed", as it would
+      # for any unreachable deployment. pytest_outbound_recorder additionally
+      # refuses every *.docuaction.io / Azure-hosted name.
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
       OUTBOUND_RECORD_FILE: outbound-attempts-${{ matrix.shard }}.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -528,8 +535,8 @@ jobs:
         run: |
           if [ -s "$OUTBOUND_RECORD_FILE" ]; then
             echo "::warning::$(wc -l < "$OUTBOUND_RECORD_FILE") outbound attempt(s) to a non-loopback address were recorded in this shard"
-            cut -f2-4 "$OUTBOUND_RECORD_FILE" | sort | uniq -c | sort -rn | head -50
-            echo "--- by test (first 100)"; head -100 "$OUTBOUND_RECORD_FILE"
+            echo "--- host names resolved (count)"; awk -F'	' '$2=="resolve" || $2=="BLOCKED" {print $2, $3}' "$OUTBOUND_RECORD_FILE" | sort | uniq -c | sort -rn | head -40
+            if grep -q "BLOCKED" "$OUTBOUND_RECORD_FILE"; then echo "::warning::a test tried to reach a project environment host and was refused"; grep "BLOCKED" "$OUTBOUND_RECORD_FILE" | head -20; fi
           else
             echo "no outbound attempt to a non-loopback address was recorded"
           fi

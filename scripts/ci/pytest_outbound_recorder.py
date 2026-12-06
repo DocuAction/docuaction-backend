@@ -1,4 +1,5 @@
-"""pytest plugin: RECORD every attempt to reach a non-loopback address. Blocks nothing.
+"""pytest plugin: RECORD every attempt to reach a non-loopback address; REFUSE the
+project's own deployed environments.
 
 Loaded only by the db-full-suite job (`-p pytest_outbound_recorder` with scripts/ci on
 PYTHONPATH). Once the whole suite runs against a real database, code paths that used to
@@ -10,7 +11,13 @@ not loopback to OUTBOUND_RECORD_FILE:
 
     <test node id> \t <kind> \t <host> \t <port>
 
-It never raises and never changes the result of the call it observes.
+It never changes the result of a call it merely observes. ONE class of target is
+refused outright (name resolution fails with socket.gaierror, recorded as "BLOCKED"):
+host names under OUTBOUND_BLOCK_SUFFIXES - the project's own deployed environments. A CI
+test job must never reach DEV or Production, whatever a default in application code
+says: run 47615120308 recorded tests/test_rbac_roles.py::test_qalead_can_access_qa_endpoints
+resolving and connecting to api-prod.docuaction.io:443 through the QA readiness probe,
+whose base URL defaults to Production when QA_BASE_URL is unset.
 """
 from __future__ import annotations
 
@@ -20,6 +27,17 @@ import socket
 
 _PATH = os.environ.get("OUTBOUND_RECORD_FILE", "outbound-attempts.tsv")
 _LOCAL_NAMES = {"localhost", "postgres", "testserver", "test", ""}
+_BLOCK_SUFFIXES = tuple(s.strip().lower() for s in os.environ.get(
+    "OUTBOUND_BLOCK_SUFFIXES",
+    "docuaction.io,azurewebsites.net,database.azure.com,azurecontainerapps.io,azurestaticapps.net",
+).split(",") if s.strip())
+
+
+def _blocked(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    name = str(host or "").lower().rstrip(".")
+    return any(name == s or name.endswith("." + s) for s in _BLOCK_SUFFIXES)
 _current = {"nodeid": "(outside a test)"}
 _seen: set = set()
 
@@ -59,6 +77,9 @@ _real_connect_ex = socket.socket.connect_ex
 
 
 def _getaddrinfo(host, port, *args, **kwargs):
+    if _blocked(host):
+        _record("BLOCKED", host, port)
+        raise socket.gaierror(socket.EAI_NONAME, "refused by pytest_outbound_recorder: project environment host")
     _record("resolve", host, port)
     return _real_getaddrinfo(host, port, *args, **kwargs)
 
