@@ -272,7 +272,11 @@ async def _register_with_receipt(db, monkeypatch, raw, received_date, *, preserv
         request=request, response=Response(), file=_ReceiptUpload(raw),
         delivery_period=label or f"{SYN}-RECEIPT", source="ONC/RCE",
         received_date=received_date, government_reference=None, notes=None,
-        delimiter="pipe", db=db, user=user)
+        delimiter="pipe",
+        # Integration (release candidate 2026-12-06): the route also takes the
+        # two snapshot-date form fields. Called directly (no FastAPI in
+        # between) they must be passed, or their Form(...) defaults arrive.
+        snapshot_date=None, snapshot_date_basis=None, db=db, user=user)
 
 
 async def _receipt_audit_rows(db, job_id):
