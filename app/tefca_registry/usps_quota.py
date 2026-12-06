@@ -58,10 +58,6 @@ def _env_float(name: str, default: float, *, maximum: Optional[float] = None,
     return min(value, maximum) if maximum is not None else value
 
 
-def shared_quota_enabled() -> bool:
-    return os.getenv(SHARED_QUOTA_ENV, "").strip().lower() in ("1", "true", "yes", "on")
-
-
 #: The longest a server-imposed block is kept, whatever `Retry-After` said. One
 #: absurd header must not stop calls for good. USPS_RETRY_AFTER_BLOCK_MAX_S,
 #: default one hour, never more than a day.
