@@ -200,33 +200,71 @@ def client() -> TestClient:
     return TestClient(app, raise_server_exceptions=False)
 
 
+#: The self-registered account the `auth_headers` fixture signs in as.
+AUTH_FIXTURE_EMAIL = "test@test.local"
+AUTH_FIXTURE_PASSWORD = "TestPassword123!"
+
+
 @pytest.fixture
 def auth_headers(client, db_required):
-    """A bearer header for a test user, or {} if the account could not be created.
+    """A bearer header for an ordinary, approved, self-registered account.
 
-    Signup and login both require a database, hence db_required. Tests using this
-    fixture assert on authorization behaviour, so an empty dict would make them
-    silently test the unauthenticated path instead - they check for a token.
+    Self-registration does not produce an account that can sign in: signup
+    creates it pending (inactive, role `pending`), and it can sign in only
+    after an administrator approves it. This fixture therefore follows the
+    product's own path, over HTTP, and changes nothing in the application:
+
+      1. `POST /api/auth/signup` (public) creates the pending account;
+      2. `GET /api/admin/users/pending` and `POST /api/admin/users/{id}/approve`
+         are called as an administrator, with an empty approval body, so the
+         account receives the DEFAULT role and module grant an approval gives
+         (tests using this fixture are about what a default account may do);
+      3. `POST /api/auth/login` with the account's own password returns the
+         token the tests use.
+
+    The administrator is an active admin row inserted by the same helper the
+    other database tests use (`support_delivery_api.headers_for`). The account
+    persists in the test database, so later calls sign straight in.
+
+    With a database present this fixture FAILS rather than returning nothing:
+    an empty header would make every test using it skip or, worse, test the
+    unauthenticated path while appearing to test authorization.
     """
-    signup = client.post(
-        "/api/auth/signup",
-        json={
-            "email": "test@test.local",
-            "password": "TestPassword123!",
-            "full_name": "Test User",
-            "company": "Test Corp",
-        },
-    )
-    if signup.status_code not in (200, 201, 409, 400):
-        return {}
-    login = client.post(
-        "/api/auth/login",
-        json={"email": "test@test.local", "password": "TestPassword123!"},
-    )
+    credentials = {"email": AUTH_FIXTURE_EMAIL, "password": AUTH_FIXTURE_PASSWORD}
+
+    login = client.post("/api/auth/login", json=credentials)
     if login.status_code != 200:
-        return {}
+        signup = client.post(
+            "/api/auth/signup",
+            json={**credentials, "full_name": "Test User", "company": "Test Corp"},
+        )
+        # 201: created pending. 400: already registered by an earlier test
+        # (still pending if its approval did not complete).
+        assert signup.status_code in (201, 400), (
+            f"signup for the fixture account answered {signup.status_code}: {signup.text[:300]}")
+
+        from support_delivery_api import headers_for
+
+        admin = headers_for("admin")
+        pending = client.get("/api/admin/users/pending", headers=admin)
+        assert pending.status_code == 200, (
+            f"the administrator's pending-user queue answered {pending.status_code}: "
+            f"{pending.text[:300]}")
+        mine = [u for u in pending.json() if u["email"] == AUTH_FIXTURE_EMAIL]
+        assert len(mine) == 1, (
+            f"the fixture account cannot sign in ({login.status_code}: {login.text[:200]}) "
+            f"and is not in the pending queue; signup answered {signup.status_code}")
+        approved = client.post(f"/api/admin/users/{mine[0]['id']}/approve", headers=admin, json={})
+        assert approved.status_code == 200, (
+            f"approval answered {approved.status_code}: {approved.text[:300]}")
+        assert approved.json()["is_active"] is True and approved.json()["status"] == "active"
+
+        login = client.post("/api/auth/login", json=credentials)
+    assert login.status_code == 200, (
+        f"the approved fixture account could not sign in: {login.status_code} {login.text[:300]}")
     token = login.json().get("access_token", "")
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    assert token, "login answered 200 without an access token"
+    return {"Authorization": f"Bearer {token}"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
