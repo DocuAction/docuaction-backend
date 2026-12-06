@@ -3,27 +3,6 @@
   "pip_audit": [],
   "bandit": [
     {
-      "id": "BEX-B608-07",
-      "rule": "B608",
-      "path": "app/tefca_registry/rce/delivery_jobs.py",
-      "occurrences": 1,
-      "findings_covered": 1,
-      "justification": "The statement embeds a digit-arithmetic expression generated at import time by _luhn_sum_sql from the literal column alias 'v' and integer powers of ten. No request or data value takes part in the text; intake ids are bound parameters.",
-      "compensating_controls": "Every runtime value in these statements reaches the database as a bound parameter. The Security Scan validates this entry against the inline markers on every run: a new, bare or uncited marker, a changed marker count or an expired entry fails the job. Each marked statement is bound to a SHA-256 fingerprint of its source and of every same-file definition it interpolates; any change fails the scan until the statement is re-read and re-approved. The executed text of each statement is also pinned by tests/test_excepted_sql_text_pins_2026_12_06.py.",
-      "owner": "CEO / to be assigned",
-      "approval_status": "pending owner review",
-      "recorded_on": "2026-12-06",
-      "expires": "2027-03-01",
-      "sites": [
-        {
-          "symbol": "_NPI_INVALID_COUNTS_SQL",
-          "fingerprint": "9a263fb72e6bfb6836c537140216fec69354b64caefd8fb5e093b606741338af"
-        }
-      ],
-      "approved_by": "",
-      "approved_on": ""
-    },
-    {
       "id": "BEX-B608-14",
       "rule": "B608",
       "path": "app/tefca_registry/rce/verification_coverage.py",
