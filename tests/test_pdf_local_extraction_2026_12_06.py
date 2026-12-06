@@ -105,6 +105,12 @@ def ocr_off(monkeypatch):
 
 
 @pytest.fixture
+def cp1252_on(monkeypatch):
+    """Windows-1252 reading is off by default; tests of that reading turn it on."""
+    monkeypatch.setattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True, raising=False)
+
+
+@pytest.fixture
 def ocr_on(monkeypatch):
     monkeypatch.setattr(settings, "DOCUMENT_EXTERNAL_OCR_ENABLED", True, raising=False)
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "not-a-real-key", raising=False)
@@ -819,11 +825,12 @@ CP1252_SAMPLES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(CP1252_SAMPLES))
 def test_windows_1252_text_is_read_and_the_decoding_is_recorded(tmp_path, caplog, name):
     from app.core.config import Settings
 
-    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False   # on here by fixture
     text = CP1252_SAMPLES[name]
     data = text.encode("cp1252")
     with pytest.raises(UnicodeDecodeError):
@@ -845,6 +852,7 @@ def test_utf8_text_reports_utf8(tmp_path):
     assert pdf_text.decode_text_detailed("caf\u00e9".encode("utf-16"))[1] == "utf-16"
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_windows_1252_csv_is_read(tmp_path):
     rows = "Rapport des co\u00fbts\nnom;pr\u00e9nom;montant\nLef\u00e8vre;Zo\u00e9;12,50\u00a0\u20ac\nM\u00fcller;J\u00fcrgen;7\u00a0\u20ac\nTotal;;19,50\u00a0\u20ac\n"
     f = tmp_path / "export.csv"
@@ -885,12 +893,13 @@ CP1252_NEGATIVES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(CP1252_NEGATIVES))
 @pytest.mark.parametrize("declared", ["txt", "csv"])
 def test_binary_shaped_content_is_still_refused_with_windows_1252_reading_on(tmp_path, provider, name, declared):
     from app.core.config import Settings
 
-    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is True
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False   # on here by fixture
     assert pdf_text._legacy_text_enabled() is True
     blob = CP1252_NEGATIVES[name]
     assert b"\x00" not in blob
@@ -904,6 +913,36 @@ def test_binary_shaped_content_is_still_refused_with_windows_1252_reading_on(tmp
     assert provider == []
 
 
+@pytest.mark.parametrize("name", sorted(CP1252_SAMPLES))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_windows_1252_reading_is_off_by_default_and_such_a_file_is_refused(tmp_path, provider, name, declared):
+    """Prepared, not enabled: with no setting changed, only UTF-8 and UTF-16
+    are read and a Windows-1252 file gets the typed "unsupported_content"."""
+    from app.core.config import Settings
+
+    assert Settings.model_fields["TEXT_LEGACY_CP1252_ENABLED"].default is False
+    assert settings.TEXT_LEGACY_CP1252_ENABLED is False
+    assert pdf_text._legacy_text_enabled() is False
+    data = CP1252_SAMPLES[name].encode("cp1252")
+    f = tmp_path / f"legacy.{declared}"
+    f.write_bytes(data)
+    refused = _refused(f, declared)
+    assert refused.status is PdfStatus.UNSUPPORTED_CONTENT
+    assert refused.code == "DOCUMENT_UNSUPPORTED_CONTENT" and refused.http_status == 422
+    assert document_processor.extract_text(str(f))["text"] == ""
+    assert ai_engine._try_extract_text(str(f)) == ""
+    with pytest.raises(DocumentExtractionError) as exc:
+        doc_extract.extract_text(data, f"legacy.{declared}")
+    assert exc.value.status is PdfStatus.UNSUPPORTED_CONTENT
+    # UTF-8 of the same text is read as before.
+    g = tmp_path / f"utf8.{declared}"
+    g.write_bytes(CP1252_SAMPLES[name].encode("utf-8"))
+    as_utf8 = _run(document_extractor.extract_text(str(g), declared))
+    assert as_utf8 == CP1252_SAMPLES[name] if declared == "txt" else CP1252_SAMPLES[name].split()[0] in as_utf8
+    assert provider == []
+
+
+@pytest.mark.usefixtures("cp1252_on")
 def test_windows_1252_kill_switch(tmp_path, monkeypatch):
     text = CP1252_SAMPLES["french"]
     f = tmp_path / "legacy.txt"
@@ -1769,6 +1808,7 @@ def test_text_and_csv_reads_do_not_block_the_event_loop(tmp_path, monkeypatch, d
     assert ticks >= 10                                            # the loop kept serving during the 0.6 s read
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_large_legacy_text_read_leaves_the_loop_responsive(tmp_path):
     """A real multi-megabyte Windows-1252 file: the per-byte checks run in a
     worker thread, so the loop is never held for the length of the read."""
@@ -2136,6 +2176,7 @@ GENUINE_CP1252_EDGE_CASES = {
 }
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(MIXED_OR_DAMAGED_UTF8))
 @pytest.mark.parametrize("declared", ["txt", "csv"])
 def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, declared):
@@ -2149,12 +2190,14 @@ def test_mixed_or_damaged_utf8_is_not_read_as_windows_1252(tmp_path, name, decla
         doc_extract.extract_text(data, f"mixed.{declared}")
 
 
+@pytest.mark.usefixtures("cp1252_on")
 @pytest.mark.parametrize("name", sorted(GENUINE_CP1252_EDGE_CASES))
 def test_genuine_windows_1252_that_resembles_utf8_is_still_read(name):
     text = GENUINE_CP1252_EDGE_CASES[name]
     assert pdf_text.decode_text_detailed(text.encode("cp1252")) == (text, "cp1252")
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is_not_the_rule():
     """Every accented Windows-1252 letter from 0xC2 to 0xF4 is also a UTF-8
     lead byte, and in real text it is followed by ASCII. "A lead byte followed
@@ -2170,6 +2213,7 @@ def test_the_six_accepted_samples_are_still_accepted_and_why_a_lone_lead_byte_is
     assert refused_by_literal_rule == len(CP1252_SAMPLES) == 6
 
 
+@pytest.mark.usefixtures("cp1252_on")
 def test_known_limit_a_cut_off_character_at_the_start_of_a_word_cannot_be_told_from_real_text():
     """0xC3 followed by ASCII at the start of a word is, byte for byte, the
     Portuguese capital A-tilde. It is read; this test records that on purpose."""

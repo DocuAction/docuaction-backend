@@ -606,11 +606,11 @@ def read_text_strict(path: Union[str, os.PathLike], *, as_csv: bool = False) -> 
 
 
 def _legacy_text_enabled() -> bool:
-    """Kill switch for Windows-1252 reading: on unless set to exactly False.
-    If settings cannot be read it is off (UTF-8 / UTF-16 only)."""
+    """Windows-1252 reading is on only when the setting is exactly True.
+    Off by default, and off if settings cannot be read (UTF-8 / UTF-16 only)."""
     try:
         from app.core.config import settings
-        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", True) is True
+        return getattr(settings, "TEXT_LEGACY_CP1252_ENABLED", False) is True
     except Exception:  # noqa: BLE001
         return False
 
