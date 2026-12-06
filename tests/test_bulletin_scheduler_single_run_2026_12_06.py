@@ -839,3 +839,29 @@ async def test_a_scheduled_run_cancelled_midway_releases_the_lock(live, monkeypa
         await task
     assert await _lock_is_free(live, key)
     assert live.sends() == 0 and live.alerts == []
+
+
+# F6 ── the preview sends nothing, and its alert says so ──────────────────────
+async def test_a_preview_without_its_lock_runs_and_its_alert_promises_no_second_copy(
+        live, monkeypatch):
+    async def _broken(*_args, **_kwargs):
+        raise ConnectionError("synthetic: database unreachable")
+
+    monkeypatch.setattr(scheduler, "_try_lock", _broken)
+    await scheduler._job_preview()
+    assert live.sends() == 0 and len(await live.briefings()) == 1
+    assert len(live.alerts) == 1
+    subject, body, key = live.alerts[0]
+    assert key == f"single-run:unguarded-preview:{live.agency}" and "preview" in subject
+    assert "sends no e-mail" in body and "second copy" not in body
+
+
+async def test_a_delivery_without_its_lock_still_warns_of_a_possible_second_copy(
+        live, monkeypatch):
+    async def _broken(*_args, **_kwargs):
+        raise ConnectionError("synthetic: database unreachable")
+
+    monkeypatch.setattr(scheduler, "_try_lock", _broken)
+    await scheduler._job_weekday()
+    assert live.sends() == 1
+    assert any("second copy may have been sent" in body for _s, body, _k in live.alerts)

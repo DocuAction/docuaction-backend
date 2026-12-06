@@ -181,7 +181,8 @@ async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
         if catch_up:
             await _guard_alert(agency_id, label, today, catch_up=True, detail=f"lock: {e}")
             return {"agency_id": agency_id, "status": "skipped_guard_unavailable"}
-        await _guard_alert(agency_id, label, today, catch_up=False, detail=f"lock: {e}")
+        await _guard_alert(agency_id, label, today, catch_up=False, detail=f"lock: {e}",
+                           sends=auto_deliver)
 
     try:
         if auto_deliver:
