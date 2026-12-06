@@ -180,6 +180,21 @@ async def get_document_outputs(
     }
 
 
+#: Automatic processing of a whole document is NOT available in this release.
+#: While this is False the route below reads nothing, calls no model, saves
+#: nothing and answers 409 AUTO_PROCESS_NOT_AVAILABLE. It is a constant in
+#: code on purpose (not an environment setting): turning it on makes the route
+#: send document text to the AI provider, once per missing output type, and
+#: that is a release decision for the owner, made by a reviewed code change.
+AUTO_PROCESS_AVAILABLE = False
+
+AUTO_PROCESS_NOT_AVAILABLE_CODE = "AUTO_PROCESS_NOT_AVAILABLE"
+AUTO_PROCESS_NOT_AVAILABLE_MESSAGE = (
+    "Automatic processing is not available in this release. "
+    "Generate each output from the document instead."
+)
+
+
 @router.post("/api/intelligence/auto-process/{document_id}")
 async def auto_process_document(
     document_id: str,
@@ -189,6 +204,10 @@ async def auto_process_document(
     """
     Auto-generate ALL 5 output types for a document.
     Skips any output type that already exists (no reprocessing).
+
+    Not available in this release (see AUTO_PROCESS_AVAILABLE): the caller's
+    own document gets a 409 with a fixed code and message; any other id gets
+    the same 404 as before. Nothing is read, sent or saved.
     """
     from app.models.database import Output, Document
     from app.services.ai_engine import process_document
@@ -201,6 +220,20 @@ async def auto_process_document(
     doc = doc_result.scalar_one_or_none()
     if not doc:
         raise HTTPException(404, "Document not found")
+
+    if AUTO_PROCESS_AVAILABLE is not True:
+        from app.core.error_handler import create_error_response
+        return create_error_response(
+            status_code=409,
+            error=AUTO_PROCESS_NOT_AVAILABLE_MESSAGE,
+            code=AUTO_PROCESS_NOT_AVAILABLE_CODE,
+            extra={
+                "document_id": document_id,
+                "status": "not_available",
+                "generated": [],
+                "all_complete": False,
+            },
+        )
 
     # Check existing outputs
     existing = await db.execute(

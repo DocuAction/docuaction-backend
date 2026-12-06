@@ -158,6 +158,9 @@ def engine_calls(monkeypatch):
     from app.api import validation_routes
     from app.services import ai_engine, document_extractor
     monkeypatch.setattr(document_extractor, "extract_text", _synthetic_text)
+    # The route is not available in this release; these tests hold its owner
+    # scope for when it is, so they turn it on for themselves.
+    monkeypatch.setattr(intel, "AUTO_PROCESS_AVAILABLE", True)
     monkeypatch.setattr(ai_engine, "process_document", _fake_engine)
     monkeypatch.setattr(validation_routes, "auto_queue_output", _no_queue)
     return calls

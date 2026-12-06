@@ -1,8 +1,13 @@
-"""POST /api/intelligence/auto-process/{document_id} gives the engine text.
+"""POST /api/intelligence/auto-process/{document_id}.
 
-The engine's entry point takes the document's text. The route must read the
-text from the caller's own document and pass that, must not save the engine's
-error result as an output, and must not report such a run as complete.
+In this release the route is not available: for the caller's own document it
+answers 409 with a fixed code, reads nothing, calls no model and saves
+nothing. The first group of tests holds that.
+
+The second group holds the behaviour the route has once it is made available
+by a code change (`AUTO_PROCESS_AVAILABLE = True`): the engine is given the
+document's text, an engine error result is never saved as an output, and such
+a run is never reported as complete.
 
 The route function is called directly with an in-memory session; the text
 reader and the engine are replaced, so no file, database, or model is used.
@@ -85,7 +90,7 @@ def _doc(user):
 
 
 @pytest.fixture
-def wired(monkeypatch):
+def recorded(monkeypatch):
     """Replace the reader, the plan check and the engine; record every call."""
     seen = types.SimpleNamespace(engine=[], reader=[], plan=[], text=TEXT, results={}, reader_error=None)
 
@@ -115,6 +120,133 @@ def wired(monkeypatch):
     from app.api import validation_routes
     monkeypatch.setattr(validation_routes, "auto_queue_output", _no_queue, raising=False)
     return seen
+
+
+@pytest.fixture
+def wired(recorded, monkeypatch):
+    """The recorded replacements, with the route made available."""
+    monkeypatch.setattr(intel, "AUTO_PROCESS_AVAILABLE", True)
+    return recorded
+
+
+# ── this release: not available ──────────────────────────────────────────────
+
+def test_the_route_is_off_in_code_and_no_setting_turns_it_on():
+    import inspect
+
+    assert intel.AUTO_PROCESS_AVAILABLE is False
+    lines = inspect.getsource(intel).splitlines()
+    assert [line for line in lines if line.startswith("AUTO_PROCESS_AVAILABLE")] ==         ["AUTO_PROCESS_AVAILABLE = False"]
+    assigned = [line for line in lines if "AUTO_PROCESS_AVAILABLE =" in line.replace("==", "")]
+    assert assigned == ["AUTO_PROCESS_AVAILABLE = False"], "the value is set in one place only"
+    reads_settings = [line for line in lines
+                      if "AUTO_PROCESS" in line and ("environ" in line or "getenv" in line or "settings." in line)]
+    assert reads_settings == []
+
+
+async def test_not_available_answer_for_the_callers_own_document(recorded):
+    user = _user()
+    doc = _doc(user)
+    db = _Session(doc)
+
+    response = await intel.auto_process_document(str(doc.id), db, user)
+
+    assert response.status_code == 409
+    body = json.loads(response.body)
+    assert body["code"] == "AUTO_PROCESS_NOT_AVAILABLE"
+    assert body["error"] == intel.AUTO_PROCESS_NOT_AVAILABLE_MESSAGE
+    assert body["status"] == "not_available"
+    assert body["generated"] == [] and body["all_complete"] is False
+    assert body["document_id"] == str(doc.id)
+    assert body["request_id"]
+    assert "complete" not in (body["status"], body.get("message"))
+
+
+async def test_not_available_makes_no_provider_call_and_saves_nothing(recorded):
+    user = _user()
+    doc = _doc(user)
+    db = _Session(doc)
+
+    await intel.auto_process_document(str(doc.id), db, user)
+
+    assert recorded.engine == [], "the engine was called"
+    assert recorded.reader == [], "the document was read"
+    assert recorded.plan == []
+    assert db.added == [] and db.commits == 0
+    assert db.queries == 1, "only the ownership lookup runs"
+    assert doc.status == "uploaded"
+
+
+async def test_not_available_never_reaches_the_model_through_the_real_engine(monkeypatch):
+    """Nothing is replaced except the last step before the provider and the
+    reader: if either is reached the test fails."""
+    reached = []
+
+    async def _model(*args, **kwargs):
+        reached.append("model")
+        raise AssertionError("the provider call was reached")
+
+    async def _extract_text(*args, **kwargs):
+        reached.append("reader")
+        return TEXT
+
+    monkeypatch.setattr(ai_engine, "_call_model", _model)
+    monkeypatch.setattr(document_extractor, "extract_text", _extract_text)
+    user = _user()
+    doc = _doc(user)
+    db = _Session(doc)
+
+    response = await intel.auto_process_document(str(doc.id), db, user)
+
+    assert response.status_code == 409
+    assert reached == []
+    assert db.outputs == [] and db.commits == 0 and doc.status == "uploaded"
+
+
+async def test_not_available_still_hides_documents_of_other_users(recorded):
+    user = _user()
+    db = _Session(None)
+
+    with pytest.raises(HTTPException) as refused:
+        await intel.auto_process_document(str(uuid.uuid4()), db, user)
+
+    assert refused.value.status_code == 404
+    assert refused.value.detail == "Document not found"
+    assert recorded.engine == [] and recorded.reader == []
+
+
+def test_not_available_over_http_keeps_its_code_and_message(client):
+    """Through routing, the real dependencies and the error handlers."""
+    from app.core.database import get_db
+    from app.core.security import get_current_user
+    from app.main import app
+
+    user = _user()
+    doc = _doc(user)
+    db = _Session(doc)
+
+    async def _fake_db():
+        yield db
+
+    async def _fake_user():
+        return user
+
+    app.dependency_overrides[get_db] = _fake_db
+    app.dependency_overrides[get_current_user] = _fake_user
+    try:
+        response = client.post(f"/api/intelligence/auto-process/{doc.id}")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "AUTO_PROCESS_NOT_AVAILABLE"
+    assert body["status"] == "not_available"
+    assert db.added == [] and db.commits == 0
+
+
+# ── once made available by a code change ─────────────────────────────────────
 
 
 async def test_the_engine_receives_the_document_text(wired):
@@ -192,6 +324,7 @@ async def test_the_real_engine_is_never_handed_anything_but_text(monkeypatch, wi
     call replaced: the text reaches the model prompt, and no output holds the
     engine's error result."""
     monkeypatch.undo()
+    monkeypatch.setattr(intel, "AUTO_PROCESS_AVAILABLE", True)
     prompts = []
 
     async def _extract_text(file_path, file_type=None, **kwargs):
