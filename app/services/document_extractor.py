@@ -15,6 +15,8 @@ from app.services.pdf_text import (
     external_ocr_enabled,
     extract_pdf_text,
     is_pdf_file,
+    looks_like_pdf_source,
+    read_text_strict,
 )
 
 logger = logging.getLogger("docuaction.extractor")
@@ -23,16 +25,28 @@ logger = logging.getLogger("docuaction.extractor")
 OCR_MODEL = "claude-sonnet-4-20250514"
 
 
-def extraction_http_exception(exc: DocumentExtractionError):
-    """The HTTPException a route raises for a DocumentExtractionError.
+def extraction_error_response(exc: DocumentExtractionError, document_id=None):
+    """The response a route returns for a DocumentExtractionError.
 
-    The body carries the fixed user message and a machine code
-    (DOCUMENT_ENCRYPTED, DOCUMENT_NO_EXTRACTABLE_TEXT, ...); the application's
-    error handler renders it as {"error", "code", "request_id"}.
+    Standard error body: {"error": <fixed user message>, "code": DOCUMENT_...,
+    "request_id"}. Built here rather than raised, because the application's
+    handler replaces every 5xx body with a generic one and the two retryable
+    outcomes (reader busy, reader unavailable) are 503s that must keep their
+    own message, code and Retry-After. A retryable answer also carries
+    `retry_after_seconds` in the body (a browser client on another origin
+    cannot read the header) and, when the caller has one, the `document_id`
+    to retry with.
     """
-    from fastapi import HTTPException
+    from app.core.error_handler import create_error_response
 
-    return HTTPException(status_code=exc.http_status, detail={"error": exc.user_message, "code": exc.code})
+    headers, extra = None, None
+    if exc.retry_after:
+        headers = {"Retry-After": str(exc.retry_after)}
+        extra = {"retry_after_seconds": exc.retry_after}
+        if document_id is not None:
+            extra["document_id"] = str(document_id)
+        logger.warning(f"Document reader not available: {exc.code} (http {exc.http_status})")
+    return create_error_response(exc.http_status, exc.user_message, exc.code, extra=extra, headers=headers)
 
 
 def make_transfer_audit(db, user, doc):
@@ -111,19 +125,24 @@ async def extract_text(file_path: str, file_type: str = None, *, transfer_audit=
     try:
         if file_type == "pdf":
             return await _read_pdf(path, transfer_audit)
-        elif file_type == "txt":
-            return _read_txt(path)
-        elif file_type == "csv":
-            return _read_csv(path)
-        elif file_type in ("docx", "doc"):
-            return _read_docx(path)
-        elif file_type in ("xlsx", "xls"):
-            return _read_xlsx(path)
         elif file_type in ("png", "jpg", "jpeg", "tiff", "bmp"):
             return await _read_image(path, file_type, transfer_audit)
+        elif file_type == "txt":
+            text = _read_txt(path)
+        elif file_type == "csv":
+            text = _read_csv(path)
+        elif file_type in ("docx", "doc"):
+            text = _read_docx(path)
+        elif file_type in ("xlsx", "xls"):
+            text = _read_xlsx(path)
         else:
             # Not a type this service reads. It is never decoded as text.
             raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+        # Last check before any caller sees it: whatever reader produced this,
+        # file syntax is not document text and goes no further.
+        if looks_like_pdf_source(text):
+            raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+        return text
     except DocumentExtractionError as e:
         logger.info("Text extraction outcome for %s: %s", path.name, e.status.value)
         raise
@@ -230,31 +249,21 @@ async def _ocr_with_claude_vision(image_data: bytes, media_type: str, source_nam
 # ═══════════════════════════════════════════════════════
 
 def _read_txt(path: Path) -> str:
-    """Read plain text files. Binary content is refused, never decoded."""
-    data = path.read_bytes()
-    is_utf16 = data[:2] in (b"\xff\xfe", b"\xfe\xff")
-    if b"%PDF-" in data[:1024] or (b"\x00" in data[:65536] and not is_utf16):
-        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
-    encodings = ["utf-8", "utf-16", "cp1252", "latin-1"] if not is_utf16 else ["utf-16"]
-    for enc in encodings:
-        try:
-            text = data.decode(enc)
-            logger.info(f"TXT: {len(text.split())} words extracted")
-            return text
-        except (UnicodeDecodeError, UnicodeError):
-            continue
-    raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+    """Read a plain text file. The whole file is checked and decoded strictly
+    (see pdf_text.decode_text_strict); content that is not text is refused."""
+    text = read_text_strict(path)
+    logger.info(f"TXT: {len(text.split())} words extracted")
+    return text
 
 
 def _read_csv(path: Path) -> str:
-    """Read CSV files as structured text."""
+    """Read a CSV file as structured text, under the same strict text checks."""
     import csv
-    if is_pdf_file(path):
-        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
+    import io
+
     rows = []
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        reader = csv.reader(f)
-        for i, row in enumerate(reader):
+    try:
+        for i, row in enumerate(csv.reader(io.StringIO(read_text_strict(path), newline=""))):
             if i == 0:
                 rows.append("HEADERS: " + " | ".join(row))
             else:
@@ -262,6 +271,9 @@ def _read_csv(path: Path) -> str:
             if i > 500:
                 rows.append(f"... (truncated, {i}+ rows)")
                 break
+    except csv.Error:
+        # Not parseable as CSV (for example one field larger than the parser allows).
+        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
     text = "\n".join(rows)
     logger.info(f"CSV: {len(rows)} rows, {len(text.split())} words extracted")
     return text

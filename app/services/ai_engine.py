@@ -135,7 +135,7 @@ def _try_extract_text(file_path: str) -> str:
     document_processor). A PDF, or any file that is not plain text, is never
     read as raw bytes, and nothing here calls an external OCR provider.
     """
-    from app.services.pdf_text import is_pdf_file
+    from app.services.pdf_text import DocumentExtractionError, is_pdf_file, read_text_strict
 
     try:
         from app.services.document_processor import extract_text
@@ -155,10 +155,11 @@ def _try_extract_text(file_path: str) -> str:
     if not str(file_path).lower().endswith(text_suffixes) or is_pdf_file(file_path):
         return ""
     try:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
+        text = read_text_strict(file_path)
         if len(text.split()) > 20:
             return text
+    except DocumentExtractionError as e:
+        logger.info(f"Text fallback outcome: {e.status.value}")
     except Exception:
         pass
 
@@ -266,7 +267,7 @@ async def process_document(
                 "recommendations": [
                     "Resubmit as a text-based PDF or native Word document",
                     "For scanned documents, ensure the file is not corrupted",
-                    "Try uploading as PNG/JPG image — the system will use vision OCR",
+                    "Scanned documents and images are not read on this system; upload a text-based PDF or DOCX",
                     "Contact support if the issue persists",
                 ],
                 "confidence": 0,

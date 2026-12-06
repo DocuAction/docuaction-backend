@@ -30,32 +30,10 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
 
 
 def _decode_text(file_bytes: bytes) -> str:
-    """Decode a plain-text upload. Binary content is refused, never decoded."""
-    from app.services.pdf_text import DocumentExtractionError, PdfStatus
+    """Decode a plain-text upload strictly. Content that is not text is refused."""
+    from app.services.pdf_text import decode_text_strict
 
-    if b"\x00" in file_bytes[:65536]:
-        raise DocumentExtractionError(PdfStatus.UNSUPPORTED_CONTENT)
-    try:
-        return file_bytes.decode('utf-8')
-    except UnicodeDecodeError:
-        return file_bytes.decode('cp1252', errors='replace')
-
-
-def extract_text_from_docx(file_bytes: bytes) -> str:
-    """Extract text from Word document."""
-    from docx import Document
-    doc = Document(io.BytesIO(file_bytes))
-    text_parts = []
-    for para in doc.paragraphs:
-        if para.text.strip():
-            text_parts.append(para.text)
-    # Also extract from tables
-    for table in doc.tables:
-        for row in table.rows:
-            row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
-            if row_text:
-                text_parts.append(row_text)
-    return "\n".join(text_parts)
+    return decode_text_strict(file_bytes)
 
 
 def extract_text(file_bytes: bytes, filename: str) -> str:
@@ -63,7 +41,7 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
     from app.services.pdf_text import DocumentExtractionError, PdfStatus
 
     fname = filename.lower()
-    if fname.endswith('.pdf') or b"%PDF-" in file_bytes[:1024]:
+    if fname.endswith('.pdf') or file_bytes.lstrip()[:5] == b"%PDF-" or b"%PDF-" in file_bytes[:1024]:
         return extract_text_from_pdf(file_bytes)
     elif fname.endswith('.docx'):
         return extract_text_from_docx(file_bytes)
