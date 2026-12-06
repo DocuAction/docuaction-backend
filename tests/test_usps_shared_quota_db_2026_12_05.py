@@ -1,7 +1,10 @@
 """USPS shared call budget against a real PostgreSQL (2026-12-05, review finding S-07).
 
-Needs the schema at head (migration 20261205_usps_call_quota). Skipped with
-"No database reachable" where there is none.
+Needs nothing but DATABASE_URL, with the schema at head (migration
+20261205_usps_call_quota). Skipped with "No database reachable" where there is
+no database. Where there IS a database and the table is not in it, every test
+here FAILS: a configured database without the migration is a broken set-up,
+not a reason to skip.
 
 Every "worker" here has its OWN connections and they are awaited together, so
 the row lock really does serialise independent transactions. Rows are COMMITTED
@@ -13,7 +16,11 @@ Every USPS response is CONTROLLED (httpx.MockTransport). No test calls USPS.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import subprocess
+import sys
+import time
 import uuid
 
 import httpx
@@ -46,6 +53,15 @@ async def db(db_required):
     superuser-side connection factory for set-up, and a fresh product key."""
     engine = create_async_engine(_url(), pool_size=10, max_overflow=40)
     admin = create_async_engine(_url(), poolclass=NullPool)
+    async with admin.connect() as conn:
+        present = (await conn.execute(text(
+            "SELECT to_regclass('public.usps_call_quota') IS NOT NULL"))).scalar()
+    if not present:
+        await engine.dispose()
+        await admin.dispose()
+        pytest.fail("A database is configured but the table usps_call_quota is not in it. "
+                    "Apply migration 20261205_usps_call_quota (alembic upgrade head). "
+                    "This is a failure, not a skip.")
     keys = []
 
     class Db:
@@ -195,6 +211,7 @@ async def test_a_database_without_the_table_means_no_usps_call(db_required):
     assert result.failure_kind == uc.FAILURE_QUOTA_UNAVAILABLE and result.available is False
     assert seen == {"token": 0, "address": 0}
     assert client.token_quota.snapshot()["unavailable_reasons"]["table_missing"] == 1
+    assert client.circuit.consecutive_failures == 0 and client.circuit.status == "closed"
 
 
 async def test_an_unreachable_database_means_no_usps_call_and_a_bounded_wait(db_required):
@@ -214,6 +231,7 @@ async def test_an_unreachable_database_means_no_usps_call_and_a_bounded_wait(db_
     assert result.failure_kind == uc.FAILURE_QUOTA_UNAVAILABLE
     assert seen == {"token": 0, "address": 0}
     assert loop.time() - started < 5.0
+    assert client.circuit.consecutive_failures == 0 and client.circuit.status == "closed"
 
 
 async def test_a_held_row_lock_times_out_closed_and_gives_the_connections_back(db):
@@ -283,10 +301,14 @@ async def test_the_application_role_can_use_the_table_and_is_granted_no_delete(d
             " WHERE table_name = 'usps_call_quota' AND grantee = :r"), {"r": app_role})).all()}
         owner = (await conn.execute(text(
             "SELECT tableowner FROM pg_tables WHERE tablename = 'usps_call_quota'"))).scalar()
-        if owner == app_role:
-            pytest.skip("this database re-owned the table to the application role "
-                        "(ci_runtime_acl.sql); grants do not bind an owner")
-        assert grants == {"SELECT", "INSERT", "UPDATE"}
+        # Some harnesses re-own every ordinary table to the application role
+        # (scripts/ci_runtime_acl.sql). An owner holds every privilege, so the
+        # grant list and the DELETE refusal are only checked where the table is
+        # still owned by the migration role. The application role must be able
+        # to USE the table either way.
+        owned_by_app = owner == app_role
+        if not owned_by_app:
+            assert grants == {"SELECT", "INSERT", "UPDATE"}
         await conn.execute(text(f'SET ROLE "{app_role}"'))
         row = (await conn.execute(text(uq._ACQUIRE_SQL),
                                   {"product": product, "limit": 1, "window_s": 3600.0})).first()
@@ -295,12 +317,13 @@ async def test_the_application_role_can_use_the_table_and_is_granted_no_delete(d
         assert (await conn.execute(text(uq._STATE_SQL),
                                    {"product": product, "window_s": 3600.0})).first()[0] == 1
         await conn.commit()
-        await conn.execute(text(f'SET ROLE "{app_role}"'))
-        with pytest.raises(Exception) as denied:
-            await conn.execute(text("DELETE FROM usps_call_quota WHERE product = :p"),
-                               {"p": product})
-        assert "permission denied" in str(denied.value)
-        await conn.rollback()
+        if not owned_by_app:
+            await conn.execute(text(f'SET ROLE "{app_role}"'))
+            with pytest.raises(Exception) as denied:
+                await conn.execute(text("DELETE FROM usps_call_quota WHERE product = :p"),
+                                   {"p": product})
+            assert "permission denied" in str(denied.value)
+            await conn.rollback()
 
 
 async def test_the_table_refuses_what_the_limiter_never_writes(db):
@@ -319,3 +342,211 @@ async def test_the_table_refuses_what_the_limiter_never_writes(db):
     assert columns == {"product": "character varying", "call_times": "ARRAY",
                        "blocked_until": "timestamp with time zone",
                        "updated_at": "timestamp with time zone"}
+
+
+# == Verification pass 2026-12-06 =====================================================================
+
+# -- Several OS processes ---------------------------------------------------------------------------
+
+async def test_separate_os_processes_share_one_budget(db):
+    """Four Python processes, each with its own engine and connection pool,
+    start together and each try 12 times. Limit 10: ten grants in all."""
+    product = db.key()
+    worker = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "usps_quota_process_worker.py")
+    processes, attempts, limit = 4, 12, 10
+    start_at = time.time() + 12.0                      # room for four interpreters to start
+    running = [subprocess.Popen(
+        [sys.executable, worker, product, str(limit), str(attempts), repr(start_at)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
+        for _ in range(processes)]
+    loop = asyncio.get_running_loop()
+    outputs = await asyncio.gather(*[
+        loop.run_in_executor(None, lambda p=p: p.communicate(timeout=180)) for p in running])
+    reports = []
+    for process, (out, err) in zip(running, outputs):
+        assert process.returncode == 0, err.decode("utf-8", "replace")[-600:]
+        reports.append(json.loads(out.decode().strip().splitlines()[-1]))
+    assert len({r["pid"] for r in reports}) == processes, "the workers were not separate processes"
+    granted = sum(r["counts"].get("granted", 0) for r in reports)
+    refused = sum(r["counts"].get("budget_used", 0) for r in reports)
+    assert granted == limit, f"{processes} processes were granted {granted} calls at limit {limit}"
+    assert refused == processes * attempts - limit          # nothing unavailable, nothing lost
+    assert (await db.row(product))[0] == limit
+
+
+# -- Transactions ---------------------------------------------------------------------------------------
+
+async def test_a_caller_that_rolls_back_does_not_get_its_slot_back(db):
+    """The request's own transaction rolls back after the limiter granted a
+    call. The call was (or may have been) made, so the slot stays spent."""
+    product = db.key()
+    limiter = db.limiter(product, 1)
+    async with db.admin.connect() as request:              # the "request" transaction
+        await request.execute(text("CREATE TEMP TABLE request_work (n int) ON COMMIT DROP"))
+        await request.execute(text("INSERT INTO request_work VALUES (1)"))
+        assert (await limiter.acquire()).granted is True
+        await request.rollback()
+    assert (await db.row(product))[0] == 1
+    assert (await limiter.acquire()).state == "budget_used"
+
+
+async def test_the_limiter_runs_read_committed_on_its_own_connection(db):
+    product = db.key()
+    seen = {}
+
+    class Recording(PostgresQuotaStore):
+        async def acquire(self, product, limit, window_s):
+            async with self._engine().connect() as conn:
+                seen["isolation"] = (await conn.execute(text(
+                    "SHOW transaction_isolation"))).scalar()
+            return await super().acquire(product, limit, window_s)
+
+    limiter = PostgresQuotaLimiter(product, 5, timeout_s=15,
+                                   store=Recording(engine_factory=lambda: db.engine,
+                                                   statement_timeout_s=10))
+    assert (await limiter.acquire()).granted is True
+    assert seen["isolation"] == "read committed"
+
+
+@pytest.mark.parametrize("level", ["REPEATABLE READ", "SERIALIZABLE"])
+async def test_a_stricter_isolation_level_never_grants_more_than_the_limit(db, level):
+    """Not the configured level, but if someone raises it: a worker that loses
+    the race gets a serialization error, which is "no answer" (fail closed).
+    The limit is never exceeded, and what was granted is what is stored."""
+    product = db.key()
+    strict = create_async_engine(_url(), pool_size=10, max_overflow=40, isolation_level=level)
+    limiter = PostgresQuotaLimiter(product, 8, timeout_s=15, store=PostgresQuotaStore(
+        engine_factory=lambda: strict, statement_timeout_s=10))
+    try:
+        decisions = await asyncio.gather(*[limiter.acquire() for _ in range(30)])
+    finally:
+        await strict.dispose()
+    granted = sum(d.granted for d in decisions)
+    assert 1 <= granted <= 8
+    assert {d.state for d in decisions} <= {"granted", "budget_used", "limiter_unavailable"}
+    assert (await db.row(product))[0] == granted
+
+
+async def test_mixed_grants_and_blocks_on_two_products_never_deadlock(db):
+    """Every operation locks exactly one row for one statement, so there is no
+    lock order to get wrong. 120 interleaved operations all finish, none
+    reports the limiter unavailable."""
+    a, b = db.key(), db.key()
+    workers = [(db.limiter(a, 15), db.limiter(b, 15)) for _ in range(4)]
+
+    async def one(i):
+        first, second = workers[i % 4] if i % 2 else tuple(reversed(workers[i % 4]))
+        out = [await first.acquire()]
+        if i % 10 == 0:
+            await second.block(0)                          # a zero-length block: a write, no effect
+        out.append(await second.acquire())
+        return out
+
+    results = await asyncio.wait_for(asyncio.gather(*[one(i) for i in range(60)]), timeout=60)
+    states = [d.state for pair in results for d in pair]
+    assert "limiter_unavailable" not in states
+    assert states.count("granted") == 30
+    assert (await db.row(a))[0] == 15 and (await db.row(b))[0] == 15
+    assert db.engine.pool.checkedout() == 0
+
+
+# -- The window edge, on the database clock ------------------------------------------------------------------
+
+async def test_a_grant_leaves_the_window_when_it_is_exactly_one_window_old(db):
+    """A real 4-second window, timed by the database: full, still full before
+    the oldest grant is 4 s old, one slot back after. The margins are wide
+    (over a second each way) so a slow machine does not change the answer."""
+    product = db.key()
+    limiter = db.limiter(product, 2, window_s=4.0)
+    assert (await limiter.acquire()).granted
+    await asyncio.sleep(1.5)
+    assert (await limiter.acquire()).granted
+    refused = await limiter.acquire()
+    assert refused.state == "budget_used" and 0.0 < refused.retry_in_s <= 2.5
+    await asyncio.sleep(max(0.0, refused.retry_in_s - 1.2))
+    assert (await limiter.acquire()).state == "budget_used"    # the oldest is not yet 4 s old
+    await asyncio.sleep(1.6)
+    assert (await limiter.acquire()).granted is True             # now it is: one slot, not two
+    assert (await limiter.acquire()).state == "budget_used"
+    assert (await db.row(product))[0] == 2                       # the expired grant was dropped
+
+
+async def test_the_edge_itself_is_outside_the_window(db):
+    """`t > now - window`: a grant exactly one window old no longer counts.
+    Set in one statement so both sides use the same database instant."""
+    product = db.key()
+    async with db.admin.begin() as conn:
+        counted = (await conn.execute(text(
+            "WITH w AS (SELECT statement_timestamp() AS now) "
+            "SELECT (SELECT count(*) FROM unnest(ARRAY[w.now - interval '3600 seconds', "
+            "        w.now - interval '3599.999 seconds']) AS t "
+            "         WHERE t > w.now - make_interval(secs => 3600.0)) FROM w"))).scalar()
+    assert counted == 1
+    assert "WHERE t > statement_timestamp()" in " ".join(uq._ACQUIRE_SQL.split())
+    assert product.startswith("t:")
+
+
+# -- Database failures: all closed, breaker untouched -------------------------------------------------------
+
+async def test_a_role_without_permission_means_no_usps_call(db):
+    """The table is there but this connection may not use it."""
+    role = f"usps_quota_noperm_{uuid.uuid4().hex[:10]}"
+    async with db.admin.begin() as conn:
+        await conn.execute(text(f'CREATE ROLE "{role}" NOLOGIN'))
+    denied = create_async_engine(_url(), poolclass=NullPool,
+                                 connect_args={"server_settings": {"role": role}})
+    store = PostgresQuotaStore(engine_factory=lambda: denied, statement_timeout_s=10)
+    seen, handler = _usps()
+    client = _client(handler, PostgresQuotaLimiter("addresses", 60, store=store, timeout_s=15),
+                     PostgresQuotaLimiter("oauth", 60, store=store, timeout_s=15))
+    try:
+        result = await client.standardize("1 Main St", city="Springfield", state="VA")
+    finally:
+        await client.aclose()
+        await denied.dispose()
+        async with db.admin.begin() as conn:
+            await conn.execute(text(f'DROP ROLE IF EXISTS "{role}"'))
+    assert result.failure_kind == uc.FAILURE_QUOTA_UNAVAILABLE and result.available is False
+    assert seen == {"token": 0, "address": 0}
+    snap = client.token_quota.snapshot()
+    assert snap["last_state"] == "limiter_unavailable"
+    assert snap["unavailable_reasons"] == {"timeout": 0, "table_missing": 0, "other": 1}
+    assert "permission" not in json.dumps(client.health())   # the class name, never the message
+    assert client.circuit.consecutive_failures == 0 and client.circuit.status == "closed"
+
+
+async def test_a_database_slower_than_the_bound_means_no_usps_call(db):
+    """Whole client, row lock held elsewhere: the check ends closed inside the
+    limiter's bound, makes no call, and does not charge the breaker."""
+    address_key, token_key = db.key(), db.key()
+    assert (await db.limiter(token_key, 60).acquire()).granted
+    seen, handler = _usps()
+    client = _client(handler, db.limiter(address_key, 60, timeout_s=0.5),
+                     db.limiter(token_key, 60, timeout_s=0.5))
+    loop = asyncio.get_running_loop()
+    try:
+        async with db.admin.connect() as holder:
+            await holder.execute(text(
+                "SELECT 1 FROM usps_call_quota WHERE product = :p FOR UPDATE"), {"p": token_key})
+            started = loop.time()
+            result = await client.standardize("1 Main St", city="Springfield", state="VA")
+            took = loop.time() - started
+            await holder.rollback()
+    finally:
+        await client.aclose()
+    assert result.failure_kind == uc.FAILURE_QUOTA_UNAVAILABLE
+    assert seen == {"token": 0, "address": 0} and took < 3.0
+    assert client.token_quota.snapshot()["unavailable_reasons"]["timeout"] == 1
+    assert client.circuit.consecutive_failures == 0 and client.circuit.status == "closed"
+
+
+# -- Retry-After, stored -----------------------------------------------------------------------------------
+
+async def test_a_stored_block_expires_by_the_database_clock(db):
+    product = db.key()
+    first, second = db.limiter(product, 60), db.limiter(product, 60)
+    await first.block(1.2)
+    assert (await second.acquire()).state == "retry_after_block"
+    await asyncio.sleep(1.4)
+    assert (await second.acquire()).granted is True
