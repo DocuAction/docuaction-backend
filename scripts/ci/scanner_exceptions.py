@@ -114,10 +114,21 @@ Two further rules make the register fail closed (2026-12-06):
                imported fragment is hashed as its import line only, so each
                recorded statement's evaluated text is also pinned by
                tests/test_composed_sql_text_pins_2026_12_06.py. Detection is
-               by shape (a string-literal separator joined over a tuple or
-               list literal that looks like SQL, or `.replace` called on an
-               upper-case name with the word SQL, CTE or STATEMENT in it);
-               other spellings are a limit.
+               by shape (a string-literal or named separator joined over a
+               tuple or list literal that looks like SQL, or `.replace` called
+               on an upper-case name with the word SQL, CTE or STATEMENT in
+               it). THE LIST IS NOT EXHAUSTIVE: a lower-case name, `re.sub`,
+               `NAME.format(...)`, a join over a variable and any composition
+               inside a function at request time are not detected, by Bandit
+               or by this script. It records what was found; it does not prove
+               that no other composed SQL exists.
+
+  IGNORE FILES A scanner ignore, baseline or allowlist file anywhere in the
+               repository (`.semgrepignore`, `.gitleaksignore`, a Gitleaks
+               configuration, a Bandit / Semgrep / Gitleaks baseline, ...)
+               fails validation: none is sanctioned. Inline Semgrep
+               suppressions are looked for in EVERY file under app/ and
+               scripts/, whatever its suffix.
 
 Usage:
   python scripts/ci/scanner_exceptions.py validate [--file F] [--today YYYY-MM-DD]
@@ -177,6 +188,7 @@ PYTHON_SUFFIXES = (".py", ".pyw")
 SEMGREP_ROOTS = (Path("app"), Path("scripts"))
 _SEMGREP_TEXT_SUFFIXES = PYTHON_SUFFIXES + (".yml", ".yaml", ".json", ".toml", ".cfg", ".ini", ".sh",
                                             ".sql", ".js", ".ts", ".html", ".txt", ".md")
+_SEMGREP_SUPPRESSION_BYTES = re.compile(b"no" + b"sem", re.I)
 _SEMGREP_SUPPRESSION = re.compile("no" + "sem", re.I)        # spelled in two parts on purpose
 _BANDIT_NARROWING_KEYS = ("skips", "exclude", "exclude_dirs", "tests", "targets")
 SEMGREP_REQUIRED = ("id", "rule", "path", "occurrences", "purpose", "justification", "invalidated_by",
@@ -652,7 +664,8 @@ def composed_sites(source: str) -> Tuple[Dict[str, str], List[str]]:
     helpers: Dict[str, ast.AST] = {}
     for node in ast.walk(tree):
         joined = (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
-                  and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
+                  and (isinstance(node.func.value, ast.Name)          # a named separator: SEP.join((...))
+                       or (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)))
                   and node.args and isinstance(node.args[0], (ast.Tuple, ast.List)))
         # `SQL_NAME.replace(placeholder, fragment)`: the other spelling Bandit does not report
         replaced = (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -810,17 +823,24 @@ def find_semgrep_markers(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, Any]], Lis
     for root in roots:
         if not root.is_dir():
             continue
-        for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in _SEMGREP_TEXT_SUFFIXES):
-            if "__pycache__" in path.parts:
+        # Every file, whatever its suffix (or none): Semgrep's generic rules read
+        # any text file, so a suppression in a .css or extensionless file counts.
+        for path in sorted(p for p in root.rglob("*") if p.is_file()):
+            if "__pycache__" in path.parts or path.suffix == ".pyc":
                 continue
             rel = f"{root.name}/{path.relative_to(root).as_posix()}"
             try:
-                text_ = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                if path.suffix in PYTHON_SUFFIXES:
-                    problems.append(f"{rel}: unreadable; cannot check for inline Semgrep suppressions")
+                data = path.read_bytes()
+            except OSError:
+                problems.append(f"{rel}: unreadable; cannot check for inline Semgrep suppressions")
                 continue
-            if not _SEMGREP_SUPPRESSION.search(text_):
+            if not _SEMGREP_SUPPRESSION_BYTES.search(data):
+                continue
+            try:
+                # as `Path.read_text` would give it: universal newlines
+                text_ = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeDecodeError:
+                problems.append(f"{rel}: {refusal} (the file holds the suppression keyword and is not valid UTF-8)")
                 continue
             comments: Dict[int, List[Tuple[int, str]]] = collections.defaultdict(list)
             if path.suffix == ".py":
@@ -873,6 +893,31 @@ def current_sites(root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     return out, problems
 
 
+#: File names that make a scanner skip paths or findings. None is sanctioned.
+_SCANNER_IGNORE_FILE = re.compile(
+    r"^(\.sem[g]repignore|\.gitleaksignore|\.trivyignore|\.snyk"
+    r"|\.?gitleaks(\..*)?\.(toml|ya?ml|json)"
+    r"|\.?(bandit|sem[g]rep|gitleaks|pip[-_]?audit)[-_.]?(baseline|ignore|allowlist|whitelist).*)$", re.I)
+_PRUNED_DIRS = (".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache")
+
+
+def scanner_ignore_files(repo_root: Path, registered=()) -> List[str]:
+    """Scanner ignore, baseline and allowlist files anywhere under `repo_root`
+    (nested ones included) that the register does not name. Each is a problem."""
+    import os
+    problems: List[str] = []
+    allowed = {Path(str(r)).as_posix() for r in registered}
+    for folder, dirs, files in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in _PRUNED_DIRS and not d.startswith((".venv", "pydeps")))
+        for name in sorted(files):
+            if _SCANNER_IGNORE_FILE.match(name):
+                rel = (Path(folder) / name).relative_to(repo_root).as_posix()
+                if rel not in allowed:
+                    problems.append(f"{rel}: scanner ignore / baseline / allowlist file is not registered and is "
+                                    f"not allowed (it makes a scanner skip paths or findings)")
+    return problems
+
+
 def ungoverned_suppressions(source_root: Path, roots=None) -> List[str]:
     """Ways of silencing a scanner that the register does not govern.
 
@@ -884,6 +929,8 @@ def ungoverned_suppressions(source_root: Path, roots=None) -> List[str]:
     None is sanctioned, so each one fails validation.
     """
     problems: List[str] = list(find_semgrep_markers(roots or semgrep_roots(source_root))[1])
+    if source_root.is_dir():
+        problems += scanner_ignore_files(source_root.parent)
     places = {source_root, source_root.parent}
     candidates = [p for place in places if place.is_dir() for p in place.rglob(".bandit")
                   if ".git" not in p.parts and "node_modules" not in p.parts] if source_root.is_dir() else []
@@ -1057,7 +1104,8 @@ def main(argv: List[str] | None = None) -> int:
         for e in semgrep:
             print(f"  {e['id']} {e['path']} x{e['occurrences']} owner={e['owner']} expires={e['expires']}")
         print(f"scanner exceptions: {len(composed)} composed SQL statement(s) recorded and unchanged "
-              f"(not exceptions: built with str.join from constants, which Bandit does not report)")
+              f"(not exceptions: built with str.join or str.replace from constants, which Bandit does not "
+              f"report). This list is NOT exhaustive: other spellings and request-time composition are not detected.")
         pending = unapproved(bandit, today) + unapproved(semgrep, today, "semgrep")
         if pending:
             # Fail closed: a recorded exception that nobody has approved is not an exception.
