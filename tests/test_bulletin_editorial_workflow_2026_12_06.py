@@ -16,7 +16,8 @@ WORKFLOW INVENTORY (read from the code on 2026-12-06, not from a design)
     collect            POST /run, /run/{a}/sync, /collect, /collect/{a}, GET /today
                        -> new briefing, status delivered
     approve            POST /briefings/{id}/approve (qalead)
-                       -> delivered | error, stamps approved_at and delivered_at
+                       -> delivered | error, stamps approved_at; delivered_at
+                          only when the e-mail went out
     send               POST /send/{agency}/{id} (qalead, rate limited)
                        -> stamps delivered_at and delivery_recipients; status untouched
     review upload      POST /upload-reviewed/{id} (admin), dry run by default
@@ -349,6 +350,7 @@ def test_approve_without_a_mail_key_is_a_dry_run_and_marks_the_briefing_live(
                                 "recipient_source": "agency_config_store_down"}
     briefing = engine._briefings["fcc_p"]
     assert briefing.status == "delivered" and briefing.approved_at
+    assert briefing.delivered_at == "", "a dry run sends nothing, so it claims no delivery"
     assert recorder.requests == [], "no mail provider call is made without a key"
     assert client.get(f"{B}/queue/fcc").json()["pending_count"] == 0
 
@@ -369,18 +371,132 @@ def test_approve_records_error_when_the_mail_provider_refuses(
     assert [str(q.url) for q in recorder.requests] == ["https://api.sendgrid.com/v3/mail/send"]
 
 
-@needs_open_routes
 # DEFECT B-1 (2026-12-06), fixed the same day: approve_and_deliver stamped
-# delivered_at even when the send failed and the status was 'error'.
-def test_a_failed_approve_does_not_claim_a_delivery_time(client, bulletin_state, monkeypatch):
-    engine = bulletin_state
-    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
-    install_mock_transport(monkeypatch, lambda r: httpx.Response(503))
+# delivered_at whatever the send did, so a failed send was stored, and shown, as
+# delivered. The rule now: a delivery time is recorded only when the send went
+# out. Every reader of the field (history, live feed, briefing detail, the ops
+# console and delivery dashboard in the frontend) treats it as "set or not set",
+# and "not set" is already the state of every briefing that was never e-mailed.
+def _pending(engine):
     engine._briefings["fcc_p"] = make_briefing(
         engine, "fcc_p", [make_article(engine, 1)], status="pending_approval")
+    return engine._briefings["fcc_p"]
+
+
+def _refuse(request):
+    return httpx.Response(503)
+
+
+def _accept(request):
+    return httpx.Response(202)
+
+
+def _times_out(request):
+    raise httpx.ConnectTimeout("synthetic timeout", request=request)
+
+
+@needs_open_routes
+@pytest.mark.parametrize("handler", [_refuse, _times_out], ids=["refused", "timed out"])
+def test_a_failed_approve_does_not_claim_a_delivery_time(
+        client, bulletin_state, monkeypatch, handler):
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    install_mock_transport(monkeypatch, handler)
+    briefing = _pending(engine)
+    body = client.post(f"{B}/briefings/fcc_p/approve").json()
+    assert body["status"] == "error" and body["delivery"]["status"] == "error"
+    assert body["delivery"]["error"], "the reason is returned to the caller"
+    assert briefing.status == "error"
+    assert briefing.delivered_at == ""
+    assert briefing.approved_at, "the approval itself is still recorded"
+
+
+@needs_open_routes
+def test_an_approve_with_no_recipients_does_not_claim_a_delivery_time(
+        client, bulletin_state, monkeypatch):
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    recorder = install_mock_transport(monkeypatch, _accept)
+
+    async def _nobody(agency):
+        return [], "synthetic_empty"
+
+    monkeypatch.setattr(engine, "resolve_recipients", _nobody)
+    briefing = _pending(engine)
+    body = client.post(f"{B}/briefings/fcc_p/approve").json()
+    assert body["delivery"]["status"] == "error" and recorder.requests == []
+    assert briefing.status == "error" and briefing.delivered_at == ""
+
+
+@needs_open_routes
+def test_a_successful_approve_records_the_delivery_time(client, bulletin_state, monkeypatch):
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    recorder = install_mock_transport(monkeypatch, _accept)
+    briefing = _pending(engine)
+    before = engine._now()
+    body = client.post(f"{B}/briefings/fcc_p/approve").json()
+    assert body["status"] == "delivered" and body["delivery"]["status"] == "delivered"
+    assert len(recorder.requests) == 1
+    assert briefing.status == "delivered"
+    assert before <= briefing.delivered_at <= engine._now()
+    assert briefing.approved_at
+
+
+@needs_open_routes
+def test_a_failed_second_approve_keeps_the_time_of_the_send_that_did_go_out(
+        client, bulletin_state, monkeypatch):
+    """Sent once, approved again, and the second send fails: the first delivery
+    did happen, so its time stays; the status says the latest attempt failed."""
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    install_mock_transport(monkeypatch, _refuse)
+    briefing = _pending(engine)
+    briefing.delivered_at = "2026-12-05T05:01:00+00:00"
     client.post(f"{B}/briefings/fcc_p/approve")
-    assert engine._briefings["fcc_p"].status == "error"
-    assert engine._briefings["fcc_p"].delivered_at == ""
+    assert briefing.status == "error"
+    assert briefing.delivered_at == "2026-12-05T05:01:00+00:00"
+
+
+@needs_open_routes
+def test_every_reader_shows_a_failed_approve_as_not_delivered(
+        client, bulletin_state, monkeypatch):
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    install_mock_transport(monkeypatch, _refuse)
+    _pending(engine)
+    assert client.post(f"{B}/briefings/fcc_p/approve").status_code == 200
+
+    history = client.get(f"{B}/history/fcc")
+    assert history.status_code == 200
+    row = next(b for b in history.json()["briefings"] if b["briefing_id"] == "fcc_p")
+    assert row["status"] == "error" and not row.get("delivered_at")
+
+    detail = client.get(f"{B}/briefings/fcc_p")
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "error" and detail.json()["delivered_at"] == ""
+
+    from app.bulletin_intelligence import routes
+    summary = routes._briefing_summary(detail.json())
+    assert summary["delivered_at"] == "" and summary["status"] == "error"
+    assert routes._briefing_summary({"briefing_id": "fcc_old"})["delivered_at"] == "",         "a stored row without the field reads as not delivered"
+
+    for path in (f"{B}/latest/fcc", f"{B}/briefings/fcc_p/preview"):
+        assert client.get(path).status_code < 500, path
+
+
+@needs_open_routes
+def test_every_reader_shows_a_successful_approve_as_delivered(
+        client, bulletin_state, monkeypatch):
+    engine = bulletin_state
+    monkeypatch.setattr(engine, "SENDGRID_KEY", "synthetic-not-a-real-key")
+    install_mock_transport(monkeypatch, _accept)
+    _pending(engine)
+    client.post(f"{B}/briefings/fcc_p/approve")
+    row = next(b for b in client.get(f"{B}/history/fcc").json()["briefings"]
+               if b["briefing_id"] == "fcc_p")
+    assert row["status"] == "delivered" and row["delivered_at"]
+    assert client.get(f"{B}/briefings/fcc_p").json()["delivered_at"] == row["delivered_at"]
 
 
 # ── Send ─────────────────────────────────────────────────────────────────────
