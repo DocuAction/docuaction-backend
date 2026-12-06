@@ -2139,7 +2139,7 @@ def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
         r"[\x80-\xff]{5,}",
         r"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}",
         r"^[a-z0-9_]{1,64}$",
-        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2",   # fixed-length alternatives
+        r"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2[\x80-\x8b][\x80-\xbf]|\xef\xbb\xbf",   # fixed-length alternatives
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
         r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
     ])
@@ -2340,3 +2340,35 @@ def test_routes_answer_user_busy_as_a_typed_error_not_as_empty_text():
         for block in re.findall(r"await extract_text\(.*?except Exception as e:", src, flags=re.S):
             assert "except DocumentExtractionError as e:" in block
             assert "return extraction_error_response(e, document_id=doc.id)" in block
+
+
+# ── more UTF-8 shapes that refuse the Windows-1252 reading ──────────────────
+
+_MORE_UTF8_SHAPES = {
+    "byte_order_mark_mid_file": b"\xef\xbb\xbf",
+    "right_arrow": "\u2192".encode("utf-8"),
+    "thin_space": "\u2009".encode("utf-8"),
+    "not_equal": "\u2260".encode("utf-8"),
+    "left_arrow": "\u2190".encode("utf-8"),
+    "bullet": "\u2022".encode("utf-8"),
+    "euro": "\u20ac".encode("utf-8"),
+    "trade_mark": "\u2122".encode("utf-8"),
+}
+
+
+@pytest.mark.usefixtures("cp1252_on")
+@pytest.mark.parametrize("name", sorted(_MORE_UTF8_SHAPES))
+@pytest.mark.parametrize("declared", ["txt", "csv"])
+def test_utf8_marks_and_symbols_inside_legacy_text_refuse_the_windows_1252_reading(tmp_path, name, declared):
+    legacy = CP1252_SAMPLES["french"].encode("cp1252")
+    shape = _MORE_UTF8_SHAPES[name]
+    assert shape[0] in (0xE2, 0xEF) and len(shape) == 3
+    data = legacy * 20 + b" word " + shape + b" word " + legacy * 20
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")
+    assert pdf_text._cp1252_text(data, declared == "csv") is None
+    f = tmp_path / f"mixed.{declared}"
+    f.write_bytes(data)
+    assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
+    # The legacy text alone is still read with the setting on.
+    assert pdf_text._cp1252_text(legacy * 40, False) is not None

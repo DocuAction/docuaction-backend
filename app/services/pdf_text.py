@@ -448,7 +448,7 @@ CP1252_MAX_UTF8_SHAPED = 0.50       # share of high bytes inside valid UTF-8 seq
 # "A-circumflex" followed by a symbol, or "a-circumflex, euro, symbol":
 # combinations genuine Windows-1252 text does not contain. One occurrence
 # means the content is UTF-8 (whole, mixed or damaged), not Windows-1252.
-_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2\x80[\x90-\xba]|\xe2\x82\xac|\xe2\x84\xa2")
+_UTF8_WESTERN = re.compile(rb"\xc2[\xa0-\xbf]|\xc3[\x80-\xbf]|\xe2[\x80-\x8b][\x80-\xbf]|\xef\xbb\xbf")
 
 
 def _cp1252_text(data: bytes, as_csv: bool) -> Optional[str]:
