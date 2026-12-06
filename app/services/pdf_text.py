@@ -25,7 +25,7 @@ import json
 import logging
 import os
 import re
-import subprocess  # nosec B404 - fixed argv, no shell; see _run_worker
+import subprocess  # fixed argv, no shell; see _run_worker
 import sys
 import tempfile
 import threading
@@ -579,7 +579,7 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
         return PdfResult(PdfStatus.READER_BUSY)
     try:
         try:
-            proc = subprocess.Popen(  # nosec B603
+            proc = subprocess.Popen(  # list argv, no shell
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -709,7 +709,7 @@ def _worker_self_test() -> Optional[str]:
     argv = [sys.executable, "-I", str(_WORKER), "--self-test", spec]
     env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}
     try:
-        done = subprocess.run(  # nosec B603
+        done = subprocess.run(  # list argv, no shell
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, cwd=tempfile.gettempdir(), timeout=_SELF_TEST_SECONDS, check=False,
         )
