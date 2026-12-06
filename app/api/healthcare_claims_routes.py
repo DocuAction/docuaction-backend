@@ -57,7 +57,7 @@ async def process_claim_from_document(
     )
     try:
         text = await extract_text(doc.file_path, doc.file_type,
-                                  transfer_audit=make_transfer_audit(db, user, doc))
+                                  transfer_audit=make_transfer_audit(db, user, doc), user_key=str(user.id))
     except DocumentExtractionError as e:
         return extraction_error_response(e, document_id=doc.id)
     except Exception as e:
