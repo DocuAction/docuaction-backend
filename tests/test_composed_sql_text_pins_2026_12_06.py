@@ -158,6 +158,37 @@ def test_a_constant_derived_with_replace_is_found_and_other_replace_calls_are_no
     assert any("joined outside a module-level constant" in p or "nothing uses it" in p for p in problems)
 
 
+def test_a_join_with_a_named_separator_is_found():
+    source = '_SEP = " "\n_Q_SQL = _SEP.join(("SELECT 1", "FROM t"))'
+    sites, problems = _sites(source + "\n")
+    assert problems == [] and list(sites) == ["_Q_SQL"]
+    assert _sites(source.replace('" "', '" /*x*/ "') + "\n")[0]["_Q_SQL"] != sites["_Q_SQL"]
+
+
+@pytest.mark.parametrize("source", [
+    'import re\n_a_sql = "SELECT 1 FROM t /*X*/"\n_b = re.sub("/[*]X[*]/", "WHERE a = :a", _a_sql)\n',
+    '_a = "SELECT 1 FROM t /*X*/"\n_b = _a.replace("/*X*/", "WHERE a = :a")\n',
+    '_A_SQL = "SELECT {c} FROM t"\n\n\ndef f(c):\n    return _A_SQL.format(c=c)\n',
+    'def f(parts):\n    return " ".join(parts)\n',
+])
+def test_known_limit_these_spellings_are_not_detected(source):
+    """The composed list is NOT exhaustive. These compositions pass unseen by
+    Bandit and by the validator; this test records the limit so that nobody
+    reads the list as proof that no other composed SQL exists."""
+    compile(source, "m.py", "exec")
+    assert _sites(source) == ({}, [])
+
+
+def test_the_register_and_the_validator_say_the_list_is_not_exhaustive(capsys):
+    from scripts.ci import scanner_exceptions as se
+
+    assert "not exhaustive" in REGISTER["_readme"]
+    assert "NOT EXHAUSTIVE" in se.__doc__
+    se.main(["validate", "--file", str(REPO / ".github/security-exceptions.json"), "--today", "2026-12-06",
+             "--source-root", str(REPO / "app")])
+    assert "This list is NOT exhaustive" in capsys.readouterr().out
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["--write"]:
     sys.path.insert(0, str(REPO))
     FIXTURE_PATH.write_text(json.dumps({key: _evaluated(key) for key in RECORDED}, indent=1, sort_keys=True) + "\n",

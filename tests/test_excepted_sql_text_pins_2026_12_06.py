@@ -58,3 +58,23 @@ def test_the_written_out_statement_has_no_marker_and_equals_its_generator():
     # a plain string literal: nothing is formatted, joined or concatenated at run time
     assert isinstance(assignment.value, ast.Constant) and isinstance(assignment.value.value, str)
     assert "BEX-B608-07" not in source
+
+
+def test_no_request_value_can_reach_the_excepted_text():
+    """Each statement is a module-level constant: it exists, fully formed, before any request.
+    (Restored 2026-12-06; it was dropped by mistake when one statement became a literal.)"""
+    import ast
+
+    from app.tefca_registry.rce import delivery_jobs, verification_coverage
+
+    assert len(FIXTURE) == 7
+    for text_ in FIXTURE.values():
+        assert "{" not in text_ and "%s" not in text_ and "%(" not in text_
+    assert isinstance(delivery_jobs._NPI_INVALID_COUNTS_SQL, str)
+    assert isinstance(verification_coverage._STATE_ROWS_SQL, str)
+    # every pinned name is bound by a statement directly in its module body, not inside a function
+    for key in FIXTURE:
+        module_name, attribute = key.split(":")
+        module = {"delivery_jobs": delivery_jobs, "verification_coverage": verification_coverage}[module_name]
+        body = ast.parse(Path(module.__file__).read_text(encoding="utf-8")).body
+        assert [n for n in body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == attribute], key

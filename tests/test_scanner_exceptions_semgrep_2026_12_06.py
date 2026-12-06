@@ -276,3 +276,51 @@ def test_the_grouping_digest_is_identical_with_and_without_the_usedforsecurity_f
     flagged = getattr(hashlib, "sha" + "1")(raw, usedforsecurity=False).hexdigest()
     assert plain == flagged
     assert ss._stable_key("name_location", [member]) == "name_location:" + plain[:16]
+
+
+# ── blind spots closed 2026-12-06: any file kind, and scanner ignore files ──
+
+@pytest.mark.parametrize("rel", ["app/static/site.css", "app/Makefile", "scripts/run", "app/data.bin.txt",
+                                 "app/templates/page.jinja2", "scripts/tool.ps1", "app/x.PY"])
+def test_a_suppression_in_any_file_kind_fails(tmp_path, monkeypatch, capsys, rel):
+    assert _run(tmp_path, monkeypatch, {rel: f"value  /* {KW} */\n"}, []) == 2
+    assert f"{rel}:1: inline Semgrep suppression is not governed" in capsys.readouterr().err
+
+
+def test_a_suppression_in_a_file_that_is_not_utf8_fails(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "blob").write_bytes(b"\xff\xfe " + KW.encode() + b"\n")
+    reg = tmp_path / "ex.json"
+    reg.write_text(json.dumps({"pip_audit": [], "bandit": []}), encoding="utf-8")
+    assert se.main(["validate", "--file", str(reg), "--today", "2026-12-05", "--source-root", "app"]) == 2
+    assert "app/blob: inline Semgrep suppression is not governed" in capsys.readouterr().err
+
+
+def test_files_without_the_keyword_are_not_a_problem_whatever_their_kind(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "logo.png").write_bytes(bytes(range(256)) * 4)
+    assert _run(tmp_path, monkeypatch, {"app/site.css": "a { color: red }\n", "app/Makefile": "all:\n"}, []) == 0
+
+
+@pytest.mark.parametrize("rel", [
+    ".semgrepignore".replace("semgrep", "sem" + "grep"), "app/." + "sem" + "grepignore", "scripts/deep/." + "sem" + "grepignore",
+    ".gitleaksignore", "tests/.gitleaksignore", ".gitleaks.toml", "gitleaks.toml", "config/gitleaks.yaml",
+    ".gitleaks-baseline.json", "bandit-baseline.json", ".bandit_baseline", "sem" + "grep-baseline.json",
+    "gitleaks-allowlist.toml", ".trivyignore", ".snyk", "pip-audit-ignore.txt",
+])
+def test_a_scanner_ignore_baseline_or_allowlist_file_fails(tmp_path, monkeypatch, capsys, rel):
+    assert _run(tmp_path, monkeypatch, {rel: "anything\n"}, []) == 2
+    assert f"{rel}: scanner ignore / baseline / allowlist file is not registered" in capsys.readouterr().err
+
+
+def test_ordinary_files_with_similar_names_do_not_fail(tmp_path, monkeypatch):
+    files = {name: "x\n" for name in (".gitignore", ".dockerignore", "docs/PERFORMANCE_BASELINE.md",
+                                      "scripts/phase9_baseline.py", "docs/gitleaks.md",
+                                      "node_modules/pkg/.gitleaksignore", ".git/info/.gitleaksignore")}
+    assert _run(tmp_path, monkeypatch, files, []) == 0
+
+
+def test_the_repository_has_no_scanner_ignore_file():
+    assert se.scanner_ignore_files(REPO) == []
