@@ -6,7 +6,7 @@ import uuid
 import bcrypt
 import logging
 from datetime import datetime, timedelta
-from jose import JWTError, jwt
+from app.core.jwt_codec import JWTError, decode_hs256, encode_hs256
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -126,7 +126,7 @@ def create_access_token(data, is_admin=False):
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
     payload["type"] = "access"
     payload["jti"] = str(uuid.uuid4())
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 def create_refresh_token(data):
     payload = data.copy()
@@ -134,7 +134,7 @@ def create_refresh_token(data):
     payload["iat"] = datetime.utcnow()   # issued-at — checked against tokens_revoked_at
     payload["type"] = "refresh"
     payload["jti"] = str(uuid.uuid4())
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 
 def _token_revoked(user, payload) -> bool:
@@ -171,11 +171,11 @@ def create_token_pair(user_id, role, email=""):
 def create_token(data, expires=None):
     payload = data.copy()
     payload["exp"] = datetime.utcnow() + (expires or ACCESS_EXPIRE_NORMAL)
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 def decode_token(token):
     try:
-        return jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        return decode_hs256(token, settings.SECRET_KEY)
     except JWTError:
         raise HTTPException(401, "Invalid or expired token")
 

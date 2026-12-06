@@ -36,7 +36,7 @@ Copyright © 2024–2026 Alliance Global Tech, Inc. All rights reserved.
 | ORM / DB driver    | SQLAlchemy 2.0.35 (async) + asyncpg 0.29.0                        |
 | Migrations         | Alembic 1.13.2                                                    |
 | Validation         | Pydantic 2.9.2 + pydantic-settings 2.5.2                          |
-| Auth / JWT         | python-jose[cryptography] 3.4.0 (HS256); passlib + bcrypt 4.0.1   |
+| Auth / JWT         | PyJWT[crypto] 2.15.1 via app/core/jwt_codec.py (HS256); passlib + bcrypt 4.0.1   |
 | HTTP client        | httpx 0.27.2                                                      |
 | AI                 | Anthropic SDK 0.39.0                                              |
 | Scheduling         | APScheduler 3.10.4                                                |

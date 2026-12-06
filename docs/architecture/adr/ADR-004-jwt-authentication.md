@@ -59,3 +59,23 @@ We adopted **JSON Web Tokens (JWT)** with the **HS256** algorithm, issued as an
   verifiers are introduced.
 - **Opaque tokens with introspection** — rejected: adds a per-request introspection
   round-trip without a compelling benefit for this architecture.
+
+## Amendment — 2026-12-05: JWT library replaced (decision unchanged)
+
+The decision above (HS256 application tokens, access + refresh pair, bcrypt) stands.
+What changed is the implementation named in it:
+
+- **python-jose is removed; PyJWT (`PyJWT[crypto]`, pinned in `requirements.txt`) replaces it.**
+  python-jose 3.5.0 is its final release and carries GHSA-3qf3-8w2g-rqmx and
+  GHSA-7jv8-hwmh-86qc (both critical, no patched version); its `ecdsa` dependency
+  carries GHSA-wj6h-64fc-37mp (no fix).
+- **`app/core/jwt_codec.py` is the only module that imports a JWT library.** The
+  algorithm is a literal inside each function (HS256 for application tokens, RS256
+  for the Entra ID token), the signing key is length-checked on every call, and only
+  `JWTError` leaves a decode function.
+- Token format is unchanged: tokens issued before the change verify after it, and
+  tokens issued after it are byte-identical to what the previous code would have issued.
+- Not amended here, and still inaccurate above: "role/email claims drive RBAC without
+  extra lookups". Since the role-change-revocation work the **database** role decides
+  (`app/core/security.py`, `require_role`); the token `role` claim only selects the
+  rate-limit tier and the access-token lifetime, and no `email` claim is issued.

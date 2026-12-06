@@ -2,7 +2,7 @@
 Authentication service — JWT tokens, password hashing, role management.
 """
 from datetime import datetime, timedelta, timezone
-from jose import JWTError, jwt
+from app.core.jwt_codec import JWTError, decode_hs256, encode_hs256
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -30,12 +30,15 @@ def create_token(data: dict, expires_minutes: int = None) -> str:
         minutes=expires_minutes or settings.ACCESS_TOKEN_EXPIRE_MINUTES
     )
     to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    # HS256 is fixed in app.core.jwt_codec; settings.ALGORITHM is no longer consulted,
+    # and a key under 32 bytes (including the app/config.py placeholder default) is
+    # refused there rather than used.
+    return encode_hs256(to_encode, settings.SECRET_KEY)
 
 
 def decode_token(token: str) -> dict:
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        payload = decode_hs256(token, settings.SECRET_KEY)
         return payload
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")

@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from jose import jwt, JWTError
+from app.core.jwt_codec import JWTError, decode_hs256, encode_hs256
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -100,7 +100,7 @@ def _create_reset_token(user_id: str, email: str, password_hash: str = "",
         "pwf": _pw_fingerprint(password_hash),
         "exp": datetime.utcnow() + (expires or RESET_TOKEN_EXPIRE),
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    return encode_hs256(payload, settings.SECRET_KEY)
 
 
 def _validate_password(password: str) -> str:
@@ -222,7 +222,7 @@ async def reset_password(
 
     # Decode and validate token
     try:
-        payload = jwt.decode(data.token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        payload = decode_hs256(data.token, settings.SECRET_KEY)
 
         if payload.get("type") != "password_reset":
             raise HTTPException(400, "Invalid reset token")
