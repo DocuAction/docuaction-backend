@@ -258,7 +258,77 @@ def test_the_caller_must_say_whether_the_snapshot_date_is_audited():
                                    assessment_date=date(2026, 12, 5), effective=EFFECTIVE)
 
 
+#: The order main (40c1c5b) performs a run's first steps in, read from
+#: quality_engine.run_quality_engine there: load the intake, add and flush the
+#: run row, build the dataset, THEN read the D-12 env override.
+MAIN_OPENING_ORDER = ["get_intake", "add:RceIngestionRun", "flush", "build_dataset",
+                      "read_env_as_of"]
+
+
+def _opening_order(monkeypatch, *, effective, assessment_as_of=None):
+    events = []
+
+    async def build(db, intake_id):
+        events.append("build_dataset")
+        return {}
+
+    def read_env():
+        events.append("read_env_as_of")
+        return None
+    monkeypatch.setattr(qe, "_build_dataset_context", build)
+    monkeypatch.setattr(qe, "_proposed_assessment_as_of", read_env)
+    monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", effective)
+    intake = types.SimpleNamespace(id=uuid.uuid4(), headers=[], source_metadata=dict(DECEMBER),
+                                   duplicate_of_intake_id=None)
+    db = _Session(intake, [], events)
+    try:
+        asyncio.run(qe.run_quality_engine(db, intake.id, assessment_as_of=assessment_as_of))
+        raised = None
+    except ValueError as exc:
+        raised = str(exc)
+    first_history = next((i for i, e in enumerate(events)
+                          if e == "add:RceRuleExecutionHistory"), len(events))
+    return events[:first_history], raised, db
+
+
+def test_default_run_performs_its_opening_steps_in_main_s_order(monkeypatch):
+    """T-08: with no effective date nothing is done earlier or later than main
+    does it. In particular the env override is read once, after the dataset."""
+    events, raised, _ = _opening_order(monkeypatch, effective=None)
+    assert raised is None
+    assert events == MAIN_OPENING_ORDER
+
+
+def test_default_run_refuses_a_future_date_exactly_where_main_does(monkeypatch):
+    """Main refuses after the run row is added and the dataset is built (nothing
+    is committed), and never reads the env override on that path. Unchanged."""
+    events, raised, db = _opening_order(monkeypatch, effective=None,
+                                        assessment_as_of=date.today() + timedelta(days=3))
+    assert "in the future" in raised
+    assert events == ["get_intake", "add:RceIngestionRun", "flush", "build_dataset"]
+    assert not db.committed and db.issue_rows == []
+
+
+def test_with_an_effective_date_the_env_override_is_still_read_exactly_once(monkeypatch):
+    events, raised, _ = _opening_order(monkeypatch, effective=EFFECTIVE)
+    assert raised is None
+    assert events.count("read_env_as_of") == 1
+    # resolved before the run row exists, because the run hash is INSERT-only
+    assert events.index("read_env_as_of") < events.index("add:RceIngestionRun")
+
+
+def test_the_default_path_source_keeps_main_s_statements():
+    src = open(qe.__file__, encoding="utf-8").read()
+    for statement in (
+            "        started_at=variant[\"started_at\"] if variant else datetime.utcnow(),",
+            "        pinned = assessment_as_of or _proposed_assessment_as_of()",
+            '    dataset["assessment_date"] = pinned or run.started_at.date()',
+            "    config_hash = rule_config_hash(rule_versions)"):
+        assert src.count(statement) == 1, statement
+
+
 def test_a_future_assessment_date_is_refused_before_anything_is_written(monkeypatch):
+    """Variant active: refused before the version is resolved or a row added."""
     monkeypatch.setattr(qr, "FMT_003_V1_1_EFFECTIVE", EFFECTIVE)
     intake = types.SimpleNamespace(id=uuid.uuid4(), headers=[], source_metadata=dict(DECEMBER),
                                    duplicate_of_intake_id=None)
@@ -323,19 +393,23 @@ class _Result:
 class _Session:
     """Just enough of AsyncSession for run_quality_engine. Records what is written."""
 
-    def __init__(self, intake, records):
+    def __init__(self, intake, records, events=None):
         self.intake, self.records = intake, records
         self.issue_rows, self.added, self.committed = [], [], False
+        self.events = events if events is not None else []
 
     async def get(self, model, key):
+        self.events.append("get_intake")
         return self.intake
 
     def add(self, obj):
         if getattr(obj, "id", None) is None:
             obj.id = uuid.uuid4()
         self.added.append(obj)
+        self.events.append("add:" + type(obj).__name__)
 
     async def flush(self):
+        self.events.append("flush")
         return None
 
     async def execute(self, statement, params=None):

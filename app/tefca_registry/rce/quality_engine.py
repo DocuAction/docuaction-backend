@@ -304,32 +304,37 @@ async def run_quality_engine(
     if intake is None:
         raise ValueError(f"No intake {intake_id}")
 
-    # Effective-dated rule variants are resolved ONCE, here, before the run row
-    # exists, so the run's hash, its per-rule history, every issue it writes and
-    # the summary it returns all carry the same resolved versions. Validation is
-    # here and not in the rule: a rule that raised per record would be swallowed
-    # below and the delivery would lose its findings. With no variant active
-    # (the default) `rule_versions` is empty and everything below is unchanged.
+    # ── effective-dated rule variants (FMT-003 1.1.0: PROPOSED, INERT) ──
+    # WHILE NO EFFECTIVE DATE IS SET (the shipped state) this block does
+    # nothing: `variant` stays None, `rule_versions` stays empty, and every
+    # statement below runs in the order main runs it, with main's values.
+    #
+    # ONCE A DATE IS SET the version is resolved here, before the run row
+    # exists, because `rule_config_hash` is written at INSERT and is not
+    # updatable afterwards (20260830_run_lifecycle_grant). Resolving it needs
+    # the assessment date, so in that state only, the future-date refusal and
+    # the D-12 env read happen here instead of after the dataset is built.
+    # The run's hash, its per-rule history, every issue it writes and the
+    # summary it returns then carry the one resolved value. Validation is here
+    # and not in the rule: a rule that raised per record would be swallowed
+    # below and the delivery would lose its findings.
     from app.tefca_registry.rce.quality_rules import (
         FMT_003_V1_1_EFFECTIVE, RULE_VERSIONS_KEY, run_rule_versions,
         validate_rule_versions)
-    # An explicit future date is a caller error and is refused rather than
-    # logged away (and before it could be used to resolve a version); the env
-    # path validates and logs inside its own reader.
-    if (assessment_as_of is not None
-            and assessment_as_of > datetime.now(timezone.utc).date()):
-        raise ValueError(
-            f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
-            f"a run cannot be assessed as of a date that has not happened.")
-    started_at = datetime.utcnow()
-    pinned = assessment_as_of or _proposed_assessment_as_of()
-    #: The date this run assesses as of, for the version gate. It is the same
-    #: value the rules get below (`run.started_at` IS `started_at`; that line is
-    #: kept as main wrote it because an NPI test pins its text).
-    assessed_as_of = pinned or started_at.date()
-    fmt_003 = resolve_fmt_003_for_run(intake, assessed_as_of)
-    rule_versions = run_rule_versions(fmt_003)
-    validate_rule_versions(rule_versions)
+    rule_versions: Dict[str, str] = {}
+    variant = None
+    if FMT_003_V1_1_EFFECTIVE is not None:
+        if (assessment_as_of is not None
+                and assessment_as_of > datetime.now(timezone.utc).date()):
+            raise ValueError(
+                f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
+                f"a run cannot be assessed as of a date that has not happened.")
+        variant = {"started_at": datetime.utcnow(),
+                   "pinned": assessment_as_of or _proposed_assessment_as_of()}
+        variant["fmt_003"] = resolve_fmt_003_for_run(
+            intake, variant["pinned"] or variant["started_at"].date())
+        rule_versions = run_rule_versions(variant["fmt_003"])
+        validate_rule_versions(rule_versions)
 
     config_hash = rule_config_hash(rule_versions)
     run = m.RceIngestionRun(
@@ -337,7 +342,7 @@ async def run_quality_engine(
         rule_set_version=RULE_SET_VERSION,
         rule_config_hash=config_hash,
         field_map_version=FIELD_MAP_VERSION,
-        started_at=started_at,
+        started_at=variant["started_at"] if variant else datetime.utcnow(),
         run_status="RUNNING",
         executed_by=executed_by,
     )
@@ -348,10 +353,19 @@ async def run_quality_engine(
     # Effective-dated rules (BR-NPI-TRTMNT-001) read the run's own date, so a
     # re-run of an old delivery is assessed as of today and says so — UNLESS a
     # pinned assessment-as-of date was supplied (D-12 proposal; explicit
-    # parameter wins over the env override, both inactive by default). The
-    # future-date refusal is above, before the run row is created.
+    # parameter wins over the env override, both inactive by default). An
+    # explicit future date is a caller error and is refused rather than logged
+    # away; the env path validates and logs inside its own reader.
+    if (assessment_as_of is not None
+            and assessment_as_of > datetime.now(timezone.utc).date()):
+        raise ValueError(
+            f"assessment_as_of={assessment_as_of.isoformat()} is in the future; "
+            f"a run cannot be assessed as of a date that has not happened.")
+    if variant:
+        pinned = variant["pinned"]      # read once, above; never read twice
+    else:
+        pinned = assessment_as_of or _proposed_assessment_as_of()
     dataset["assessment_date"] = pinned or run.started_at.date()
-    assert dataset["assessment_date"] == assessed_as_of
     if rule_versions:
         dataset[RULE_VERSIONS_KEY] = dict(rule_versions)
 
@@ -368,7 +382,7 @@ async def run_quality_engine(
         "br_npi_trtmnt_basis_active": _assessed >= BR_NPI_TRTMNT_EFFECTIVE,
         "six_case_logic_active": _assessed >= NPI_CASES_EFFECTIVE,
     }
-    if FMT_003_V1_1_EFFECTIVE is not None:
+    if variant:
         # Only once an effective date exists: which FMT-003 version this run
         # used and why, so a 1.0.0 result after activation is never silent
         # (e.g. reason "snapshot_date_absent"). Absent while the variant is
@@ -376,7 +390,7 @@ async def run_quality_engine(
         run.assessment_metadata = {
             **run.assessment_metadata,
             "fmt_003": {
-                **fmt_003.as_dict(),
+                **variant["fmt_003"].as_dict(),
                 "duplicate_of_intake_id": (
                     str(intake.duplicate_of_intake_id)
                     if getattr(intake, "duplicate_of_intake_id", None) else None),
