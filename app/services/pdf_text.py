@@ -254,7 +254,6 @@ def _has_pdf_header(path: Union[str, os.PathLike]) -> bool:
 
 
 _PDF_STRUCTURE = ("endobj", "startxref", "%%EOF")
-_PDF_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
 # C0 controls other than tab, LF, VT, FF, CR, plus DEL. Text files do not
 # contain them; compressed or binary data almost always does.
 # Both classes are written as raw strings with explicit escapes, so the
@@ -263,13 +262,41 @@ _PDF_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
 BINARY_CODE_POINTS = frozenset(range(0x00, 0x09)) | frozenset(range(0x0E, 0x20)) | frozenset({0x7F})
 _BINARY_BYTES = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
 _BINARY_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
-_PDF_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+
+
+# An object definition is "<number> <white space> <number> <white space> obj",
+# the first number not glued to a letter or digit before it and "obj" not
+# followed by a letter. It is looked for in the REVERSED content, where the
+# pattern begins with the literal keyword:
+#
+#   * a match attempt can only begin where "jbo" occurs, so runs of digits or
+#     white space elsewhere in the input are never examined at all;
+#   * from there the four classes (white space, digits, white space, digits)
+#     alternate and never overlap, so each attempt reads forward once;
+#   * attempts begin at different keywords and stop at the first character
+#     that fits no class, so no part of the input is read by more than a
+#     constant number of attempts.
+#
+# Time is therefore linear in the length of the input, whatever it contains.
+_PDF_OBJECT_REVERSED = re.compile(r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])")
+_PDF_OBJECT_REVERSED_BYTES = re.compile(rb"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])")
+
+
+def _has_pdf_object(value) -> bool:
+    """True when `value` (str or bytes) contains an object definition."""
+    if isinstance(value, str):
+        if "obj" not in value:
+            return False
+        return _PDF_OBJECT_REVERSED.search(value[::-1]) is not None
+    if b"obj" not in value:
+        return False
+    return _PDF_OBJECT_REVERSED_BYTES.search(value[::-1]) is not None
 
 
 def _bytes_contain_pdf(data: bytes) -> bool:
     """The same test as looks_like_pdf_source, on the raw bytes, so that no
     choice of text encoding can hide file syntax from it."""
-    if _PDF_MAGIC not in data or not _PDF_OBJECT_BYTES.search(data):
+    if _PDF_MAGIC not in data or not _has_pdf_object(data):
         return False
     return any(token.encode("ascii") in data for token in _PDF_STRUCTURE)
 
@@ -283,7 +310,7 @@ def looks_like_pdf_source(text: object) -> bool:
     """
     if not isinstance(text, str) or "%PDF-" not in text:
         return False
-    if not _PDF_OBJECT.search(text):
+    if not _has_pdf_object(text):
         return False
     return any(token in text for token in _PDF_STRUCTURE)
 

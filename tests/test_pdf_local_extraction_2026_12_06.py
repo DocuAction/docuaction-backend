@@ -1939,3 +1939,169 @@ def test_binary_control_classes_match_exactly_the_documented_code_points():
     for pattern in (pdf_text._BINARY_BYTES.pattern, pdf_text._BINARY_CHARS.pattern):
         text = pattern.decode("ascii") if isinstance(pattern, bytes) else pattern
         assert text == r"[\x00-\x08\x0e-\x1f\x7f]"             # escapes, not raw control characters
+
+
+# ── the PDF-object test: same answers as before, linear time ────────────────
+
+# The pattern this replaced, kept here only to prove the answers did not change.
+_PREVIOUS_OBJECT = re.compile(r"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+_PREVIOUS_OBJECT_BYTES = re.compile(rb"(?<![0-9A-Za-z])[0-9]+\s+[0-9]+\s+obj(?![A-Za-z])")
+
+OBJECT_SAMPLES = [
+    # positives
+    "1 0 obj", "12 0 obj\n<< >>", "x\n1 0 obj", "(3 0 obj)", "1\t0\r\nobj", "1   0   obj", "0000000001 00000 obj",
+    "%PDF-1.4\n1 0 obj\n<< >>\nendobj", "text. 7 0 obj<<", "1 0 obj1", "9 9 obj.", "a 1 0 obj", "é1 0 obj",
+    "1 0 obj",                                            # Unicode white space counts in text
+    # negatives
+    "", "obj", "0 obj", "1 0 object", "1 0 objx", "a1 0 obj", "x1 0 obj", "Z9 3 obj", "1 0obj", "10obj", "1 obj",
+    "1 0  ob j", "one 0 obj", "1 a obj", "1 0\nendobj", "Section 3 lists 4 objects.", "1 0 OBJ", "1.0 obj",
+    "the 3 obj", "1 0 objective", "12 34 56", "0 0 0 0 0", "   ", "0" * 50, "1 0 ob",
+]
+
+
+def test_object_test_gives_the_same_answer_as_the_pattern_it_replaced(tmp_path):
+    samples = list(OBJECT_SAMPLES)
+    samples.append(_text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes().decode("latin-1"))
+    samples.append(_ascii_pdf_source().decode("ascii"))
+    samples.extend(CP1252_SAMPLES.values())
+    samples.extend(blob.decode("latin-1") for blob in CP1252_NEGATIVES.values())
+    samples.extend("ordinary words. " * 50 + s for s in OBJECT_SAMPLES)
+    samples.extend(s + " trailing words" for s in OBJECT_SAMPLES)
+    positives = 0
+    for sample in samples:
+        expected = bool(_PREVIOUS_OBJECT.search(sample))
+        assert pdf_text._has_pdf_object(sample) is expected, sample[:60]
+        positives += expected
+        try:
+            data = sample.encode("ascii")
+        except UnicodeEncodeError:
+            data = sample.encode("latin-1", "ignore")
+        assert pdf_text._has_pdf_object(data) is bool(_PREVIOUS_OBJECT_BYTES.search(data)), sample[:60]
+    assert positives >= 30 and positives < len(samples) - 30       # both answers are exercised
+
+
+def test_object_test_answers_on_the_existing_positive_and_negative_files(tmp_path):
+    source = _text_pdf(tmp_path / "t.pdf", [WORDS]).read_bytes()
+    assert pdf_text._bytes_contain_pdf(source) and pdf_text.looks_like_pdf_source(source.decode("latin-1"))
+    assert pdf_text._bytes_contain_pdf(_ascii_pdf_source())
+    assert pdf_text._bytes_contain_pdf(b"An ordinary line of text.\n" * 4000 + _ascii_pdf_source())
+    for text in ("Files in this format begin with the marker %PDF- followed by a version number. " * 5,
+                 "Section 3 lists 4 objects. The %PDF- prefix is described in the annex. " * 5):
+        assert not pdf_text.looks_like_pdf_source(text) and not pdf_text._bytes_contain_pdf(text.encode("ascii"))
+    for sample in CP1252_SAMPLES.values():
+        assert not pdf_text._bytes_contain_pdf(sample.encode("cp1252"))
+
+
+PATHOLOGICAL = {
+    "digits": lambda n: "0" * n,
+    "space_then_digits": lambda n: " " + "0" * n,
+    "digit_space_pairs": lambda n: "0 " * (n // 2),
+    "digit_then_long_space_runs": lambda n: ("0" + " " * 999) * (n // 1000),
+    "number_number_number": lambda n: ("12 34 56\n") * (n // 9),
+    "number_space_number_space": lambda n: "1 2 " * (n // 4) + "ob",
+    "almost_objects": lambda n: "a1 0 obj" * (n // 8),
+    "half_objects": lambda n: "0 obj " * (n // 6),
+    "obj_only": lambda n: "obj" * (n // 3),
+    "white_space": lambda n: " \t\r\n" * (n // 4),
+    "digits_tabs": lambda n: "0\t" * (n // 2) + "x",
+    "punctuated_digits": lambda n: "-0" * (n // 2),
+    "separators_before_digit_runs": lambda n: (" " + "7" * 4095) * (n // 4096),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
+def test_object_test_is_linear_on_pathological_input(name):
+    """Four megabytes built to make a backtracking matcher work hard must be
+    answered in well under a second, as text and as bytes, and four times the
+    input must not cost anything like sixteen times the time."""
+    import time
+
+    def _timed(size):
+        body = PATHOLOGICAL[name](size)
+        # Marker, keyword and trailer are all present, so the object test
+        # itself has to go over the input; the keyword sits after the runs.
+        text = "%PDF- " + body + " x obj %%EOF"
+        data = text.encode("ascii")
+        best = None
+        for _ in range(3):
+            started = time.perf_counter()
+            a = pdf_text.looks_like_pdf_source(text)
+            b = pdf_text._bytes_contain_pdf(data)
+            elapsed = time.perf_counter() - started
+            best = elapsed if best is None else min(best, elapsed)
+        assert a is False and b is False
+        return best
+
+    small = _timed(1_000_000)
+    large = _timed(4_000_000)
+    assert large < 1.0, (name, large)
+    assert large < max(small, 0.005) * 10, (name, small, large)     # linear would be about 4x
+
+
+def test_whole_text_reader_is_fast_on_pathological_digit_and_space_runs(tmp_path):
+    import time
+
+    f = tmp_path / "runs.txt"
+    f.write_bytes(b"notes on %PDF- " + b"0 " * 1_500_000 + b"0" * 1_000_000 + b" " * 1_000_000 + b"x obj %%EOF")
+    started = time.perf_counter()
+    text = _run(document_extractor.extract_text(str(f), "txt"))
+    assert time.perf_counter() - started < 1.0
+    assert text.startswith("notes on %PDF- 0 0 ")                  # odd, but text: read, not refused
+    # The same runs ending in a real object definition are PDF syntax, and are refused as quickly.
+    f.write_bytes(b"notes on %PDF- " + b"0 " * 1_500_000 + b"0" * 1_000_000 + b" " * 1_000_000 + b"obj %%EOF")
+    started = time.perf_counter()
+    assert _refused(f, "txt").status is PdfStatus.UNSUPPORTED_CONTENT
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("build", [
+    lambda n: "1 " + " " * n + "obj",                              # one number, then a huge white-space run
+    lambda n: "7" * n + " 0 obj",                                  # a huge number: a real match, found at once
+    lambda n: "1 " + "9" * n + "  obj",
+    lambda n: "a" + "5" * n + " 0 obj",                            # huge number glued to a letter: no match
+    lambda n: ("a1 0 obj " * (n // 9)),                            # many near-misses
+    lambda n: ("1 0 object " * (n // 11)),
+])
+def test_object_test_handles_long_runs_next_to_the_keyword_quickly(build):
+    import time
+
+    text = "%PDF- " + build(3_000_000) + " %%EOF"
+    started = time.perf_counter()
+    as_text = pdf_text.looks_like_pdf_source(text)
+    as_bytes = pdf_text._bytes_contain_pdf(text.encode("ascii"))
+    assert time.perf_counter() - started < 2.0
+    assert as_text is as_bytes is bool(_PREVIOUS_OBJECT.search(text[:200] + text[-200:]) or
+                                       _PREVIOUS_OBJECT.search(text))
+
+
+def test_object_pattern_is_not_run_without_the_keyword(monkeypatch):
+    class _Never:
+        def search(self, value):
+            raise AssertionError("pattern run on content that cannot contain an object definition")
+
+    monkeypatch.setattr(pdf_text, "_PDF_OBJECT_REVERSED", _Never())
+    monkeypatch.setattr(pdf_text, "_PDF_OBJECT_REVERSED_BYTES", _Never())
+    assert pdf_text.looks_like_pdf_source("%PDF- " + "0 " * 1000 + "%%EOF") is False
+    assert pdf_text._bytes_contain_pdf(b"%PDF- " + b"0 " * 1000 + b"%%EOF") is False
+
+
+def test_every_pattern_in_the_reader_is_reviewed_and_pinned():
+    """Every compiled pattern in pdf_text, pinned so that adding or changing
+    one is a deliberate act. The only patterns with open-ended repeats are
+    the reversed object pattern (keyword-anchored, see its comment) and one
+    run of a single class with nothing after it."""
+    src = (ROOT / "app" / "services" / "pdf_text.py").read_text(encoding="utf-8")
+    patterns = sorted(re.findall(r're\.compile\(rb?"((?:[^"\\]|\\.)*)"\)', src))
+    assert len(patterns) == src.count("re.compile(")
+    assert patterns == sorted([
+        r"[\x00-\x08\x0e-\x1f\x7f]", r"[\x00-\x08\x0e-\x1f\x7f]",
+        r"[\x81\x8d\x8f\x90\x9d]",
+        r"[\x80-\xff]{5,}",
+        r"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}",
+        r"^[a-z0-9_]{1,64}$",
+        r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
+        r"(?<![A-Za-z])jbo\s+[0-9]+\s+[0-9]+(?![0-9A-Za-z])",
+    ])
+    open_ended = [p for p in patterns if re.search(r"(?<!\\)[+*]", p)]
+    assert all(p.startswith("(?<![A-Za-z])jbo") for p in open_ended) and len(open_ended) == 2
+    assert "_PDF_OBJECT = " not in src and "_PDF_OBJECT_BYTES" not in src
