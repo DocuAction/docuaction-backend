@@ -25,14 +25,21 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
         except OSError:
             pass
     if not result.ok:
-        raise DocumentExtractionError(result.status, result.limit)
+        raise DocumentExtractionError(result.status, result.limit, group="pdf")
     return result.text
 
 
 def extract_text_from_docx(file_bytes: bytes) -> str:
-    """Extract text from a Word document (paragraphs, then table rows)."""
+    """Extract text from a Word document (paragraphs, then table rows).
+
+    Raises DocumentExtractionError (limit_exceeded) when the archive is larger,
+    or declares more uncompressed data, than this service accepts.
+    """
     from docx import Document
 
+    from app.services.pdf_text import check_office_archive_bytes
+
+    check_office_archive_bytes(file_bytes)
     doc = Document(io.BytesIO(file_bytes))
     text_parts = []
     for para in doc.paragraphs:

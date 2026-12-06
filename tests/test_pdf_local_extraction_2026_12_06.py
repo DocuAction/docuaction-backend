@@ -1408,7 +1408,9 @@ def test_http_oversize_file_is_refused_at_upload_with_the_processing_answer(
     body = response.json()
     assert response.status_code == 413, response.text
     assert body["code"] == "DOCUMENT_LIMIT_EXCEEDED"
-    assert body["error"] == pdf_text.USER_MESSAGES[PdfStatus.LIMIT_EXCEEDED]
+    assert body["error"] == (pdf_text.USER_MESSAGES[PdfStatus.LIMIT_EXCEEDED] if group == "pdf"
+                             else pdf_text.FILE_LIMIT_MESSAGE)
+    assert ("PDF" in body["error"]) is (group == "pdf")
     assert (body["limit"], body["limit_value"], body["limit_unit"], body["file_type_group"]) == (
         "file_size", len(data) - 1, "bytes", group)
     assert "retry_after_seconds" not in body and "document_id" not in body
@@ -2372,3 +2374,82 @@ def test_utf8_marks_and_symbols_inside_legacy_text_refuse_the_windows_1252_readi
     assert _refused(f, declared).status is PdfStatus.UNSUPPORTED_CONTENT
     # The legacy text alone is still read with the setting on.
     assert pdf_text._cp1252_text(legacy * 40, False) is not None
+
+
+# ── the bytes helper used by the resume / proposal routers ──────────────────
+
+def test_docx_bytes_helper_refuses_an_archive_that_expands_past_the_limit(tmp_path, monkeypatch):
+    docx = pytest.importorskip("docx")
+
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1_000_000, raising=False)
+    bomb = _zip_with(tmp_path / "big.docx", [(f"word/part{i}.xml", b"\0" * 1_000_000) for i in range(5)]).read_bytes()
+    assert len(bomb) < 50_000
+
+    def _reader(*args, **kwargs):
+        raise AssertionError("the reader must not open an archive that is over the limit")
+
+    monkeypatch.setattr(docx, "Document", _reader)
+    for call in (lambda: doc_extract.extract_text_from_docx(bomb), lambda: doc_extract.extract_text(bomb, "CV.docx")):
+        with pytest.raises(DocumentExtractionError) as exc:
+            call()
+        assert (exc.value.status, exc.value.limit, exc.value.http_status, exc.value.group) == (
+            PdfStatus.LIMIT_EXCEEDED, "expanded_size", 413, "office")
+    # Over the upload size itself.
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 1000, raising=False)
+    with pytest.raises(DocumentExtractionError) as exc:
+        doc_extract.extract_text_from_docx(bomb)
+    assert exc.value.limit == "file_size"
+
+
+def test_docx_bytes_helper_still_reads_an_ordinary_document():
+    docx = pytest.importorskip("docx")
+
+    document = docx.Document()
+    document.add_paragraph("A synthetic paragraph for the bytes helper.")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    pdf_text.check_office_archive_bytes(buffer.getvalue())         # no error
+    pdf_text.check_office_archive_bytes(b"\xd0\xcf\x11\xe0 not a zip")  # left to the reader
+    assert "synthetic paragraph" in doc_extract.extract_text_from_docx(buffer.getvalue())
+
+
+def test_doc_extract_docx_callers_are_synchronous_so_the_check_is_in_the_helper():
+    """The routers that use this helper call it directly from their handlers
+    and are not mounted in app.main; the bound is applied inside the helper."""
+    main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    src = (ROOT / "app" / "services" / "doc_extract.py").read_text(encoding="utf-8")
+    body = src.split("def extract_text_from_docx", 1)[1].split("\ndef ", 1)[0]
+    assert body.index("check_office_archive_bytes(file_bytes)") < body.index("Document(io.BytesIO(file_bytes))")
+    for router in ("ai_analysis", "ats", "ats_agent", "proposal_library", "staffing"):
+        assert f"routers.{router}" not in main_src and f"routers import {router}" not in main_src
+
+
+# ── a size refusal names the right kind of file ─────────────────────────────
+
+@pytest.mark.parametrize("limit, group, says_pdf", [
+    ("expanded_size", "office", False), ("file_size", "office", False), ("file_size", "text", False),
+    ("file_size", "image", False), ("file_size", "other", False), ("file_size", None, False),
+    ("file_size", "pdf", True), ("pages", "pdf", True), ("pages", None, True), ("time", None, True),
+    ("memory", None, True), ("parser", None, True), (None, None, True),
+])
+def test_limit_message_says_pdf_only_for_a_pdf(limit, group, says_pdf):
+    error = DocumentExtractionError(PdfStatus.LIMIT_EXCEEDED, limit, group=group)
+    assert error.user_message and error.http_status == 413
+    assert ("PDF" in error.user_message) is says_pdf
+    assert (error.user_message == pdf_text.FILE_LIMIT_MESSAGE) is (not says_pdf)
+    assert error.user_message == pdf_text.user_message(PdfStatus.LIMIT_EXCEEDED, limit, group)
+
+
+def test_other_messages_do_not_depend_on_the_group():
+    for status in PdfStatus:
+        if status in (PdfStatus.LIMIT_EXCEEDED, PdfStatus.TEXT_EXTRACTED):
+            continue
+        assert pdf_text.user_message(status, None, "office") == pdf_text.user_message(status) != ""
+
+
+def test_http_office_size_refusal_does_not_call_the_file_a_pdf(http2, tmp_path, monkeypatch):
+    data = _zip_with(tmp_path / "big.docx", [(f"word/p{i}.xml", b"\0" * 300_000) for i in range(5)]).read_bytes()
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_UPLOAD_BYTES", 200_000, raising=False)
+    response = _post(http2, "big.docx", data)
+    assert response.status_code == 413, response.text
+    assert "PDF" not in response.json()["error"] and response.json()["error"] == pdf_text.FILE_LIMIT_MESSAGE
