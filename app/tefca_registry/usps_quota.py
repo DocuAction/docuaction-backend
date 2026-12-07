@@ -410,8 +410,8 @@ class PostgresQuotaLimiter:
 
     async def acquire(self) -> QuotaDecision:
         now = self._clock()
-        self._last_answer_at = now
         if now < self._local_blocked_until:
+            self._last_answer_at = now
             self._last_retry_in_s = self._local_blocked_until - now
             return self._counters.note(QuotaDecision(False, STATE_RETRY_AFTER,
                                                      self._last_retry_in_s))
@@ -431,6 +431,7 @@ class PostgresQuotaLimiter:
             return self._unavailable(exc)
 
         self._last_error = None
+        self._last_answer_at = self._clock()      # the wait is as of the answer
         self._last_used = answer.get("used")
         if granted:
             self._last_retry_in_s = 0.0

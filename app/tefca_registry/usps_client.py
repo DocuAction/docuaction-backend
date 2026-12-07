@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 import uuid
 from datetime import timezone
@@ -400,11 +401,10 @@ def _retry_after_seconds(value: Optional[str], *, now: float) -> Optional[float]
     if not value or not value.strip():
         return None
     text = value.strip()
-    if not text.isascii():              # float() would read full-width digits
-        return None
-    try:
+    # Plain ASCII digits only: float() would also read "1e0" or full-width digits.
+    if re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", text):
         seconds = float(text)
-    except ValueError:
+    else:
         try:
             when = email.utils.parsedate_to_datetime(text)
         except (TypeError, ValueError, IndexError, OverflowError):
@@ -942,6 +942,11 @@ class USPSClient:
                     publish = getattr(self.address_quota, "publish_block", None)
                     if retry_after and publish is not None:
                         await publish(retry_after)
+                        if not fits(delay):
+                            # Publishing used the time the wait needed. Report the
+                            # reply USPS gave, not a deadline, and keep the block.
+                            await self._block(self.address_quota, retry_after)
+                            return resp, None, None
                     await self._sleep(delay)
                     waited += delay
                     attempt += 1

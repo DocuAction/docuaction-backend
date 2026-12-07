@@ -117,3 +117,40 @@ def test_the_reported_retry_wait_counts_down():
 @pytest.mark.parametrize("header", ["１２", "٣"])
 def test_non_ascii_digits_are_not_a_retry_after(header):
     assert uc._retry_after_seconds(header, now=0.0) is None
+
+
+@pytest.mark.parametrize("header", ["1e0", "+5", "1_0", "5."])
+def test_only_plain_digits_are_a_retry_after_number(header):
+    assert uc._retry_after_seconds(header, now=0.0) is None
+
+
+def test_a_slow_publish_reports_the_rate_limit_not_a_deadline():
+    clock = Clock()
+
+    class SlowStore(Store):
+        async def block(self, product, seconds):
+            self.blocks.append(seconds)
+            clock.t += 0.3
+
+    store = SlowStore()
+    client, calls = _client(
+        lambda n: httpx.Response(429, headers={"Retry-After": "3"}), clock=clock,
+        check_deadline_s=3.2,
+        address_quota=PostgresQuotaLimiter("addresses", 60, store=store, clock=clock),
+        token_quota=PostgresQuotaLimiter("oauth", 60, store=Store(), clock=clock))
+    result = _check(client)
+    assert result.failure_kind == uc.FAILURE_RATE_LIMITED and calls["address"] == 1
+    assert client.address_quota.snapshot()["retry_after_block"] is True
+
+
+def test_the_reported_wait_is_measured_from_the_stores_answer():
+    clock = Clock()
+
+    class LateStore(Store):
+        async def acquire(self, product, limit, window_s):
+            clock.t += 2
+            return {"granted": False, "blocked_s": 1}
+
+    limiter = PostgresQuotaLimiter("addresses", 60, store=LateStore(), clock=clock)
+    asyncio.run(limiter.acquire())
+    assert limiter.snapshot()["retry_in_s"] == 1
