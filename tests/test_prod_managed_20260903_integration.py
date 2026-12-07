@@ -70,6 +70,9 @@ def old_tree(tmp_path_factory):
     target = tmp_path_factory.mktemp("old_tree")
     with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
         tar.extractall(target, filter="data")
+    # That tree imports python-jose, since replaced. Only its import is needed here, never a token operation.
+    (target / "jose").mkdir()
+    (target / "jose" / "__init__.py").write_text("JWTError = Exception\njwt = jwk = None\n", encoding="utf-8")
     return str(target)
 
 

@@ -86,6 +86,42 @@ assert not set(CHAIN_ALTERS) & conv.AREA1_OWNER_TABLES, "Area-1 tables are never
 assert not set(CHAIN_REFERENCES) & (set(CHAIN_ALTERS) | conv.AREA1_OWNER_TABLES)
 assert TEMPORARY_INSERT_TABLE not in set(CHAIN_ALTERS) | conv.AREA1_OWNER_TABLES
 
+#: Every statement the owner-run steps execute, written out in full: what is reviewed is what runs.
+_GRANT_SCHEMA = text("GRANT USAGE, CREATE ON SCHEMA public TO docuaction_owner")
+_TO_OWNER = {
+    "rce_curated_records": text("ALTER TABLE public.rce_curated_records OWNER TO docuaction_owner"),
+    "tefca_reg_entities": text("ALTER TABLE public.tefca_reg_entities OWNER TO docuaction_owner"),
+    "tefca_entity_contacts": text("ALTER TABLE public.tefca_entity_contacts OWNER TO docuaction_owner"),
+    "rce_issues": text("ALTER TABLE public.rce_issues OWNER TO docuaction_owner"),
+    "report_export_jobs": text("ALTER TABLE public.report_export_jobs OWNER TO docuaction_owner"),
+    "review_records": text("ALTER TABLE public.review_records OWNER TO docuaction_owner"),
+}
+_APP_DML = {
+    "rce_curated_records": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.rce_curated_records TO docuaction_app"),
+    "tefca_reg_entities": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.tefca_reg_entities TO docuaction_app"),
+    "tefca_entity_contacts": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.tefca_entity_contacts TO docuaction_app"),
+    "rce_issues": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.rce_issues TO docuaction_app"),
+    "report_export_jobs": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.report_export_jobs TO docuaction_app"),
+    "review_records": text("GRANT SELECT, INSERT, UPDATE, DELETE ON public.review_records TO docuaction_app"),
+}
+_TO_APP = {
+    "rce_curated_records": text("ALTER TABLE public.rce_curated_records OWNER TO docuaction_app"),
+    "tefca_reg_entities": text("ALTER TABLE public.tefca_reg_entities OWNER TO docuaction_app"),
+    "tefca_entity_contacts": text("ALTER TABLE public.tefca_entity_contacts OWNER TO docuaction_app"),
+    "rce_issues": text("ALTER TABLE public.rce_issues OWNER TO docuaction_app"),
+    "report_export_jobs": text("ALTER TABLE public.report_export_jobs OWNER TO docuaction_app"),
+    "review_records": text("ALTER TABLE public.review_records OWNER TO docuaction_app"),
+}
+_GRANT_REFERENCES = (
+    text("GRANT REFERENCES ON public.audit_logs TO docuaction_owner"),
+    text("GRANT REFERENCES ON public.tefca_entity_versions TO docuaction_owner"),
+    text("GRANT REFERENCES ON public.tefca_entity_relationships TO docuaction_owner"),
+)
+_GRANT_TEMPORARY = text("GRANT INSERT ON public.tefca_reg_audit_log TO docuaction_owner")
+_REVOKE_TEMPORARY = text("REVOKE INSERT ON public.tefca_reg_audit_log FROM docuaction_owner")
+assert (OWNER_ROLE, APP_ROLE) == ("docuaction_owner", "docuaction_app"), "the statements above name the roles"
+assert set(_TO_OWNER) == set(_APP_DML) == set(_TO_APP) == set(CHAIN_ALTERS)
+
 
 def _refuse(message):
     raise SystemExit("REFUSED (managed gate 20260903): " + message)
@@ -248,14 +284,14 @@ def prepare(engine, become_role=None):
     with engine.begin() as conn:
         conv._become(conn, become_role)
         state = gate(conn)
-        conn.execute(text(f'GRANT USAGE, CREATE ON SCHEMA public TO "{OWNER_ROLE}"'))
+        conn.execute(_GRANT_SCHEMA)
         for table in CHAIN_ALTERS:
             if table in state["to_reown"]:
-                conn.execute(text(f'ALTER TABLE public."{table}" OWNER TO "{OWNER_ROLE}"'))
-            conn.execute(text(f'GRANT SELECT, INSERT, UPDATE, DELETE ON public."{table}" TO "{APP_ROLE}"'))
-        for table in CHAIN_REFERENCES:
-            conn.execute(text(f'GRANT REFERENCES ON public."{table}" TO "{OWNER_ROLE}"'))
-        conn.execute(text(f'GRANT INSERT ON public."{TEMPORARY_INSERT_TABLE}" TO "{OWNER_ROLE}"'))
+                conn.execute(_TO_OWNER[table])
+            conn.execute(_APP_DML[table])
+        for statement in _GRANT_REFERENCES:
+            conn.execute(statement)
+        conn.execute(_GRANT_TEMPORARY)
         gate(conn, after_prepare=True)      # proven inside the same transaction
         print(f"MANAGED PREPARE applied: temporarily re-owned for the chain={state['to_reown']}, "
               f"REFERENCES on {list(CHAIN_REFERENCES)}, temporary INSERT on {TEMPORARY_INSERT_TABLE}. "
@@ -272,8 +308,8 @@ def abort_prepare(engine, become_role=None):
         owners = _owners(conn)
         returned = [t for t in CHAIN_ALTERS if owners.get(t) == OWNER_ROLE]
         for table in returned:
-            conn.execute(text(f'ALTER TABLE public."{table}" OWNER TO "{APP_ROLE}"'))
-        conn.execute(text(f'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"'))
+            conn.execute(_TO_APP[table])
+        conn.execute(_REVOKE_TEMPORARY)
         print(f"ABORT applied: returned to {APP_ROLE}={returned}; temporary INSERT removed.")
 
 
@@ -339,7 +375,7 @@ def finalize(engine, become_role=None):
     conv.finalize_ownership(engine, become_role=become_role)
     with engine.begin() as conn:
         conv._become(conn, become_role)
-        conn.execute(text(f'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"'))
+        conn.execute(_REVOKE_TEMPORARY)
         verify_runtime_privileges(conn)
 
 

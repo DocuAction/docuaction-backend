@@ -3,7 +3,6 @@ import ast
 import importlib.util
 import io
 import os
-import re
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROFILE = os.path.join(REPO, "scripts", "prod_managed_profile_20260903.py")
@@ -42,18 +41,27 @@ def test_no_destructive_sql_stamp_or_role_creation():
         assert banned not in up, banned
 
 
-def test_grants_and_revokes_are_exactly_the_pinned_set():
-    code = _code()
-    grants = sorted(re.findall(r"text\(f?['\"]((?:GRANT|REVOKE)[^\n]*?)['\"]\)", code))
-    assert grants == sorted([
-        'GRANT USAGE, CREATE ON SCHEMA public TO "{OWNER_ROLE}"',
-        'GRANT SELECT, INSERT, UPDATE, DELETE ON public."{table}" TO "{APP_ROLE}"',
-        'GRANT REFERENCES ON public."{table}" TO "{OWNER_ROLE}"',
-        'GRANT INSERT ON public."{TEMPORARY_INSERT_TABLE}" TO "{OWNER_ROLE}"',
-        'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"',
-        'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"',
-    ])
-    assert not re.search(r'GRANT "', code), "no role-membership grant"
+def test_every_write_statement_is_a_literal_and_exactly_the_pinned_set():
+    tree = ast.parse(_read("scripts", "prod_managed_profile_20260903.py"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "text"]
+    assert all(isinstance(c.args[0], ast.Constant) for c in calls), "no composed SQL"
+    writes = sorted(c.args[0].value for c in calls if c.args[0].value.split()[0] in ("GRANT", "REVOKE", "ALTER"))
+    altered = ("rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts", "rce_issues",
+               "report_export_jobs", "review_records")
+    expected = ["GRANT USAGE, CREATE ON SCHEMA public TO docuaction_owner",
+                "GRANT INSERT ON public.tefca_reg_audit_log TO docuaction_owner",
+                "REVOKE INSERT ON public.tefca_reg_audit_log FROM docuaction_owner"]
+    expected += [f"GRANT REFERENCES ON public.{t} TO docuaction_owner"
+                 for t in ("audit_logs", "tefca_entity_versions", "tefca_entity_relationships")]
+    for t in altered:
+        expected += [f"ALTER TABLE public.{t} OWNER TO docuaction_owner",
+                     f"ALTER TABLE public.{t} OWNER TO docuaction_app",
+                     f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.{t} TO docuaction_app"]
+    assert writes == sorted(expected)
+    module = _module()
+    for mapping in (module._TO_OWNER, module._APP_DML, module._TO_APP):
+        for table, statement in mapping.items():
+            assert f"public.{table} " in str(statement), "each key runs the statement for its own table"
 
 
 def test_pinned_sets():
@@ -71,11 +79,11 @@ def test_each_write_step_is_gated_and_dry_run_is_default():
     for flag in ("prepare", "migration", "finalize", "abort"):
         assert f"if not args.i_understand_{flag}_writes:" in code
     gate = _func("gate")
-    for banned in ("GRANT ", "REVOKE", "OWNER TO", "ALTER ", "command.upgrade"):
+    for banned in ("GRANT ", "REVOKE", "OWNER TO", "ALTER ", "command.upgrade", "_GRANT", "_TO_", "_APP_DML", "_REVOKE"):
         assert banned not in gate, f"the gate must be read-only ({banned!r})"
     migrate = _func("managed_migrate")
     assert "gate(conn, after_prepare=True)" in migrate and "_prove_managed_migration_identity" in migrate
-    assert "OWNER TO" not in migrate
+    assert not any(name in migrate for name in ("_TO_OWNER", "_TO_APP", "_GRANT", "_APP_DML", "_REVOKE"))
     finalize = _func("finalize")
     assert finalize.index("if rows != heads") < finalize.index("finalize_ownership"), "head check before any change"
 
