@@ -689,8 +689,9 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
     # The child gets no application secret: only what an interpreter needs to
     # start. No API key, database URL or signing key is inherited.
     env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}
-    # JSON with ensure_ascii is at most 6 bytes per character, plus the envelope.
-    cap = limits.max_chars * 6 + 4096
+    # JSON with ensure_ascii is at most 12 bytes per character (a character beyond
+    # the BMP is written as two six-byte escapes), plus the envelope.
+    cap = limits.max_chars * 12 + 4096
 
     slots = _worker_slots()
     # A short wait: the caller holds a thread while it waits, and the answer
@@ -713,7 +714,17 @@ def _run_worker(path: str, limits: PdfLimits) -> PdfResult:
 
         sink: list = []
         reader = threading.Thread(target=_read_bounded, args=(proc.stdout, cap, sink), daemon=True)
-        reader.start()
+        try:
+            reader.start()
+        except RuntimeError:                # no thread to be had: do not leave the child
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            proc.stdout.close()
+            logger.error("pdf text reader thread could not be started")
+            return PdfResult(PdfStatus.SERVICE_UNAVAILABLE, reason="worker_unavailable")
         # The child also watches the clock between pages; the grace second
         # lets it report "time" itself before it is killed.
         reader.join(limits.max_seconds + 1.0)

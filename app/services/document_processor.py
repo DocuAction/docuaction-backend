@@ -140,8 +140,8 @@ def _extract_excel(file_path: str) -> dict:
                 rows = 0
                 for row in ws.iter_rows(values_only=True):
                     row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
-                    if not row_text.strip():
-                        continue
+                    if not any(cell is not None and str(cell).strip() for cell in row):
+                        continue            # separators alone are not content
                     if rows >= EXCEL_MAX_ROWS_PER_SHEET:
                         text_parts.append("... (truncated)")
                         truncated = True

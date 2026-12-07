@@ -159,7 +159,9 @@ def mask_pii(text: str, log_types: bool = True) -> Tuple[str, int]:
     total_count = 0
     type_counts = {}
 
-    for pattern, replacement, pii_type in PATTERNS:
+    # E-mail first: a number rule applied to the part before the "@" would break
+    # the address and leave its domain unmasked.
+    for pattern, replacement, pii_type in sorted(PATTERNS, key=lambda rule: rule[2] != 'EMAIL'):
         if pii_type == 'EMAIL':
             spans = _email_spans(masked)
             count = len(spans)
