@@ -59,6 +59,9 @@ RUN_MINUTE = 1                     # :01 → 12:01 AM ET daily delivery
 PREVIEW_HOUR = 20                  # Sunday 8 PM ET preview
 MAX_CYCLE_ATTEMPTS = 3             # retries per cycle before alerting
 RETRY_BACKOFF_S = 90               # wait between cycle retries
+# Waits of RETRY_BACKOFF_S for a non-e-mailing cycle that holds the engine's
+# guard. Together they must exceed engine.CYCLE_LOCK_TTL.
+MAX_GUARD_WAITS = 3
 MIN_VALID_ARTICLES = 1             # a real briefing must carry at least this many
 # A late job is still worth running any time before the team needs it. 5 hours
 # means a job scheduled for 1 AM still fires up to 6 AM if the scheduler was busy.
@@ -372,8 +375,9 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
     """Run a daily cycle with retries; alert ALERT_EMAIL if it ultimately fails.
 
     A run counts as failed if it raises, returns an explicit error, or comes back
-    with no articles in the briefing. 'already_running' is treated as success —
-    another worker has it. Returns the last result dict (possibly an error dict).
+    with no articles in the briefing. 'already_running' is treated as success when
+    nothing is to be sent, or the running cycle sends. A delivery waits out a
+    running cycle that does not send. Returns the last result dict (possibly an error dict).
     """
     from app.bulletin_intelligence.engine import run_daily_cycle, get_agency
 
@@ -383,6 +387,7 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
         return {"error": f"agency {agency_id} not registered"}
 
     last_error = ""
+    guard_waits = 0  # counted apart from the attempts, which stay for real failures
     for attempt in range(1, MAX_CYCLE_ATTEMPTS + 1):
         try:
             logger.info(f"{label}: {agency.name} attempt {attempt}/{MAX_CYCLE_ATTEMPTS} "
@@ -394,9 +399,23 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
                               send_if_claim_unavailable=send_if_claim_unavailable)
             result = await run_daily_cycle(**kwargs)
 
+            # A manual run that e-mails nothing must not stand in for the
+            # delivery. The delivery claim still allows only one e-mail.
+            while (auto_deliver and result.get("status") == "already_running"
+                   and not result.get("delivering") and guard_waits < MAX_GUARD_WAITS):
+                guard_waits += 1
+                logger.info(f"{label}: a cycle that sends no e-mail is running for "
+                            f"{agency_id} — waiting ({guard_waits}/{MAX_GUARD_WAITS})")
+                await asyncio.sleep(RETRY_BACKOFF_S)
+                result = await run_daily_cycle(**kwargs)
+
             if result.get("status") == "already_running":
-                logger.info(f"{label}: cycle already running for {agency_id} — leaving it")
-                return result
+                if not auto_deliver or result.get("delivering"):
+                    logger.info(f"{label}: cycle already running for {agency_id} — leaving it")
+                    return result
+                last_error = "another cycle was still running; nothing was e-mailed"
+                logger.error(f"{label}: {last_error}")
+                break
 
             count = result.get("in_briefing", result.get("article_count", 0)) or 0
             if result.get("error"):

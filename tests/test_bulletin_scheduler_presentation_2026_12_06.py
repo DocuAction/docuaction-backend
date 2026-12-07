@@ -260,8 +260,8 @@ async def test_a_delivery_error_is_not_a_failure_for_a_preview_run(harness):
 
 
 async def test_a_cycle_already_running_elsewhere_is_left_alone(harness):
-    harness.results = [{"status": "already_running"}]
-    assert (await _run()) == {"status": "already_running"}
+    harness.results = [{"status": "already_running", "delivering": True}]
+    assert (await _run()) == {"status": "already_running", "delivering": True}
     assert len(harness.calls) == 1 and harness.sleeps == [] and harness.alerts == []
 
 
