@@ -1062,3 +1062,56 @@ def test_a_guard_trigger_with_fewer_events_does_not_count(fixture_db, old_tree):
     _sql(su, f"drop trigger {name} on review_decision_events")
     _sql(su, definition)
     _finalize(fixture_db)
+
+
+def test_the_application_must_be_able_to_take_ownership_back(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    revoke, grant = ("revoke create on schema public from docuaction_app",
+                     "grant create on schema public to docuaction_app")
+    _sql(su, revoke)
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "lacks CREATE on schema public" in out, out[-900:]
+    assert _state_of_world(su) == before
+    _sql(su, grant)
+    _prepare(fixture_db)
+    _sql(su, revoke)
+    before = _state_of_world(su)
+    out = _migrate(fixture_db, ok=False)
+    assert "lacks CREATE on schema public" in out, out[-900:]
+    assert _state_of_world(su) == before
+    _sql(su, grant)
+    _abort(fixture_db)
+
+
+def test_the_writing_connection_rechecks_the_expected_revision(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _forge(su, state="MIGRATING")
+    env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, MIGRATION_ID), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*",
+               DB_MIGRATION_ROLE="docuaction_owner", DB_APP_ROLE="docuaction_app",
+               DB_MIGRATION_ADVISORY_KEY="docuaction.managed_chain",
+               DB_MIGRATION_OPERATION_ID=_record(su)["operation_id"],
+               DB_MIGRATION_EXPECTED_CURRENT="20261008_record_check_results")   # what a stale RESUME expects
+    before = _state_of_world(su)
+    done = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "20261205_usps_call_quota"], cwd=REPO, env=env,
+                          capture_output=True, text=True)
+    assert done.returncode != 0 and "not the expected '20261008_record_check_results'" in done.stderr, done.stderr[-1500:]
+    assert _state_of_world(su) == before
+
+
+def test_a_weakened_trigger_condition_does_not_count(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    name = "trg_area1_record_mutation"
+    definition = _sql(su, f"select pg_get_triggerdef(oid) from pg_trigger where tgname = '{name}'")[0][0]
+    _sql(su, f"drop trigger {name} on rce_source_records")
+    _sql(su, f"create trigger {name} before update on rce_source_records for each row when (false) "
+             "execute function area1_log_mutation()")
+    out = _finalize(fixture_db, ok=False)
+    assert "does not have its expected WHEN condition" in out, out[-900:]
+    _sql(su, f"drop trigger {name} on rce_source_records")
+    _sql(su, definition)
+    _finalize(fixture_db)

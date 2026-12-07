@@ -99,6 +99,7 @@ def test_each_write_step_is_gated_and_dry_run_is_default():
     migrate = _func("managed_migrate")
     assert "gate(conn, after_prepare=True)" in migrate and "_prove_managed_migration_identity" in migrate
     assert "resume_gate(conn, resume_from)" in migrate
+    assert "DB_MIGRATION_EXPECTED_CURRENT" in migrate, "the writing connection rechecks the revision"
     for name in ("_TO_OWNER", "_TO_APP", "_TEMPORARY_GRANTS", "_APP_DML", "_write_record"):
         assert name not in migrate, name
     finalize = _func("finalize")

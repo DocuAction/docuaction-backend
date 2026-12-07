@@ -60,6 +60,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sys
 import uuid
 
@@ -164,6 +165,10 @@ REQUIRED_TRIGGERS = {
 }
 #: The only required trigger with a WHEN condition. None names UPDATE OF columns.
 CONDITIONAL_TRIGGERS = frozenset({"trg_area1_record_mutation"})
+#: Its condition: any evidence column changed. Compared without spacing, brackets and ::text casts.
+_EVIDENCE_COLUMNS = ("raw_line", "parsed", "record_sha256", "line_number", "field_count", "parse_status",
+                     "source_rce_id")
+AREA1_CONDITION = "or".join(f"old.{c}isdistinctfromnew.{c}" for c in _EVIDENCE_COLUMNS)
 SOD_FUNCTION = "review_event_enforce_sod"
 #: Bounds every lock wait of the chain, so it fails instead of queueing behind the application. This also
 #: bounds the waits of a concurrent index build for older transactions; such a failure is resumable.
@@ -466,6 +471,10 @@ def _check_roles(conn):
 
 
 def _check_ownership_and_defaults(conn):
+    # handing a table back needs the receiving role to hold CREATE on the schema, or ABORT and FINALIZE cannot
+    if not conn.execute(text("select has_schema_privilege(:a, 'public', 'CREATE')"), {"a": APP_ROLE}).scalar():
+        _refuse(f"{APP_ROLE} lacks CREATE on schema public, so ownership could not be returned to it. Nothing was "
+                "done; a DBA must restore that privilege first.")
     owners = _owners(conn)
     foreign = sorted(t for t, o in owners.items() if o not in (APP_ROLE, OWNER_ROLE))
     if foreign:
@@ -734,6 +743,12 @@ def abort_prepare(engine, become_role=None):
         print(f"Still held by {OWNER_ROLE} and not recorded as added by PREPARE (confirm they existed before): {kept}")
 
 
+def _condition_of(definition):
+    """The WHEN condition inside a pg_get_triggerdef() text, normalised; empty when there is none."""
+    found = re.search(r"\sWHEN\s(.*)\sEXECUTE\s", definition or "", re.S)
+    return re.sub(r"::text|[\s()]", "", found.group(1)).lower() if found else ""
+
+
 def verify_chain_result(conn):
     """Head reached and the chain itself created everything. Read-only; nothing is repaired here."""
     current = _versions(conn)
@@ -769,6 +784,11 @@ def verify_chain_result(conn):
         absent = sorted(set(wanted) - set(conn.execute(statement).scalars()))
         if absent:
             problems.append(f"{kind} missing: {absent}")
+    definition = conn.execute(text(
+        "select pg_get_triggerdef(oid) from pg_trigger where tgname = 'trg_area1_record_mutation' "
+        "and tgrelid = to_regclass('public.rce_source_records')")).scalar()
+    if _condition_of(definition) != AREA1_CONDITION:
+        problems.append("trg_area1_record_mutation does not have its expected WHEN condition")
     if problems:
         raise SystemExit("FAILED (post-chain verification): " + "; ".join(problems))
 
@@ -805,6 +825,8 @@ def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=No
     operation = record["operation_id"]
     resumable = ("PREPARED", "MIGRATING", "STOPPED")
     _set_state(engine, "MIGRATING", operation, resumable, required=True, stopped_at=None, failure=[], **point)
+    # alembic/env.py compares this again on the writing connection, under its lock
+    os.environ["DB_MIGRATION_EXPECTED_CURRENT"] = state["current"]
     with conv._alembic_environment(sync_url):
         try:
             command.upgrade(config, TARGET_REVISION)
@@ -817,6 +839,7 @@ def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=No
         try:
             with engine.connect() as conn:
                 verify_chain_result(conn)
+            os.environ["DB_MIGRATION_EXPECTED_CURRENT"] = TARGET_REVISION
             command.upgrade(config, TARGET_REVISION)
             with engine.connect() as conn:
                 verify_chain_result(conn)
