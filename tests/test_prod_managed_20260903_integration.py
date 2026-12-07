@@ -328,6 +328,8 @@ def test_gate_refuses_each_deviation(fixture_db, old_tree):
               "drop table surprise")
     deviation("lacks SELECT on rce_ingestion_runs", "revoke select on rce_ingestion_runs from docuaction_app",
               "grant select on rce_ingestion_runs to docuaction_app")
+    deviation("invalid index(es) exist", "update pg_index set indisvalid=false where indexrelid='public.alembic_version_pkc'::regclass",
+              "update pg_index set indisvalid=true where indexrelid='public.alembic_version_pkc'::regclass")
     deviation("owned by neither", f"alter table documents owner to {LEGACY_OWNER}",
               "alter table documents owner to docuaction_app")
     deviation("no PREPARE record", "comment on table alembic_version is null", "select 1")

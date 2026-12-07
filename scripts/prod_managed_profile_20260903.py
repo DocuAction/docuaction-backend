@@ -413,6 +413,10 @@ def gate(conn, after_prepare=False):
         unexpected = sorted({c for c, _ in columns} - set(PENDING_COLUMNS.get(table, ())))
         if unexpected:
             _refuse(f"unexpected model-only drift on {table}: {unexpected} (no pending revision adds these)")
+    # an index that is already invalid would fail the post-chain check only after the chain had committed
+    invalid = conn.execute(text("select indexrelid::regclass::text from pg_index where not indisvalid")).scalars().all()
+    if invalid:
+        _refuse(f"invalid index(es) exist before the chain: {invalid}")
     # 5. what PREPARE must have put in place.
     if after_prepare:
         _check_prepared(conn, owners)
