@@ -340,6 +340,9 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
 
     key = os.getenv("SENDGRID_API_KEY", "")
     if not key:
+        # Nothing was sent, so nothing is de-duplicated: once a key is configured
+        # the next occurrence of this reason is e-mailed the same day.
+        _alerted.discard(stamp)
         logger.error(f"[ALERT — no SENDGRID_API_KEY, logging only] {subject}\n{body}")
         return
     try:

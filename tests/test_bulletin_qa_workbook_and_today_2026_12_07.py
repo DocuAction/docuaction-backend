@@ -218,3 +218,51 @@ def test_daylight_saving_days(today_engine, generated, asked, expected):
     today_engine.add("fcc_synthetic", generated)
     today_engine.at(asked)
     assert (today_engine.engine.get_today_briefing("fcc") is not None) is expected
+
+
+def test_the_newest_briefing_wins_by_instant_not_by_string(today_engine):
+    """Review (Codex, #298): sorting the raw strings put 20:00+00:00 ahead of
+    16:00-05:00 (21:00 UTC), which is an hour newer."""
+    from datetime import timedelta as _td
+    eastern = timezone(_td(hours=-5))
+    today_engine.add("fcc_older", datetime(2026, 12, 7, 20, 0, tzinfo=UTC))
+    today_engine.add("fcc_newer", datetime(2026, 12, 7, 16, 0, tzinfo=eastern))
+    today_engine.at(datetime(2026, 12, 7, 22, 0, tzinfo=UTC))
+    found = today_engine.engine.get_today_briefing("fcc")
+    assert found and found["briefing_id"] == "fcc_newer"
+
+
+def test_an_alert_logged_without_a_key_is_not_suppressed_later(monkeypatch):
+    """Review (Codex, #298): with no SENDGRID_API_KEY the de-duplication slot was
+    kept, so once a key existed the same reason stayed silent all day. Mocked
+    transport only: nothing leaves the process."""
+    import asyncio
+
+    from app.bulletin_intelligence import scheduler
+
+    monkeypatch.setattr(scheduler, "_alerted", set())
+    posted = []
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, **kwargs):
+            posted.append(kwargs["json"]["subject"])
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(scheduler.httpx, "AsyncClient", _Client)
+    monkeypatch.delenv("SENDGRID_API_KEY", raising=False)
+    asyncio.run(scheduler.send_alert("synthetic subject", "body", reason_key="synthetic-reason"))
+    assert posted == []
+    monkeypatch.setenv("SENDGRID_API_KEY", "synthetic-not-a-key")
+    asyncio.run(scheduler.send_alert("synthetic subject", "body", reason_key="synthetic-reason"))
+    assert posted == ["synthetic subject"]
+    asyncio.run(scheduler.send_alert("synthetic subject", "body", reason_key="synthetic-reason"))
+    assert posted == ["synthetic subject"]  # sent once: now de-duplicated

@@ -4567,17 +4567,21 @@ def get_latest_briefing(agency_id: str) -> Optional[Dict]:
     return d
 
 
-def _eastern_date_of(value) -> Optional[Any]:
-    """Eastern calendar date of an ISO timestamp (naive values are UTC), or None."""
+def _aware_instant(value) -> Optional[datetime]:
+    """An ISO timestamp as an aware datetime (naive values are UTC), or None."""
     if not value:
         return None
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(_ET).date()
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _eastern_date_of(value) -> Optional[Any]:
+    """Eastern calendar date of an ISO timestamp (naive values are UTC), or None."""
+    dt = _aware_instant(value)
+    return dt.astimezone(_ET).date() if dt else None
 
 
 def get_today_briefing(agency_id: str) -> Optional[Dict]:
@@ -4594,7 +4598,8 @@ def get_today_briefing(agency_id: str) -> Optional[Dict]:
               and _eastern_date_of(getattr(b, "generated_at", None)) == today]
     if not todays:
         return None
-    todays.sort(key=lambda b: (b.generated_at or "", b.briefing_id), reverse=True)
+    # Newest by the instant, not the string: offsets differ between writers.
+    todays.sort(key=lambda b: (_aware_instant(b.generated_at), b.briefing_id), reverse=True)
     d = _summarize_briefing(todays[0])
     return d
 
