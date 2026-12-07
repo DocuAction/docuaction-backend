@@ -161,11 +161,8 @@ def test_fixture_jobs_check_out_full_history():
 
 
 def test_one_migration_at_a_time():
-    workflow = _read(".github", "workflows", "prod-migration.yml").replace("
-", "
-")
-    assert "concurrency:
-  group: prod-database-migration
-  cancel-in-progress: false" in workflow
+    lines = [line.strip() for line in _read(".github", "workflows", "prod-migration.yml").splitlines()]
+    at = lines.index("concurrency:")
+    assert lines[at + 1:at + 3] == ["group: prod-database-migration", "cancel-in-progress: false"]
     source = _read("scripts", "prod_managed_profile_20260903.py")
     assert source.count("with step_lock(sync_url):") == 5, "every writing step holds the lock"

@@ -601,6 +601,7 @@ def test_only_one_writing_step_at_a_time(fixture_db, old_tree):
             assert _version(c) == [START]
             assert _owner(c, "review_records") == "docuaction_owner"
     finally:
+        holder.execute(text("select pg_advisory_unlock_all()"))     # close() only returns it to the pool
         holder.close()
     assert "MANAGED MIGRATE COMPLETE" in _migrate(fixture_db)
     # head reached, but something the chain should have left is missing: FINALIZE refuses and changes nothing
