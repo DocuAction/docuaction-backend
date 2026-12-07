@@ -36,9 +36,12 @@ open_routes = pytest.mark.skipif(
 
 
 def _local_database() -> bool:
+    """Loopback AND named as disposable (CI uses `test...` and `iso_N`): a
+    developer's populated local database is also on loopback."""
     try:
-        return (make_url(os.environ.get("DATABASE_URL", "")).host or "") in (
-            "localhost", "127.0.0.1", "::1")
+        url = make_url(os.environ.get("DATABASE_URL", ""))
+        return ((url.host or "") in ("localhost", "127.0.0.1", "::1")
+                and (url.database or "").startswith(("test", "iso_")))
     except Exception:
         return False
 

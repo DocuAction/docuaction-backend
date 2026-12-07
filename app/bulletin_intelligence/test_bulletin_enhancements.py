@@ -161,6 +161,7 @@ def test_repository_persist_and_retention():
     repo.upsert_article({"article_id": "r2", "agency_id": "fcc", "topic": "ai_ml",
                          "outlet": "AP", "title": "Old", "url": "u",
                          "published_at": old, "ingested_at": old})
+    assert not repo._db.degraded  # on disk: the memory fallback would pass the rest
     assert repo.stats("fcc")["total_articles"] == 2  # idempotent upsert
     removed = repo.prune_old(12)
     assert removed == 1
