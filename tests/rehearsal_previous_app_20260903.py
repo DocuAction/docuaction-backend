@@ -39,6 +39,7 @@ MUST_SEED = ["users", "audit_logs", "review_records", "tefca_reg_audit_log", "te
              "rce_source_intakes", "rce_source_records", "rce_curated_records", "rce_issues",
              "report_export_jobs"] + base.BULLETIN
 findings = []
+lazy_creators = {}      # {request path: tables the previous application created while serving it}
 
 
 def step(message):
@@ -194,7 +195,12 @@ def request(method, path, body=None, token=None):
     return 429, b""
 
 
-def run_old_app(label, database_url, superuser, app_dir, signup=False):
+def tables_of(superuser):
+    with superuser.connect() as c:
+        return set(base._tables(c))
+
+
+def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None):
     """Start the previous commit as the application role; sign in, read, write. Returns {request: status}."""
     app_url = base._url_as(database_url, "docuaction_app", pw=base.APP_PW)
     log_path = os.path.join(tempfile.gettempdir(), f"old-app-{label}.log")
@@ -227,8 +233,17 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False):
             results["GET me"] = request("GET", "/api/auth/me", token=token)[0]
             results["POST bulletin recipient"] = request("POST", "/api/v1/bulletin/recipients", {
                 "email": f"recipient.{label}@synthetic-agency.gov", "name": label}, token=token)[0]
-            for path in json.loads(paths):
+            skip = {"/".join(p.split("/")[:3]) for p in lazy_creators}
+            existing = tables_of(superuser)
+            for path in only or json.loads(paths):
+                if not only and "/".join(path.split("/")[:3]) in skip:
+                    continue
                 results[f"GET {path}"] = request("GET", path, token=token)[0]
+                now = tables_of(superuser)
+                if now - existing:
+                    lazy_creators[path] = sorted(now - existing)
+                    print(f"  NOTE: GET {path} made the previous application CREATE tables: {sorted(now - existing)}")
+                    existing = now
             results["POST logout"] = request("POST", "/api/auth/logout", {}, token=token)[0]
         finally:
             server.terminate()
@@ -279,6 +294,13 @@ def main():
 
     step("previous application on the start schema (baseline)")
     baseline = run_old_app("start", URL, su, str(app_dir), signup=True)
+
+    created = sorted({t for tables in lazy_creators.values() for t in tables})
+    if created:      # synthetic database: back to the recorded start state; those routes are not requested again
+        with su.begin() as c:
+            for table in created:
+                c.execute(text(f'drop table if exists public."{table}" cascade'))
+        print(f"removed {len(created)} lazily created tables")
 
     step("restore point: dump; privilege snapshot")
     columns = {t: c for t, c in base._columns_by_table(su).items() if t != "alembic_version"}
@@ -373,6 +395,13 @@ def main():
     assert written_later == 0, "a write made after the restore point cannot be in the restored copy"
     print("writes made after the restore point are absent from the restored database (expected data loss)")
     compare_runs(baseline, run_old_app("restored", DRILL_URL, drill, str(app_dir)), "restored database")
+
+    if lazy_creators:
+        step("consequence of the lazy table creation for the gate (restored copy)")
+        run_old_app("lazy", DRILL_URL, drill, str(app_dir), only=list(lazy_creators)[:1])
+        out = base._run(base._url_as(DRILL_URL, base.ENTRA_ADMIN), "--managed-prepare",
+                        "--bootstrap-as-role", base.LEGACY_OWNER, ok=False)
+        print([line for line in out.splitlines() if "REFUSED" in line][:1])
 
     step("result")
     if findings:
