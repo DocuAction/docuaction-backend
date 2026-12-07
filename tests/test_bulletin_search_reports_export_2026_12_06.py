@@ -434,7 +434,24 @@ def test_public_briefing_excel(client, briefings):
                                for r_ in range(2, ws.max_row + 1))
 
 
-def test_qa_briefing_excel_adds_internal_columns_after_the_client_ones(client, briefings):
+@pytest.fixture
+def signed_in_viewer():
+    """The QA workbook always requires a viewer (whatever BULLETIN_AUTH_ENABLED
+    says); these export tests are about content, so stand in a signed-in one."""
+    from types import SimpleNamespace
+
+    from app.bulletin_intelligence.auth import require_viewer
+    from app.main import app
+
+    app.dependency_overrides[require_viewer] = lambda: SimpleNamespace(role="viewer")
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(require_viewer, None)
+
+
+def test_qa_briefing_excel_adds_internal_columns_after_the_client_ones(
+        client, briefings, signed_in_viewer):
     from app.bulletin_intelligence.excel_export import HEADERS
 
     r = client.get(f"{B}/briefings/fcc_20261204_000100/excel-qa")
@@ -462,9 +479,18 @@ def test_a_briefing_that_links_to_another_agencys_story_does_not_export_it(
     assert _sheet_urls(wb[wb.sheetnames[0]]) == {fcc_recent[0].url}
 
 
-@pytest.mark.parametrize("path", ["excel", "excel-qa", "docx", "pdf", "preview"])
+@pytest.mark.parametrize("path", ["excel", "docx", "pdf", "preview"])
 def test_downloads_for_an_unknown_briefing_are_404(client, briefings, path):
     assert client.get(f"{B}/briefings/does-not-exist/{path}").status_code == 404
+
+
+def test_qa_download_for_an_unknown_briefing_is_404_when_signed_in(
+        client, briefings, signed_in_viewer):
+    assert client.get(f"{B}/briefings/does-not-exist/excel-qa").status_code == 404
+
+
+def test_qa_download_refuses_an_anonymous_caller_whatever_the_flag(client, briefings):
+    assert client.get(f"{B}/briefings/fcc_20261204_000100/excel-qa").status_code == 401
 
 
 def test_stored_word_document_download(client, briefings):

@@ -37,6 +37,28 @@ def guard(role: str):
     return [Depends(require_role(role))] if BULLETIN_AUTH_ENABLED else []
 
 
+_viewer_floor = require_role("viewer")
+
+
+async def require_viewer(user=Depends(_viewer_floor)):
+    """Viewer floor that does NOT depend on BULLETIN_AUTH_ENABLED: fail closed.
+
+    For downloads that carry internal content (the QA workbook). Missing,
+    expired or revoked credentials are 401; an account without a recognised
+    role, or a disabled one, is refused by the shared require_role."""
+    return user
+
+
+require_viewer.minimum_role = "viewer"
+
+
+def guard_always(role: str):
+    """`dependencies=` list that is enforced whatever the flag says."""
+    if role != "viewer":
+        raise ValueError("guard_always supports the viewer floor only")
+    return [Depends(require_viewer)]
+
+
 # ── Lightweight in-memory rate limiter (best-effort, per-process) ────────────
 _BUCKET: dict = {}
 
