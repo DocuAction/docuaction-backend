@@ -77,6 +77,9 @@ class _Db:
     async def get(self, model, key, **_options):
         return self.intake
 
+    async def execute(self, statement, params=None):
+        self.executed = getattr(self, "executed", []) + [(str(statement), params)]
+
     def add(self, obj):
         self.added.append(obj)
 

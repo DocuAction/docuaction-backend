@@ -184,7 +184,7 @@ async def test_the_real_writer_records_the_date_as_the_runtime_role(rolled_back_
                      {"r": datetime.utcnow(), "i": intake_id})
     await _as_runtime(db)
     try:
-        intake = await sd.lock_intake(db, intake_id)
+        intake = await sd.lock_intake(db, intake_id, via="operator route")
         sd.record_snapshot_date(db, intake, snapshot_date=date.today() - timedelta(days=3),
                                 basis=f"{SYN} publisher transmittal", user=SimpleNamespace(
                                     id=None, email=f"{SYN}-operator", role="program_manager"))
@@ -230,7 +230,7 @@ async def test_the_existing_snapshot_check_is_serialized(db_required):
         async with AsyncSession(engine, expire_on_commit=False) as a, \
                 AsyncSession(engine, expire_on_commit=False) as b:
             await a.execute(text(f'SET ROLE "{APP_ROLE}"'))
-            held = await sd.lock_intake(a, intake_id)
+            held = await sd.lock_intake(a, intake_id, via="operator route")
             assert sd.SNAPSHOT_DATE_KEY not in (held.source_metadata or {})
 
             with pytest.raises(DBAPIError) as refused:
@@ -243,7 +243,7 @@ async def test_the_existing_snapshot_check_is_serialized(db_required):
             await a.commit()
             await a.execute(text("RESET ROLE"))
 
-            seen = await sd.lock_intake(b, intake_id)
+            seen = await sd.lock_intake(b, intake_id, via="operator route")
             assert seen.source_metadata[sd.SNAPSHOT_DATE_KEY] == "2026-11-30"
             await b.rollback()
     finally:
@@ -281,3 +281,70 @@ def test_an_intake_deleted_before_the_lock_is_a_404():
             basis=f"{SYN} transmittal note", db=db, user=SimpleNamespace(id=None, email=SYN)))
     assert refused.value.status_code == 404
     assert db.calls == [{}, {"with_for_update": True, "populate_existing": True}]
+
+
+# ── Review (#299, second round) ──────────────────────────────────────────────
+async def test_the_guard_function_pins_search_path_to_pg_catalog(rolled_back_db):
+    config = (await rolled_back_db.execute(text(
+        "select proconfig from pg_proc where proname = 'rce_source_intakes_runtime_metadata_guard'"))).scalar()
+    assert config == ["search_path=pg_catalog"]
+
+
+async def test_the_upgrade_refuses_when_the_runtime_role_owns_the_table(rolled_back_db):
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    db = rolled_back_db
+    module = ScriptDirectory.from_config(Config("alembic.ini")).get_revision(REVISION).module
+    owner = (await db.execute(text(
+        "select pg_get_userbyid(relowner) from pg_class where oid = 'rce_source_intakes'::regclass"))).scalar()
+    await db.execute(text("SAVEPOINT s_owner"))
+    with pytest.raises(DBAPIError) as refused:
+        await db.execute(text(module._refuse_if_app_role_owns_sql(owner)))
+    assert "REFUSED: runtime role" in str(refused.value)
+    await db.execute(text("ROLLBACK TO SAVEPOINT s_owner"))
+    await _require_role(db)
+    await db.execute(text(module._refuse_if_app_role_owns_sql(APP_ROLE)))  # not an owner: passes
+
+
+async def test_downgrade_revokes_public_and_other_grantor_grants(rolled_back_db):
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    db = rolled_back_db
+    await _require_role(db)
+    module = ScriptDirectory.from_config(Config("alembic.ini")).get_revision(REVISION).module
+    middle = f"synthetic_grantor_{uuid.uuid4().hex[:8]}"
+    leaf = f"synthetic_leaf_{uuid.uuid4().hex[:8]}"
+    await db.execute(text(f'CREATE ROLE "{middle}"'))
+    await db.execute(text(f'CREATE ROLE "{leaf}"'))
+    await db.execute(text("GRANT UPDATE (source_metadata) ON rce_source_intakes TO PUBLIC"))
+    await db.execute(text(f'GRANT UPDATE (source_metadata) ON rce_source_intakes TO "{middle}" WITH GRANT OPTION'))
+    await db.execute(text(f'SET ROLE "{middle}"'))
+    await db.execute(text(f'GRANT UPDATE (source_metadata) ON rce_source_intakes TO "{leaf}"'))
+    await db.execute(text("RESET ROLE"))
+    await db.execute(text(module.REVOKE_ALL_COLUMN_GRANTS_SQL))
+    left = (await db.execute(text(
+        "select count(*) from pg_attribute a cross join lateral aclexplode(a.attacl) acl "
+        "where a.attrelid = 'rce_source_intakes'::regclass and a.attname = 'source_metadata' "
+        "and acl.privilege_type = 'UPDATE' "
+        "and acl.grantee <> (select relowner from pg_class where oid = 'rce_source_intakes'::regclass)"))).scalar()
+    assert left == 0
+
+
+async def test_a_snapshot_write_logs_a_justified_mutation(rolled_back_db):
+    from app.tefca_registry.rce import snapshot_date as sd
+
+    db = rolled_back_db
+    intake_id, _ = await seed_intake(db, make_rows(1), with_job=False)
+    await db.execute(text("update rce_source_intakes set received_at = :r where id = :i"),
+                     {"r": datetime.utcnow(), "i": intake_id})
+    intake = await sd.lock_intake(db, intake_id, via="operator route")
+    sd.record_snapshot_date(db, intake, snapshot_date=date.today() - timedelta(days=2),
+                            basis=f"{SYN} publisher transmittal",
+                            user=SimpleNamespace(id=None, email=f"{SYN}-operator", role="program_manager"))
+    await db.flush()
+    justification = (await db.execute(text(
+        "select justification from area1_mutation_log where table_name = 'rce_source_intakes' "
+        "and row_id = :i order by id desc limit 1"), {"i": intake_id})).scalar()
+    assert justification == sd.JUSTIFICATION.format(via="operator route")

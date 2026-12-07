@@ -3425,7 +3425,7 @@ async def delivery_snapshot_date_route(
     intake = await _intake_or_404(db, intake_id)
     # Lock and reload before reading the current value: serializes with the
     # delivery worker's registration-time write (see snapshot_date.lock_intake).
-    intake = await sd.lock_intake(db, intake.id)
+    intake = await sd.lock_intake(db, intake.id, via="operator route")
     if intake is None:  # deleted between the lookup and the lock
         raise HTTPException(404, f"No delivery {intake_id}")
     try:

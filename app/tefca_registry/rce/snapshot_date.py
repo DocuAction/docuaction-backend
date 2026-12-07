@@ -63,7 +63,14 @@ class SnapshotDateRefused(ValueError):
     """The request does not establish an auditable snapshot date."""
 
 
-async def lock_intake(db, intake_id):
+#: Written to `area1.justification` (transaction-local) before a snapshot-date
+#: write, so the row `trg_area1_intake_mutation` adds to area1_mutation_log says
+#: why an immutable-table row changed instead of carrying no justification.
+JUSTIFICATION = ("snapshot_date recorded via {via}: only the snapshot-date keys of "
+                 "source_metadata change; see the source_snapshot_date_recorded audit row")
+
+
+async def lock_intake(db, intake_id, *, via: str):
     """The intake row, locked FOR UPDATE until the caller's transaction ends, and
     reloaded from the database (not a stale identity-map copy).
 
@@ -72,10 +79,16 @@ async def lock_intake(db, intake_id):
     "already recorded?" check, the write and the audit row's previous value all
     see the same, current row: two writers serialize instead of overwriting
     each other."""
+    from sqlalchemy import text
+
     from app.tefca_registry.rce import models as m
 
-    return await db.get(m.RceSourceIntake, intake_id, with_for_update=True,
-                        populate_existing=True)
+    intake = await db.get(m.RceSourceIntake, intake_id, with_for_update=True,
+                          populate_existing=True)
+    if intake is not None:
+        await db.execute(text("SELECT set_config('area1.justification', :j, true)"),
+                         {"j": JUSTIFICATION.format(via=via)})
+    return intake
 
 
 def parse_strict_iso_date(raw: Any) -> date:
