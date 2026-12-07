@@ -152,7 +152,9 @@ def deployment_profile() -> Tuple[str, FrozenSet[str]]:
     enabled = set(PROGRAM_PROFILES[program])
     enabled -= _csv(os.getenv("DOCUACTION_MODULES_DISABLED"))
     for extra in _csv(os.getenv("DOCUACTION_MODULES_ENABLED")):
-        if extra in MODULE_REGISTRY:
+        if program in ALLOWLIST_PROFILES and extra not in PROGRAM_PROFILES[program]:
+            logger.warning("DOCUACTION_MODULES_ENABLED cannot add %r to the %s allowlist (ignored)", extra, program)
+        elif extra in MODULE_REGISTRY:
             enabled.add(extra)
         else:
             logger.warning("DOCUACTION_MODULES_ENABLED names unknown module %r (ignored)", extra)

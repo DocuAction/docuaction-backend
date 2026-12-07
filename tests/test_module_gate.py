@@ -328,3 +328,12 @@ def test_bulletin_scheduler_gate_is_on(profile, program):
     """app/main.py starts the Bulletin store and scheduler only if this is true."""
     profile(program)
     assert module_enabled("bulletin_intelligence")
+
+
+def test_enabled_override_cannot_widen_the_allowlist_profile(profile):
+    profile(program="TEFCA_ARC_BULLETIN",
+            enabled="meeting_intelligence,platform_operations,bulletin_intelligence")
+    program, enabled = modules.deployment_profile()
+    assert program == "TEFCA_ARC_BULLETIN"
+    assert enabled == frozenset({"tefca_arc", "bulletin_intelligence"})
+    assert not modules.path_served("/api/meetings")
