@@ -84,4 +84,6 @@ def test_a_manifest_failure_still_reaches_the_rollback_step():
     for name in ("Write the release manifest", "Upload the release manifest"):
         assert names.index(name) < rollback
     assert not [s for s in _steps("deploy-prod") if s.get("continue-on-error")]
-    assert _step("deploy-prod", "Roll back PROD")["if"].startswith("failure() &&")
+    # The whole condition: any added clause could keep a record failure from rolling back.
+    assert _step("deploy-prod", "Roll back PROD")["if"] == (
+        "failure() && steps.capture.outputs.previous_image != ''")
