@@ -4567,13 +4567,31 @@ def get_latest_briefing(agency_id: str) -> Optional[Dict]:
     return d
 
 
+def _eastern_date_of(value) -> Optional[Any]:
+    """Eastern calendar date of an ISO timestamp (naive values are UTC), or None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_ET).date()
+
+
 def get_today_briefing(agency_id: str) -> Optional[Dict]:
-    """Newest briefing generated *today* (matches briefing_id date prefix, the
-    same clock the scheduler/watchdog use), or None if none exists yet."""
-    today = datetime.now().strftime("%Y%m%d")
-    prefix = f"{agency_id}_{today}"
+    """Newest briefing generated *today*, Eastern time, or None if none exists yet.
+
+    "Today" is the Eastern date of `generated_at`, the same rule the scheduler's
+    catch-up uses. It used to be the briefing-id prefix compared with the
+    container's local date, which on a UTC container is already "tomorrow" from
+    19:00/20:00 ET: GET /today then found nothing and started a new cycle every
+    evening."""
+    today = datetime.now(_ET).date()
     todays = [b for b in _briefings.values()
-              if b.agency_id == agency_id and b.briefing_id.startswith(prefix)]
+              if b.agency_id == agency_id
+              and _eastern_date_of(getattr(b, "generated_at", None)) == today]
     if not todays:
         return None
     todays.sort(key=lambda b: (b.generated_at or "", b.briefing_id), reverse=True)
