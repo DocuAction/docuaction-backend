@@ -12,7 +12,6 @@ spelled in two parts here so that this file is not itself a suppression.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -239,43 +238,13 @@ def test_a_semgrep_key_that_is_not_a_list_fails(tmp_path, monkeypatch, capsys):
     assert "top-level key 'semgrep' must be a list" in capsys.readouterr().err
 
 
-# ── the committed entry ──
+# ── the committed register ──
 
-def _committed():
-    reg = REPO / ".github/security-exceptions.json"
-    return reg, json.loads(reg.read_text(encoding="utf-8"))["semgrep"]
-
-
-def test_the_committed_register_has_exactly_one_semgrep_entry_for_one_statement(monkeypatch):
+def test_the_committed_register_has_no_semgrep_entry_and_the_code_no_marker(monkeypatch):
     monkeypatch.chdir(REPO)
-    reg, raw = _committed()
-    assert [(e["id"], e["rule"], e["path"], e["occurrences"]) for e in raw] == [
-        ("SGX-01", RULE, "app/Tefca/sam_screening.py", 1)]
-    found, problems = se.find_semgrep_markers()
-    assert problems == []
-    assert [(s["id"], s["rule"], s["path"], s["symbol"]) for s in found] == [
-        ("SGX-01", RULE, "app/Tefca/sam_screening.py", "_stable_key")]
-    assert found[0]["fingerprint"] == raw[0]["sites"][0]["fingerprint"]
-    line = (REPO / "app/Tefca/sam_screening.py").read_text(encoding="utf-8").split("\n")[found[0]["line"] - 1]
-    assert "hashlib.sha1(" in line and "usedforsecurity=False" in line
-
-
-def test_the_committed_semgrep_entry_is_not_approved_by_this_change():
-    """The entry is prepared for review. Nothing in the repository approves it;
-    when a named person does, this test is updated in that same reviewed change."""
-    _, raw = _committed()
-    assert raw[0]["approval_status"] == "pending owner review"
-    assert raw[0]["approved_by"] == "" and raw[0]["approved_on"] == ""
-
-
-def test_the_grouping_digest_is_identical_with_and_without_the_usedforsecurity_flag():
-    from app.Tefca import sam_screening as ss
-    member = {"classification": "Individual", "name": "", "last": "Doe", "first": "Jane", "state": "md", "zip": "20850-1234"}
-    raw = "|".join(["Individual", "", "doe", "jane", "MD", "20850"]).encode("utf-8")
-    plain = getattr(hashlib, "sha" + "1")(raw).hexdigest()
-    flagged = getattr(hashlib, "sha" + "1")(raw, usedforsecurity=False).hexdigest()
-    assert plain == flagged
-    assert ss._stable_key("name_location", [member]) == "name_location:" + plain[:16]
+    reg = REPO / ".github/security-exceptions.json"
+    assert json.loads(reg.read_text(encoding="utf-8"))["semgrep"] == []
+    assert se.find_semgrep_markers() == ([], [])
 
 
 # ── blind spots closed 2026-12-06: any file kind, and scanner ignore files ──
