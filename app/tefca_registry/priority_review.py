@@ -393,6 +393,10 @@ async def resolve_target_manually(db, case_id, *, entity_id: uuid.UUID,
         raise PriorityRefused("target resolution must name who decided it")
 
     case = await _case_or_refuse(db, case_id)
+    # One resolver at a time per request, held to the end of the transaction:
+    # without it two could both find no review case and both create one.
+    await db.execute(text("select pg_advisory_xact_lock(hashtext(:k))"),
+                     {"k": f"priority-case:{case.case_id}"})
     if await _review_for(db, case.case_id) is not None:
         raise PriorityRefused(
             f"request {case.cor_reference} already has a review case; its "

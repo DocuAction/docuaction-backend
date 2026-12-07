@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -195,3 +196,22 @@ async def test_the_audit_read_is_limited_to_the_requested_cases_and_takes_the_ea
     assert list(found) == [wanted]
     assert found[wanted]["withdrawn_at"] == "earlier"
     assert await pr._withdrawn_at(db, wanted) == "earlier"
+
+
+async def test_a_second_target_resolution_waits_for_the_first(rolled_back_db):
+    db = rolled_back_db
+    case = (await _requests(db, 3))[2]                  # no review case yet
+    engine = create_async_engine(
+        _normalize_url(os.environ["DATABASE_URL"]), poolclass=NullPool)
+    try:
+        async with engine.connect() as first_resolver:
+            await first_resolver.execute(
+                text("select pg_advisory_xact_lock(hashtext(:k))"),
+                {"k": f"priority-case:{case.case_id}"})
+            await db.execute(text("set local lock_timeout = '300ms'"))
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                await pr.resolve_target_manually(
+                    db, case.case_id, entity_id=uuid.uuid4(),
+                    rationale="Synthetic rationale for the test.", actor="a@synthetic.test")
+    finally:
+        await engine.dispose()
