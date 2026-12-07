@@ -17,18 +17,17 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 
 
-# ── grouping key: the digest, and so every existing key, is unchanged ──
+# ── grouping key: SHA-256, same 16-character length (the label is not stored) ──
 
-def test_name_location_key_is_the_same_sha1_prefix_as_before():
+def test_name_location_key_is_a_sha256_prefix():
     from app.Tefca import sam_screening as ss
 
     member = {"classification": " Individual ", "name": "", "last": " Doe", "first": "Jane ",
               "state": "ny", "zip": "12207-1234"}
     raw = "|".join(["Individual", "", "doe", "jane", "NY", "12207"])
-    # The literal is the value the pre-change code produced for this input.
-    assert ss._stable_key("name_location", [member]) == "name_location:942dab676d14cefe"
+    assert ss._stable_key("name_location", [member]) == "name_location:3f5cd5456e0cd8bf"
     assert ss._stable_key("name_location", [member]) == (
-        "name_location:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16])  # noqa: S324
+        "name_location:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16])
     assert ss._stable_key("uei", [{"uei": " abc1 "}, {"uei": "ABC0"}]) == "uei:ABC0"
 
 
