@@ -9,7 +9,8 @@ FORBIDDEN_HOST = re.compile(r"docuaction[\w-]*\.|azurewebsites|\.azure\.com|\.az
 
 #: Imported automatically by the application process (it is first on PYTHONPATH): nothing but loopback is
 #: reachable, and every other attempt is written down.
-_GUARD = '''import os
+_GUARD = '''import ipaddress
+import os
 import socket
 
 _LOG = os.environ["REHEARSAL_EGRESS_LOG"]
@@ -17,7 +18,13 @@ _LOG = os.environ["REHEARSAL_EGRESS_LOG"]
 
 def _check(host):
     name = host.decode() if isinstance(host, bytes) else host
-    if name in (None, "", "localhost", "::1", "::", "0.0.0.0") or str(name).startswith("127."):
+    if name in (None, "", "localhost"):
+        return
+    try:
+        address = ipaddress.ip_address(str(name))
+    except ValueError:
+        address = None          # a name, however it is spelled, is never resolved
+    if address is not None and (address.is_loopback or address.is_unspecified):
         return
     with open(_LOG, "a") as log:
         log.write(str(name) + "\\n")
@@ -102,13 +109,27 @@ def diagnostics(log_text):
     found = collections.Counter()
     for line in log_text.splitlines():
         for match in _MARKERS.findall(line):
-            found[re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d+", "N", match.strip())] += 1
+            # only generated identifiers are folded; digits are part of table, column and function names
+            found[re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}", "N", match.strip())] += 1
     return found
 
 
 def new_diagnostics(baseline, run):
     """What a run has that the baseline did not, by identity and by number of occurrences."""
     return dict(collections.Counter(run) - collections.Counter(baseline))
+
+
+def _failed(status):
+    return status == "timeout" or (isinstance(status, int) and status >= 500)
+
+
+def current_failures(baseline, current):
+    """Requests of the current application that fail the run: the signed-in user check, or any server error or
+    timeout that the previous application did not also give on the same request (new requests included)."""
+    failures = {k: (baseline.get(k), v) for k, v in current.items() if _failed(v) and not _failed(baseline.get(k))}
+    if current.get("GET me") != 200:
+        failures["GET me"] = (baseline.get("GET me"), current.get("GET me"))
+    return failures
 
 
 def require_write(status, rows, label):

@@ -663,10 +663,12 @@ def test_restore_point_in_the_future_or_not_utc_is_refused(fixture_db, old_tree)
     _apply_sod_runbook_as_simulated_dba(fixture_db)
     before = _state_of_world(su)
     ahead = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=4)
-    for bad in (ahead.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-01-01T00:00:00+02:00", "2026-01-01T00:00:00"):
+    for bad, reason in ((ahead.strftime("%Y-%m-%dT%H:%M:%SZ"), "in the future or older than 24 hours"),
+                        ("2026-01-01T00:00:00+02:00", "must be an ISO 8601 UTC time"),
+                        ("2026-01-01T00:00:00", "must be an ISO 8601 UTC time")):
         out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
                    "--restore-point", bad, "--bootstrap-as-role", LEGACY_OWNER, ok=False)
-        assert "restore point" in out or "--restore-point" in out, out[-800:]
+        assert reason in out, out[-800:]
     assert _state_of_world(su) == before
 
 
@@ -804,3 +806,37 @@ def test_gate_refuses_extra_rights_before_anything_runs(fixture_db, old_tree):
                "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
     assert "differ from the recorded model" in out, out[-800:]
     assert _state_of_world(su) == before
+
+
+def test_the_chain_does_not_start_unless_migrating_is_recorded(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    with su.begin() as c:           # every COMMENT now fails, so the ledger cannot be written
+        c.execute(text("create schema test_only"))
+        c.execute(text("create function test_only.block() returns event_trigger language plpgsql as "
+                       "$$ begin raise exception 'blocked for test'; end $$"))
+        c.execute(text("create event trigger test_only_block on ddl_command_start when tag in ('COMMENT') "
+                       "execute function test_only.block()"))
+    before = _state_of_world(su)
+    out = _migrate(fixture_db, ok=False)
+    assert "could not record state MIGRATING" in out, out[-800:]
+    assert "Running upgrade" not in out and _state_of_world(su) == before
+
+
+def test_finalize_refuses_replica_only_guards_and_column_insert_grants(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    with su.begin() as c:
+        table = c.execute(text("select tgrelid::regclass::text from pg_trigger "
+                               "where tgname = 'trg_source_snapshot_guard'")).scalar()
+    for damage, repair, needle in (
+            (f"alter table {table} enable replica trigger trg_source_snapshot_guard",
+             f"alter table {table} enable trigger trg_source_snapshot_guard", "enabled triggers missing"),
+            ("grant insert (version_num) on alembic_version to docuaction_app",
+             "revoke insert (version_num) on alembic_version from docuaction_app", "beyond the expected set")):
+        with su.begin() as c:
+            c.execute(text(damage))
+        out = _finalize(fixture_db, ok=False)
+        assert needle in out, out[-900:]
+        with su.begin() as c:
+            c.execute(text(repair))
+    _finalize(fixture_db)

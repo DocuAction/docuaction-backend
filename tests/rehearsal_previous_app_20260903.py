@@ -373,7 +373,8 @@ def main():
     sampler.stop.set()
     sampler.join(timeout=10)
     print(f"DURATION migrate until interrupted: {time.monotonic() - started:.1f}s; "
-          f"exclusive locks on altered tables seen for {sampler.seconds()}s")
+          "exclusive locks on altered tables: "
+          + ("none sampled" if sampler.first is None else f"{sampler.seconds()}s between first and last sample"))
     assert killed and migration.returncode != 0, (work / "interrupted.log").read_text()[-3000:]
     with su.connect() as c:
         stopped_at = base._version(c)
@@ -425,10 +426,14 @@ def main():
 
     step("current application on the migrated schema")
     before_current = tables_of(su)
-    _results, current_errors = run_old_app("current", URL, su, base.REPO, signup=False, python=sys.executable)
+    current_results, current_errors = run_old_app("current", URL, su, base.REPO, signup=False, python=sys.executable)
     assert tables_of(su) == before_current, "the current application must create no table"
-    unexpected = [d for d in isolation.new_diagnostics(baseline[1], current_errors) if "migration_" not in d
-                  and "UndefinedTable" not in d]
+    changed = {k: (baseline[0][k], v) for k, v in current_results.items() if k in baseline[0] and baseline[0][k] != v}
+    print(f"  shared requests with another status than the previous application: {changed}")
+    failures = isolation.current_failures(baseline[0], current_results)
+    if failures:
+        findings.append(f"current application: failing requests: {failures}")
+    unexpected = isolation.new_diagnostics(baseline[1], current_errors)
     if unexpected:
         findings.append(f"current application: schema/permission diagnostics: {unexpected}")
 

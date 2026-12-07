@@ -289,6 +289,18 @@ def _app_column_updates(conn, table):
         {"r": APP_ROLE, "t": f"public.{table}"}).scalars())
 
 
+def _stray_column_grants(conn):
+    """Column-only INSERT or REFERENCES grants to the application (or PUBLIC) on protected tables. A table-level
+    privilege check does not report them, and no step of this profile creates or removes one."""
+    return [f"{t}.{c} {p}" for t, c, p in conn.execute(text(
+        "select c.relname, a.attname, x.privilege_type from pg_class c "
+        "join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped "
+        "cross join lateral aclexplode(a.attacl) x "
+        "where c.relnamespace='public'::regnamespace and c.relname = any(:t) "
+        "and x.grantee in (0, to_regrole(:r)) and x.privilege_type in ('INSERT','REFERENCES') order by 1, 2, 3"),
+        {"r": APP_ROLE, "t": sorted(PROTECTED_TABLES)}).all()]
+
+
 def _check_sod_prerequisite(conn, owners):
     runbook = "apply docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql (DBA step) first"
     if owners.get(SOD_TABLE) != OWNER_ROLE:
@@ -343,8 +355,9 @@ def _write_record(conn, record):
     conn.execute(_STORE_RECORD)
 
 
-def _set_state(engine, state, become_role=None, **extra):
-    """Record an outcome in its own transaction. A failure to record never hides the original error."""
+def _set_state(engine, state, become_role=None, required=False, **extra):
+    """Record a state in its own transaction. Recording an outcome never hides the original error; a state that
+    recovery depends on (required) must be written or the step stops."""
     try:
         with engine.begin() as conn:
             if become_role:
@@ -355,6 +368,9 @@ def _set_state(engine, state, become_role=None, **extra):
             record.update(state=state, **extra)
             _write_record(conn, record)
     except (sa.exc.SQLAlchemyError, SystemExit) as error:
+        if required:
+            _refuse(f"could not record state {state} ({type(error).__name__}); the chain was not started and no "
+                    "revision was applied.")
         print(f"WARNING: could not record state {state}: {type(error).__name__}")
 
 
@@ -491,6 +507,9 @@ def gate(conn, after_prepare=False):
         if excess or columns != set(START_COLUMN_UPDATES.get(table, ())):
             _refuse(f"{APP_ROLE} rights on {table} differ from the recorded model: extra={excess}, "
                     f"column updates={sorted(columns)}.")
+    stray = _stray_column_grants(conn)
+    if stray:
+        _refuse(f"{APP_ROLE} holds column grant(s) beyond the recorded model: {stray}. Revoke them (DBA) first.")
     # 4. schema fingerprint.
     plan = conv.plan(conn)
     missing = sorted(set(plan["tables_the_chain_will_create"]) - CHAIN_CREATES)
@@ -637,7 +656,7 @@ def verify_chain_result(conn):
             ("indexes", REQUIRED_INDEXES, text("select relname from pg_class where relkind='i' "
                                                "and relnamespace='public'::regnamespace")),
             ("enabled triggers", REQUIRED_TRIGGERS, text("select tgname from pg_trigger where not tgisinternal "
-                                                          "and tgenabled <> 'D'"))):
+                                                          "and tgenabled in ('O','A')"))):   # fires for normal sessions
         absent = sorted(set(wanted) - set(conn.execute(statement).scalars()))
         if absent:
             problems.append(f"{kind} missing: {absent}")
@@ -664,7 +683,8 @@ def managed_migrate(sync_url, admin_role, resume_from=None):
     print(f"lock_timeout for the chain: {os.environ['DB_MIGRATION_LOCK_TIMEOUT']}")
     config = Config("alembic.ini")
     config.set_main_option("sqlalchemy.url", conv._alembic_url(sync_url).replace("%", "%%"))
-    _set_state(engine, "MIGRATING", stopped_at=None, failure=[])
+    # resume accepts only MIGRATING or STOPPED, so the chain must not start unless this is on record
+    _set_state(engine, "MIGRATING", required=True, stopped_at=None, failure=[])
     with conv._alembic_environment(sync_url):
         try:
             command.upgrade(config, "head")
@@ -696,6 +716,9 @@ def verify_runtime_privileges(conn, removed=()):
     expected = PROTECTED_TABLES & set(owners)
     if owner_owned != expected:
         problems.append(f"{OWNER_ROLE} ownership differs: {sorted(owner_owned ^ expected)}")
+    stray = _stray_column_grants(conn)
+    if stray:
+        problems.append(f"{APP_ROLE} holds column grant(s) beyond the expected set: {stray}")
     if not conn.execute(text("select has_schema_privilege(:a,'public','USAGE')"), {"a": APP_ROLE}).scalar():
         problems.append(f"{APP_ROLE} lacks USAGE on schema public")
     for table in sorted(owners):

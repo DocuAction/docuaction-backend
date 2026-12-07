@@ -194,14 +194,14 @@ def test_rehearsal_guard_refuses_and_records_outbound_connections(tmp_path):
     iso = _isolation()
     env = iso.application_env("postgresql://docuaction_app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
     probe = ("import socket\n"
-             "for host in ('example.org', 'api-prod.docuaction.io'):\n"
+             "for host in ('example.org', 'api-prod.docuaction.io', '127.example.org'):\n"
              "    try:\n"
              "        socket.create_connection((host, 443), timeout=2)\n"
              "    except OSError as error:\n"
              "        print(error)\n")
     done = subprocess.run([sys.executable, "-c", probe], env=dict(env, SYSTEMROOT=os.environ.get("SYSTEMROOT", "")),
                           capture_output=True, text=True, timeout=60)
-    assert done.stdout.count("outbound connection refused") == 2, done.stdout + done.stderr
+    assert done.stdout.count("outbound connection refused") == 3, done.stdout + done.stderr
     with pytest.raises(SystemExit, match="deployed system"):
         iso.check_egress(env["REHEARSAL_EGRESS_LOG"])
 
@@ -213,6 +213,21 @@ def test_rehearsal_compares_diagnostics_by_identity_and_count():
     assert sum(base.values()) == sum(swapped.values()) and iso.new_diagnostics(base, swapped)
     assert iso.new_diagnostics(base, base + base) and not iso.new_diagnostics(base, base)
     assert not iso.new_diagnostics(base, {})
+
+
+def test_rehearsal_diagnostic_names_keep_their_digits():
+    iso = _isolation()
+    one = iso.diagnostics('relation "stage_1" does not exist')
+    two = iso.diagnostics('relation "stage_2" does not exist')
+    assert iso.new_diagnostics(one, two)
+
+
+def test_rehearsal_current_application_failures_are_findings():
+    iso = _isolation()
+    before = {"GET me": 200, "GET /a": 200, "GET /b": 500, "GET /c": 200}
+    assert not iso.current_failures(before, dict(before, **{"GET /c": 403, "GET /new": 404}))
+    for change in ({"GET /a": 500}, {"GET /new": 503}, {"GET /c": "timeout"}, {"GET me": 401}):
+        assert iso.current_failures(before, dict(before, **change)), change
 
 
 def test_rehearsal_write_probe_must_succeed():
