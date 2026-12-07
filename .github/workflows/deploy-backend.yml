@@ -739,17 +739,46 @@ jobs:
           set -euo pipefail
           curl -fsS -m 20 "https://${PROD_HOSTNAME}/api/config" -o prod-config.json
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, sys, urllib.error, urllib.request
           cfg = json.load(open("prod-config.json"))
           expected = os.environ["EXPECTED_PROGRAM"]
-          enabled = set(cfg.get("enabled_modules") or [])
-          print("PROD program:", cfg.get("program"), "enabled:", sorted(enabled))
-          missing = {"tefca_arc", "bulletin_intelligence"} - enabled
-          exposed = {"healthcare_claims", "case_management", "platform_operations"} & enabled
-          if cfg.get("program") != expected or missing or exposed:
-              sys.exit("::error::PROD does not serve the expected program profile " + expected
-                       + ". After the image rollback, set DOCUACTION_PROGRAM=ALL: an image without "
-                       + "this profile treats the new value as unknown and stops serving Bulletin.")
+          enabled = sorted(cfg.get("enabled_modules") or [])
+          print("PROD program:", cfg.get("program"), "enabled:", enabled)
+          problems = []
+          if cfg.get("program") != expected:
+              problems.append("program is %s" % cfg.get("program"))
+          if enabled != ["bulletin_intelligence", "tefca_arc"]:
+              problems.append("enabled modules are %s" % enabled)
+
+          def status(path):
+              url = "https://" + os.environ["PROD_HOSTNAME"] + path
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as r:
+                      return r.status
+              except urllib.error.HTTPError as e:
+                  return e.code
+
+          not_served = """
+          /api/ats /export /intel /api/healthcare/metrics /api/v1/case-management/info
+          /api/migration/status /api/meetings /api/transcribe /api/automations
+          /api/validation/queue /api/enterprise/decisions /api/enterprise/actions
+          /api/enterprise/queue /api/enterprise/jobs /api/decisions
+          /api/documents /api/outputs /api/process-file /api/intelligence/outputs
+          /api/export/x/pdf /api/templates /api/plan/usage /api/sla/status
+          """.split()
+          served = ["/api/auth/sso/status", "/api/enterprise/audit", "/api/admin/users"]
+          for path in not_served:
+              code = status(path)
+              if code != 404:
+                  problems.append("%s answered %s, expected 404" % (path, code))
+          for path in served:
+              code = status(path)
+              if code == 404 or code >= 500:
+                  problems.append("%s answered %s" % (path, code))
+          if problems:
+              sys.exit("::error::PROD does not serve the expected program profile " + expected + ": "
+                       + "; ".join(problems) + ". If the image is rolled back to one without this "
+                       + "profile, set DOCUACTION_PROGRAM=ALL.")
           PY
 
       - name: Write the release manifest

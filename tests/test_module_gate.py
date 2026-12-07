@@ -197,20 +197,26 @@ def test_every_govcon_router_prefix_is_covered_by_the_registry():
     assert module_for_path("/api/intel/dashboard") == "meeting_intelligence"
 
 
-# ── TEFCA_ARC_BULLETIN ───────────────────────────────────────────────────────
+# ── TEFCA_ARC_BULLETIN (allowlist profile) ───────────────────────────────────
 
 _REFUSED = (
-    "/api/enterprise/actions", "/api/enterprise/actions/1/approve", "/api/enterprise/queue",
-    "/api/enterprise/queue/process", "/api/enterprise/jobs", "/api/enterprise/jobs/create",
-    "/api/enterprise/decisions", "/api/enterprise/decisions/1", "/api/decisions/defensibility",
-    "/api/validation/queue", "/api/healthcare/metrics", "/api/v1/case-management/patients",
+    "/api/ats/jobs", "/ats/jobs", "/export", "/intel", "/api/export/abc/pdf", "/api/intel/dashboard",
+    "/api/migration/status", "/api/meetings/process", "/api/transcribe", "/api/automations",
+    "/api/compare-documents", "/api/extract-structured", "/api/document-memory",
+    "/api/healthcare/metrics", "/api/v1/case-management/patients",
+    "/api/enterprise/actions", "/api/enterprise/queue/process", "/api/enterprise/jobs/create",
+    "/api/enterprise/decisions/1", "/api/decisions/defensibility", "/api/validation/queue",
+    "/api/documents", "/api/documents/upload", "/api/outputs/1", "/api/process-file",
+    "/api/intelligence/outputs", "/api/templates", "/api/plan/usage", "/api/sla/check",
+    "/api/sla/notifications", "/api/enterprise", "/api/something-new",
 )
 _SERVED = (
-    "/api/enterprise/audit", "/api/enterprise/audit/entity/1", "/api/enterprise/tenant",
-    "/api/enterprise/status", "/api/v1/bulletin/latest", "/api/tefca/status",
-    "/api/tefca/validation/queue", "/api/tefca/arc/cases", "/api/tefca/decisions",
-    "/api/reports/sow", "/api/learning/TEFCA_ARC", "/api/admin/users", "/api/auth/me",
-    "/api/documents", "/api/sla/notifications", "/health", "/api/config",
+    "/health", "/api/config", "/api/auth/me", "/api/auth/login", "/api/auth/refresh",
+    "/api/admin/users", "/api/enterprise/audit", "/api/enterprise/audit/entity/1",
+    "/api/enterprise/tenant", "/api/enterprise/status", "/api/process",
+    "/api/tefca/status", "/api/tefca/validation/queue", "/api/tefca/arc/cases",
+    "/api/v1/tefca/reviews", "/api/v1/usps/metrics", "/api/reports/sow",
+    "/api/learning/TEFCA_ARC", "/api/v1/bulletin/latest",
 )
 
 
@@ -222,14 +228,12 @@ def _scope_client():
     return TestClient(app)
 
 
-def test_scoped_profile_is_all_but_three_modules(profile):
+def test_scoped_profile_enables_the_two_products_only(profile):
     profile("TEFCA_ARC_BULLETIN")
-    program, enabled = deployment_profile()
-    assert program == "TEFCA_ARC_BULLETIN"
-    assert frozenset(MODULE_REGISTRY) - enabled == {"healthcare_claims", "case_management", "platform_operations"}
+    assert deployment_profile() == ("TEFCA_ARC_BULLETIN", frozenset({"tefca_arc", "bulletin_intelligence"}))
 
 
-def test_scoped_profile_refuses_the_standalone_module_apis(profile):
+def test_scoped_profile_refuses_everything_not_named(profile):
     profile("TEFCA_ARC_BULLETIN")
     client = _scope_client()
     for path in _REFUSED:
@@ -237,23 +241,85 @@ def test_scoped_profile_refuses_the_standalone_module_apis(profile):
         assert client.post(path).status_code == 404, path
 
 
-def test_scoped_profile_serves_audit_tenant_bulletin_tefca_and_admin(profile):
+def test_scoped_profile_serves_the_products_and_named_core(profile):
     profile("TEFCA_ARC_BULLETIN")
     client = _scope_client()
     for path in _SERVED:
         assert client.get(path).status_code == 200, path
 
 
-def test_default_profile_serves_the_standalone_module_apis(profile):
+def test_default_profile_serves_all_of_them(profile):
     profile()
     client = _scope_client()
     for path in _REFUSED + _SERVED:
         assert client.get(path).status_code == 200, path
 
 
-def test_operations_prefixes_are_segment_bounded():
-    for path in ("/api/decisionsx", "/api/validationx", "/api/enterprise/actionsx", "/api/enterprise"):
+@pytest.mark.parametrize("path", [
+    "/api/documents/", "/API/DOCUMENTS", "/Api/Documents", "/api/Documents",
+    "/api/%64ocuments", "/api%2Fdocuments", "/%61pi/documents", "//api/documents",
+    "/api/documents%23", "/api/documents%3F", "/api/admin%23/../documents",
+    "/api/admin%2F..%2Fdocuments", "/api/validation/queue/", "/api/auth/../documents",
+])
+def test_path_variants_never_reach_a_refused_route(profile, path):
+    profile("TEFCA_ARC_BULLETIN")
+    reached = []
+
+    async def hit(request):
+        reached.append(request.scope["path"])
+        return JSONResponse({})
+    app = Starlette(routes=[Route("/api/documents", hit), Route("/api/validation/queue", hit)])
+    app.add_middleware(ModuleGateMiddleware)
+    response = TestClient(app).get(path)
+    assert reached == [], (path, response.status_code)
+
+
+@pytest.mark.parametrize("scope, served", [
+    ({"path": "/api/documents"}, False),
+    ({"path": "/base/api/documents", "root_path": "/base"}, False),
+    ({"path": "/base/api/tefca/status", "root_path": "/base"}, True),
+    ({"path": "/api/tefca/status", "root_path": "/api"}, False),
+])
+def test_gate_decides_on_the_router_path(profile, scope, served):
+    profile("TEFCA_ARC_BULLETIN")
+    assert modules.path_served(modules._route_path(scope)) is served
+
+
+def test_gate_does_not_depend_on_the_host_header(profile):
+    profile("TEFCA_ARC_BULLETIN")
+    client = _scope_client()
+    response = client.get("/api/documents", headers={"host": "testserver/health?"})
+    assert response.status_code == 404
+
+
+def test_every_mounted_route_has_a_recorded_scope_decision():
+    """A new router must be owned by a module or named in one of the two Core lists."""
+    from fastapi.routing import iter_route_contexts
+
+    from app.main import app
+    paths = sorted({c.path for c in iter_route_contexts(app.routes) if c.path})
+    assert len(paths) > 200, "route inventory looks incomplete: %d" % len(paths)
+    undecided = [p for p in paths if module_for_path(p) is None
+                 and not modules.matches_prefix(p, modules.SCOPED_CORE_PREFIXES)
+                 and not modules.matches_prefix(p, modules.SCOPED_REFUSED_CORE_PREFIXES)]
+    assert not undecided, undecided
+
+
+def test_core_lists_do_not_overlap():
+    for path in modules.SCOPED_CORE_PREFIXES:
         assert module_for_path(path) is None, path
+        assert not modules.matches_prefix(path, modules.SCOPED_REFUSED_CORE_PREFIXES), path
+
+
+def test_release_probe_covers_every_refused_module_and_core_prefix():
+    text = open(os.path.join(os.path.dirname(__file__), "..", ".github", "workflows", "deploy-backend.yml"),
+                encoding="utf-8").read()
+    probes = text.split('not_served = """')[1].split('""".split()')[0].split()
+    refused = set(MODULE_REGISTRY) - PROGRAM_PROFILES["TEFCA_ARC_BULLETIN"]
+    assert refused == {module_for_path(p) for p in probes} - {None}
+    for prefix in modules.SCOPED_REFUSED_CORE_PREFIXES:
+        if prefix.startswith("/api/"):
+            assert any(modules.matches_prefix(p, (prefix,)) for p in probes), prefix
 
 
 @pytest.mark.parametrize("program", ["ALL", "TEFCA_ARC_BULLETIN"])

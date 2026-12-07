@@ -37,7 +37,9 @@ closed to the most restrictive profile (TEFCA_ARC) and logs an error, because a
 typo in a federal deployment must never widen exposure.
 
 Paths that map to no module are Core (authentication, users, documents, admin,
-platform configuration) and are always served.
+platform configuration) and are served by every profile except an allowlist
+profile (TEFCA_ARC_BULLETIN), which serves only its two product modules and the
+Core prefixes named in SCOPED_CORE_PREFIXES.
 """
 from __future__ import annotations
 
@@ -102,12 +104,27 @@ PROGRAM_PROFILES: Dict[str, FrozenSet[str]] = {
     # The operations APIs were Core before they became a module, so this profile
     # (also the unknown-value fallback) keeps serving them, as it did before.
     "TEFCA_ARC": frozenset({"tefca_arc", "platform_operations"}),
-    # TEFCA ARC and Bulletin Intelligence deployment: everything in ALL except the
-    # standalone healthcare, case-management and operations modules.
-    "TEFCA_ARC_BULLETIN": frozenset(MODULE_REGISTRY) - {
-        "healthcare_claims", "case_management", "platform_operations",
-    },
+    # TEFCA ARC and Bulletin Intelligence deployment (an allowlist profile).
+    "TEFCA_ARC_BULLETIN": frozenset({"tefca_arc", "bulletin_intelligence"}),
 }
+
+# ── Allowlist profile: the Core prefixes it serves, by name ─────────────────
+SCOPED_CORE_PREFIXES: Tuple[str, ...] = (
+    "/health", "/api/config",
+    "/api/auth",                      # sign-in, session, password reset, SSO
+    "/api/admin",                     # users, access, operational health
+    "/api/enterprise/audit", "/api/enterprise/tenant", "/api/enterprise/status",
+    "/api/process",                   # called by the TEFCA ARC review workspace
+)
+# Mounted Core prefixes the allowlist profile does not serve. The list changes
+# nothing at run time: tests require every mounted route to be owned by a module
+# or named in one of these two lists, so a new router needs a recorded decision.
+SCOPED_REFUSED_CORE_PREFIXES: Tuple[str, ...] = (
+    "/api/documents", "/api/outputs", "/api/process-file", "/api/intelligence",
+    "/api/export", "/api/templates", "/api/plan", "/api/sla",
+    "/docs", "/redoc", "/openapi.json",
+)
+ALLOWLIST_PROFILES: Dict[str, Tuple[str, ...]] = {"TEFCA_ARC_BULLETIN": SCOPED_CORE_PREFIXES}
 DEFAULT_PROGRAM = "ALL"
 FAIL_CLOSED_PROGRAM = "TEFCA_ARC"
 
@@ -146,13 +163,34 @@ def reset_profile_cache() -> None:
     deployment_profile.cache_clear()
 
 
+def matches_prefix(path: str, prefixes: Iterable[str]) -> bool:
+    """Whole-segment prefix match."""
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
 def module_for_path(path: str) -> Optional[str]:
-    """The module id owning ``path``, or None for Core (always served)."""
+    """The module id owning ``path``, or None for Core."""
     for module_id, (_domain, prefixes) in MODULE_REGISTRY.items():
-        for prefix in prefixes:
-            if path == prefix or path.startswith(prefix + "/"):
-                return module_id
+        if matches_prefix(path, prefixes):
+            return module_id
     return None
+
+
+def path_served(path: str) -> bool:
+    """Does this deployment serve ``path``?"""
+    module_id = module_for_path(path)
+    if module_id is not None:
+        return module_enabled(module_id)
+    allowed = ALLOWLIST_PROFILES.get(deployment_profile()[0])
+    return allowed is None or matches_prefix(path, allowed)
+
+
+def _route_path(scope) -> str:
+    """The path the router matches on."""
+    path, root = scope["path"], scope.get("root_path", "")
+    if root and path.startswith(root + "/"):
+        return path[len(root):]
+    return path
 
 
 def module_enabled(module_id: Optional[str]) -> bool:
@@ -184,10 +222,10 @@ class ModuleGateMiddleware(BaseHTTPMiddleware):
     indistinguishable from endpoints that were never mounted."""
 
     async def dispatch(self, request: Request, call_next):
-        module_id = module_for_path(request.url.path)
-        if module_id is not None and not module_enabled(module_id):
+        path = _route_path(request.scope)
+        if not path_served(path):
             from app.core.error_handler import create_error_response
-            logger.info("module gate: %s %s -> 404 (module %s disabled in profile %s)",
-                        request.method, request.url.path, module_id, deployment_profile()[0])
+            logger.info("module gate: %s %r -> 404 (module %s not served in profile %s)",
+                        request.method, path, module_for_path(path), deployment_profile()[0])
             return create_error_response(status_code=404, error="Not Found", code="NOT_FOUND")
         return await call_next(request)
