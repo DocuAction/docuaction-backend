@@ -731,21 +731,22 @@ async def _review_for(db, case_id) -> Optional[reg.ReviewRecord]:
         .order_by(*_first_case_order()).limit(1))).scalars().first()
 
 
-async def _reviews_by_case(db, case_ids) -> Dict[str, reg.ReviewRecord]:
+async def _review_ids_by_case(db, case_ids) -> Dict[str, str]:
     """`_review_for` for many requests, in ONE pass over the review cases.
 
     The id lives inside the evidence snapshot, so each lookup reads and
     decompresses every case. Doing that once per request is what made the
-    summaries slow.
+    summaries slow. Only identifiers come back: the caller loads one case at a
+    time, so a long list never holds every snapshot in memory at once.
     """
     key = reg.ReviewRecord.verification_results["priority_case_id"].astext
     rows = (await db.execute(
-        select(reg.ReviewRecord)
+        select(key, reg.ReviewRecord.review_id)
         .where(key.in_([str(i) for i in case_ids]))
-        .order_by(*_first_case_order()))).scalars().all()
-    out: Dict[str, reg.ReviewRecord] = {}
-    for record in rows:
-        out.setdefault((record.verification_results or {}).get("priority_case_id"), record)
+        .order_by(*_first_case_order()))).all()
+    out: Dict[str, str] = {}
+    for case_id, review_id in rows:
+        out.setdefault(case_id, review_id)
     return out
 
 
@@ -1007,12 +1008,14 @@ async def open_requests(db, *, limit: int = 100,
     out: List[Dict[str, Any]] = []
     if not cases:
         return out
-    reviews = await _reviews_by_case(db, [c.case_id for c in cases])
+    reviews = await _review_ids_by_case(db, [c.case_id for c in cases])
     case_ids = [c.case_id for c in cases]
     arrivals = await _audit_by_case(db, ACT_RECEIVED, case_ids)
     withdrawals = await _audit_by_case(db, ACT_WITHDRAWN, case_ids)
     for case in cases:
-        record = reviews.get(str(case.case_id))
+        review_id = reviews.get(str(case.case_id))
+        record = None if review_id is None else (await db.execute(
+            select(reg.ReviewRecord).where(reg.ReviewRecord.review_id == review_id))).scalars().first()
         received = arrivals.get(str(case.case_id), {})
         if record is None and not received:
             # Not created by this service (no receipt record, no case). Left
