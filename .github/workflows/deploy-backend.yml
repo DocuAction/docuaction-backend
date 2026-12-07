@@ -729,6 +729,29 @@ jobs:
           echo "PROD reports git_sha: ${LIVE:-<none>}"
           [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
 
+      # Fails the release (and so rolls the image back) unless Production serves the
+      # intended program profile. The app setting DOCUACTION_PROGRAM is set by an
+      # operator before the release; this workflow cannot read or write app settings.
+      - name: Verify the deployment program profile (else roll back)
+        env:
+          EXPECTED_PROGRAM: TEFCA_ARC_BULLETIN
+        run: |
+          set -euo pipefail
+          curl -fsS -m 20 "https://${PROD_HOSTNAME}/api/config" -o prod-config.json
+          python3 - <<'PY'
+          import json, os, sys
+          cfg = json.load(open("prod-config.json"))
+          expected = os.environ["EXPECTED_PROGRAM"]
+          enabled = set(cfg.get("enabled_modules") or [])
+          print("PROD program:", cfg.get("program"), "enabled:", sorted(enabled))
+          missing = {"tefca_arc", "bulletin_intelligence"} - enabled
+          exposed = {"healthcare_claims", "case_management", "platform_operations"} & enabled
+          if cfg.get("program") != expected or missing or exposed:
+              sys.exit("::error::PROD does not serve the expected program profile " + expected
+                       + ". After the image rollback, set DOCUACTION_PROGRAM=ALL: an image without "
+                       + "this profile treats the new value as unknown and stops serving Bulletin.")
+          PY
+
       - name: Write the release manifest
         if: always() && steps.capture.outputs.previous_image != ''
         env:

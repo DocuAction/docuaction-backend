@@ -26,7 +26,7 @@ WHAT IT DOES NOT DO
 
 CONFIGURATION (environment)
 
-    DOCUACTION_PROGRAM             ALL (default) | TEFCA_ARC
+    DOCUACTION_PROGRAM             ALL (default) | TEFCA_ARC | TEFCA_ARC_BULLETIN
     DOCUACTION_MODULES_DISABLED    comma-separated module ids disabled in addition
     DOCUACTION_MODULES_ENABLED     comma-separated module ids re-enabled inside the profile
 
@@ -79,6 +79,12 @@ MODULE_REGISTRY: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "healthcare_claims": ("CORE_OPTIONAL", ("/api/healthcare",)),
     "case_management": ("CORE_OPTIONAL", ("/api/v1/case-management",)),
     "bulletin_intelligence": ("CORE_OPTIONAL", ("/api/v1/bulletin",)),
+    # Action Center, Validation Queue and Decision Bank. Only these sub-prefixes of
+    # "/api/enterprise" are owned: its audit, tenant and status routes stay Core.
+    "platform_operations": ("CORE_OPTIONAL", (
+        "/api/enterprise/actions", "/api/enterprise/queue", "/api/enterprise/jobs",
+        "/api/enterprise/decisions", "/api/decisions", "/api/validation",
+    )),
     "migration_intelligence": ("CORE_OPTIONAL", ("/api/migration",)),
     "meeting_intelligence": ("CORE_OPTIONAL", ("/api/meetings", "/api/intel", "/api/transcribe")),
     "document_automation": ("CORE_OPTIONAL", (
@@ -93,7 +99,14 @@ PROGRAM_PROFILES: Dict[str, FrozenSet[str]] = {
     "ALL": frozenset(MODULE_REGISTRY),
     # Federal TEFCA ARC deployment: Core (implicit) + the TEFCA module, which
     # carries Reporting, Audit and the Learning Center. Nothing else.
-    "TEFCA_ARC": frozenset({"tefca_arc"}),
+    # The operations APIs were Core before they became a module, so this profile
+    # (also the unknown-value fallback) keeps serving them, as it did before.
+    "TEFCA_ARC": frozenset({"tefca_arc", "platform_operations"}),
+    # TEFCA ARC and Bulletin Intelligence deployment: everything in ALL except the
+    # standalone healthcare, case-management and operations modules.
+    "TEFCA_ARC_BULLETIN": frozenset(MODULE_REGISTRY) - {
+        "healthcare_claims", "case_management", "platform_operations",
+    },
 }
 DEFAULT_PROGRAM = "ALL"
 FAIL_CLOSED_PROGRAM = "TEFCA_ARC"

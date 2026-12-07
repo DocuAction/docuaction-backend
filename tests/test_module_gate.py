@@ -92,7 +92,7 @@ def test_tefca_profile_enables_only_tefca_module(profile):
     profile("TEFCA_ARC")
     program, enabled = deployment_profile()
     assert program == "TEFCA_ARC"
-    assert enabled == frozenset({"tefca_arc"})
+    assert enabled == frozenset({"tefca_arc", "platform_operations"})
     assert "govcon" in profile_summary()["disabled_modules"]
 
 
@@ -100,7 +100,7 @@ def test_unknown_profile_fails_closed_to_tefca(profile):
     profile("PRODUCTION-EVERYTHING")
     program, enabled = deployment_profile()
     assert program == "TEFCA_ARC"
-    assert enabled == frozenset({"tefca_arc"})
+    assert enabled == frozenset({"tefca_arc", "platform_operations"})
 
 
 def test_profile_name_is_case_and_dash_insensitive(profile):
@@ -117,7 +117,7 @@ def test_disabled_override_removes_module_from_default_profile(profile):
 def test_enabled_override_reenables_known_module_only(profile):
     profile("TEFCA_ARC", enabled="bulletin_intelligence,not_a_module")
     _p, enabled = deployment_profile()
-    assert enabled == frozenset({"tefca_arc", "bulletin_intelligence"})
+    assert enabled == frozenset({"tefca_arc", "platform_operations", "bulletin_intelligence"})
 
 
 def test_profile_summary_is_module_ids_only(profile):
@@ -195,3 +195,69 @@ def test_every_govcon_router_prefix_is_covered_by_the_registry():
     # Core document export and meeting intelligence keep their /api paths.
     assert module_for_path("/api/export/abc/pdf") is None
     assert module_for_path("/api/intel/dashboard") == "meeting_intelligence"
+
+
+# ── TEFCA_ARC_BULLETIN ───────────────────────────────────────────────────────
+
+_REFUSED = (
+    "/api/enterprise/actions", "/api/enterprise/actions/1/approve", "/api/enterprise/queue",
+    "/api/enterprise/queue/process", "/api/enterprise/jobs", "/api/enterprise/jobs/create",
+    "/api/enterprise/decisions", "/api/enterprise/decisions/1", "/api/decisions/defensibility",
+    "/api/validation/queue", "/api/healthcare/metrics", "/api/v1/case-management/patients",
+)
+_SERVED = (
+    "/api/enterprise/audit", "/api/enterprise/audit/entity/1", "/api/enterprise/tenant",
+    "/api/enterprise/status", "/api/v1/bulletin/latest", "/api/tefca/status",
+    "/api/tefca/validation/queue", "/api/tefca/arc/cases", "/api/tefca/decisions",
+    "/api/reports/sow", "/api/learning/TEFCA_ARC", "/api/admin/users", "/api/auth/me",
+    "/api/documents", "/api/sla/notifications", "/health", "/api/config",
+)
+
+
+def _scope_client():
+    async def ok(request):
+        return JSONResponse({"path": request.url.path})
+    app = Starlette(routes=[Route(p, ok, methods=["GET", "POST"]) for p in _REFUSED + _SERVED])
+    app.add_middleware(ModuleGateMiddleware)
+    return TestClient(app)
+
+
+def test_scoped_profile_is_all_but_three_modules(profile):
+    profile("TEFCA_ARC_BULLETIN")
+    program, enabled = deployment_profile()
+    assert program == "TEFCA_ARC_BULLETIN"
+    assert frozenset(MODULE_REGISTRY) - enabled == {"healthcare_claims", "case_management", "platform_operations"}
+
+
+def test_scoped_profile_refuses_the_standalone_module_apis(profile):
+    profile("TEFCA_ARC_BULLETIN")
+    client = _scope_client()
+    for path in _REFUSED:
+        assert client.get(path).status_code == 404, path
+        assert client.post(path).status_code == 404, path
+
+
+def test_scoped_profile_serves_audit_tenant_bulletin_tefca_and_admin(profile):
+    profile("TEFCA_ARC_BULLETIN")
+    client = _scope_client()
+    for path in _SERVED:
+        assert client.get(path).status_code == 200, path
+
+
+def test_default_profile_serves_the_standalone_module_apis(profile):
+    profile()
+    client = _scope_client()
+    for path in _REFUSED + _SERVED:
+        assert client.get(path).status_code == 200, path
+
+
+def test_operations_prefixes_are_segment_bounded():
+    for path in ("/api/decisionsx", "/api/validationx", "/api/enterprise/actionsx", "/api/enterprise"):
+        assert module_for_path(path) is None, path
+
+
+@pytest.mark.parametrize("program", ["ALL", "TEFCA_ARC_BULLETIN"])
+def test_bulletin_scheduler_gate_is_on(profile, program):
+    """app/main.py starts the Bulletin store and scheduler only if this is true."""
+    profile(program)
+    assert module_enabled("bulletin_intelligence")
