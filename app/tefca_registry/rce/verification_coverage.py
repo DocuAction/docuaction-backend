@@ -203,9 +203,17 @@ _SOURCE_CASE = """
 #: (distinct `canonical_entity_id` of the population) and `pop_text` (the same,
 #: cast to text, for `tefca_dimension_evidence.entity_id`) as CTEs already
 #: defined by the caller.
-EVIDENCE_ROWS_CTE_SQL = f"""
+#: The statements below are written out as plain literals (no interpolation). Where two
+#: share a block, tests/test_excepted_sql_text_pins_2026_12_06.py holds them to one text.
+EVIDENCE_ROWS_CTE_SQL = """
     rows AS (
-        SELECT {_SOURCE_CASE.format(col='v.source')} AS key,
+        SELECT 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END AS key,
                v.entity_id::text AS eid,
                CASE WHEN lower(coalesce(v.detail, '')) LIKE '%deactivat%' THEN 'deactivated'
                     ELSE (CASE lower(btrim(coalesce(v.verification_status, '')))
@@ -217,9 +225,15 @@ EVIDENCE_ROWS_CTE_SQL = f"""
         FROM tefca_verifications v
         WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
         UNION ALL
-        SELECT {_SOURCE_CASE.format(col='d.source')} AS key,
+        SELECT 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END AS key,
                d.entity_id AS eid,
-               CASE WHEN {_DISABLED_ROW_SQL} THEN '{NOT_ATTEMPTED_DISABLED}'
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'not_attempted_disabled'
                     ELSE (CASE upper(btrim(coalesce(d.disposition, '')))
                     WHEN 'PASS' THEN 'verified' WHEN 'CORROBORATED' THEN 'verified'
                     WHEN 'NOT_FOUND' THEN 'not_found' WHEN 'REVIEW' THEN 'not_found'
@@ -227,25 +241,61 @@ EVIDENCE_ROWS_CTE_SQL = f"""
                     WHEN 'FAIL' THEN 'failed' WHEN 'CONFLICT' THEN 'failed' ELSE NULL END) END AS outcome
         FROM tefca_dimension_evidence d
         WHERE d.entity_id IN (SELECT eid FROM pop_text))
-"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+"""
 
-_COVERAGE_COUNTS_SQL = f"""
+_COVERAGE_COUNTS_SQL = """
     WITH pop_uuid AS (
         SELECT DISTINCT canonical_entity_id AS eid
         FROM rce_curated_records
         WHERE source_intake_id = CAST(:i AS uuid) AND canonical_entity_id IS NOT NULL),
     pop_text AS (SELECT CAST(eid AS text) AS eid FROM pop_uuid),
-    {EVIDENCE_ROWS_CTE_SQL}
+    
+    rows AS (
+        SELECT 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END AS key,
+               v.entity_id::text AS eid,
+               CASE WHEN lower(coalesce(v.detail, '')) LIKE '%deactivat%' THEN 'deactivated'
+                    ELSE (CASE lower(btrim(coalesce(v.verification_status, '')))
+                       WHEN 'verified' THEN 'verified' WHEN 'match' THEN 'verified' WHEN 'matched' THEN 'verified'
+                       WHEN 'not_found' THEN 'not_found' WHEN 'no_match' THEN 'not_found'
+                       WHEN 'unavailable' THEN 'unavailable' WHEN 'source_unavailable' THEN 'unavailable'
+                       WHEN 'failed' THEN 'failed' WHEN 'error' THEN 'failed'
+                       WHEN 'deactivated' THEN 'deactivated' ELSE NULL END) END AS outcome
+        FROM tefca_verifications v
+        WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
+        UNION ALL
+        SELECT 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END AS key,
+               d.entity_id AS eid,
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'not_attempted_disabled'
+                    ELSE (CASE upper(btrim(coalesce(d.disposition, '')))
+                    WHEN 'PASS' THEN 'verified' WHEN 'CORROBORATED' THEN 'verified'
+                    WHEN 'NOT_FOUND' THEN 'not_found' WHEN 'REVIEW' THEN 'not_found'
+                    WHEN 'UNAVAILABLE' THEN 'unavailable'
+                    WHEN 'FAIL' THEN 'failed' WHEN 'CONFLICT' THEN 'failed' ELSE NULL END) END AS outcome
+        FROM tefca_dimension_evidence d
+        WHERE d.entity_id IN (SELECT eid FROM pop_text))
+
     SELECT key,
-           count(DISTINCT eid) FILTER (WHERE outcome IS DISTINCT FROM '{NOT_ATTEMPTED_DISABLED}') AS attempted,
-           count(DISTINCT eid) FILTER (WHERE outcome = '{NOT_ATTEMPTED_DISABLED}') AS not_attempted_disabled,
+           count(DISTINCT eid) FILTER (WHERE outcome IS DISTINCT FROM 'not_attempted_disabled') AS attempted,
+           count(DISTINCT eid) FILTER (WHERE outcome = 'not_attempted_disabled') AS not_attempted_disabled,
            count(DISTINCT eid) FILTER (WHERE outcome = 'verified') AS verified,
            count(DISTINCT eid) FILTER (WHERE outcome = 'not_found') AS not_found,
            count(DISTINCT eid) FILTER (WHERE outcome = 'deactivated') AS deactivated,
            count(DISTINCT eid) FILTER (WHERE outcome = 'failed') AS failed,
            count(DISTINCT eid) FILTER (WHERE outcome = 'unavailable') AS unavailable
     FROM rows WHERE key IS NOT NULL GROUP BY key
-"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+"""
 
 
 async def coverage_counts(db, intake_id) -> Dict[str, Dict[str, int]]:
@@ -333,7 +383,7 @@ def sam_leg_outcome(leg_class: str, disposition: Optional[str]) -> str:
 #: only, both evidence tables; `tefca_verifications` has no leg label so its SAM
 #: rows are `leg_not_recorded` by construction. The outcome is computed per row
 #: BEFORE counting so an entity with two rows that map to one outcome counts once.
-_SAM_LEG_ROWS_CTE = f"""
+_SAM_LEG_ROWS_CTE = """
     WITH pop_uuid AS (
         SELECT DISTINCT canonical_entity_id AS eid
         FROM rce_curated_records
@@ -346,11 +396,17 @@ _SAM_LEG_ROWS_CTE = f"""
                     WHEN lower(btrim(coalesce(d.normalized_values->>'screening_leg', '')))
                          IN ('exclusion', 'exclusion_and_registration') THEN 'exclusion'
                     ELSE 'leg_not_recorded' END AS leg,
-               CASE WHEN {_DISABLED_ROW_SQL} THEN 'NOT_ATTEMPTED_DISABLED'
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'NOT_ATTEMPTED_DISABLED'
                     ELSE upper(btrim(coalesce(d.disposition, ''))) END AS disp
         FROM tefca_dimension_evidence d
         WHERE d.entity_id IN (SELECT eid FROM pop_text)
-          AND {_SOURCE_CASE.format(col='d.source')} = 'sam'
+          AND 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'
         UNION ALL
         SELECT v.entity_id::text AS eid, 'leg_not_recorded' AS leg,
                CASE lower(btrim(coalesce(v.verification_status, '')))
@@ -359,10 +415,16 @@ _SAM_LEG_ROWS_CTE = f"""
                     ELSE 'OTHER' END AS disp
         FROM tefca_verifications v
         WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
-          AND {_SOURCE_CASE.format(col='v.source')} = 'sam'),
+          AND 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'),
     sam_rows AS (
         SELECT eid, leg,
-               CASE WHEN disp = 'NOT_ATTEMPTED_DISABLED' THEN '{NOT_ATTEMPTED_DISABLED}'
+               CASE WHEN disp = 'NOT_ATTEMPTED_DISABLED' THEN 'not_attempted_disabled'
                     WHEN disp = 'UNAVAILABLE' THEN 'unavailable'
                     WHEN leg = 'exclusion' AND disp IN ('PASS', 'CORROBORATED', 'NOT_FOUND') THEN 'clear'
                     WHEN leg = 'exclusion' AND disp IN ('REVIEW', 'FAIL', 'CONFLICT') THEN 'hit'
@@ -372,11 +434,111 @@ _SAM_LEG_ROWS_CTE = f"""
                     WHEN leg = 'leg_not_recorded' THEN 'not_interpreted'
                     ELSE 'other' END AS outcome
         FROM leg_rows)
-"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
-_SAM_LEG_COUNTS_SQL = _SAM_LEG_ROWS_CTE + (
-    "SELECT leg, outcome, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg, outcome")  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
-_SAM_LEG_ENTITIES_SQL = _SAM_LEG_ROWS_CTE + (
-    "SELECT leg, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg")  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+"""
+_SAM_LEG_COUNTS_SQL = """
+    WITH pop_uuid AS (
+        SELECT DISTINCT canonical_entity_id AS eid
+        FROM rce_curated_records
+        WHERE source_intake_id = CAST(:i AS uuid) AND canonical_entity_id IS NOT NULL),
+    pop_text AS (SELECT CAST(eid AS text) AS eid FROM pop_uuid),
+    leg_rows AS (
+        SELECT d.entity_id AS eid,
+               CASE WHEN lower(btrim(coalesce(d.normalized_values->>'screening_leg', '')))
+                         = 'registration_only' THEN 'registration_only'
+                    WHEN lower(btrim(coalesce(d.normalized_values->>'screening_leg', '')))
+                         IN ('exclusion', 'exclusion_and_registration') THEN 'exclusion'
+                    ELSE 'leg_not_recorded' END AS leg,
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'NOT_ATTEMPTED_DISABLED'
+                    ELSE upper(btrim(coalesce(d.disposition, ''))) END AS disp
+        FROM tefca_dimension_evidence d
+        WHERE d.entity_id IN (SELECT eid FROM pop_text)
+          AND 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'
+        UNION ALL
+        SELECT v.entity_id::text AS eid, 'leg_not_recorded' AS leg,
+               CASE lower(btrim(coalesce(v.verification_status, '')))
+                    WHEN 'unavailable' THEN 'UNAVAILABLE'
+                    WHEN 'source_unavailable' THEN 'UNAVAILABLE'
+                    ELSE 'OTHER' END AS disp
+        FROM tefca_verifications v
+        WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
+          AND 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'),
+    sam_rows AS (
+        SELECT eid, leg,
+               CASE WHEN disp = 'NOT_ATTEMPTED_DISABLED' THEN 'not_attempted_disabled'
+                    WHEN disp = 'UNAVAILABLE' THEN 'unavailable'
+                    WHEN leg = 'exclusion' AND disp IN ('PASS', 'CORROBORATED', 'NOT_FOUND') THEN 'clear'
+                    WHEN leg = 'exclusion' AND disp IN ('REVIEW', 'FAIL', 'CONFLICT') THEN 'hit'
+                    WHEN leg = 'registration_only' AND disp = 'NOT_FOUND' THEN 'no_registration_record_found'
+                    WHEN leg = 'registration_only' AND disp IN ('PASS', 'CORROBORATED')
+                         THEN 'registration_record_found'
+                    WHEN leg = 'leg_not_recorded' THEN 'not_interpreted'
+                    ELSE 'other' END AS outcome
+        FROM leg_rows)
+SELECT leg, outcome, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg, outcome"""
+_SAM_LEG_ENTITIES_SQL = """
+    WITH pop_uuid AS (
+        SELECT DISTINCT canonical_entity_id AS eid
+        FROM rce_curated_records
+        WHERE source_intake_id = CAST(:i AS uuid) AND canonical_entity_id IS NOT NULL),
+    pop_text AS (SELECT CAST(eid AS text) AS eid FROM pop_uuid),
+    leg_rows AS (
+        SELECT d.entity_id AS eid,
+               CASE WHEN lower(btrim(coalesce(d.normalized_values->>'screening_leg', '')))
+                         = 'registration_only' THEN 'registration_only'
+                    WHEN lower(btrim(coalesce(d.normalized_values->>'screening_leg', '')))
+                         IN ('exclusion', 'exclusion_and_registration') THEN 'exclusion'
+                    ELSE 'leg_not_recorded' END AS leg,
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'NOT_ATTEMPTED_DISABLED'
+                    ELSE upper(btrim(coalesce(d.disposition, ''))) END AS disp
+        FROM tefca_dimension_evidence d
+        WHERE d.entity_id IN (SELECT eid FROM pop_text)
+          AND 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'
+        UNION ALL
+        SELECT v.entity_id::text AS eid, 'leg_not_recorded' AS leg,
+               CASE lower(btrim(coalesce(v.verification_status, '')))
+                    WHEN 'unavailable' THEN 'UNAVAILABLE'
+                    WHEN 'source_unavailable' THEN 'UNAVAILABLE'
+                    ELSE 'OTHER' END AS disp
+        FROM tefca_verifications v
+        WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
+          AND 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+        END = 'sam'),
+    sam_rows AS (
+        SELECT eid, leg,
+               CASE WHEN disp = 'NOT_ATTEMPTED_DISABLED' THEN 'not_attempted_disabled'
+                    WHEN disp = 'UNAVAILABLE' THEN 'unavailable'
+                    WHEN leg = 'exclusion' AND disp IN ('PASS', 'CORROBORATED', 'NOT_FOUND') THEN 'clear'
+                    WHEN leg = 'exclusion' AND disp IN ('REVIEW', 'FAIL', 'CONFLICT') THEN 'hit'
+                    WHEN leg = 'registration_only' AND disp = 'NOT_FOUND' THEN 'no_registration_record_found'
+                    WHEN leg = 'registration_only' AND disp IN ('PASS', 'CORROBORATED')
+                         THEN 'registration_record_found'
+                    WHEN leg = 'leg_not_recorded' THEN 'not_interpreted'
+                    ELSE 'other' END AS outcome
+        FROM leg_rows)
+SELECT leg, count(DISTINCT eid) AS entities FROM sam_rows GROUP BY leg"""
 
 
 def _empty_sam_legs() -> Dict[str, Any]:
@@ -569,14 +731,23 @@ _STATE_SOURCE_CASE = """
           WHEN 'cms_revocation' THEN 'cms_revocation'
         END"""
 
-_STATE_ROWS_SQL = f"""
+_STATE_ROWS_SQL = """
     WITH pop_uuid AS (
         SELECT DISTINCT canonical_entity_id AS eid
         FROM rce_curated_records
         WHERE source_intake_id = CAST(:i AS uuid) AND canonical_entity_id IS NOT NULL),
     pop_text AS (SELECT CAST(eid AS text) AS eid FROM pop_uuid),
     state_rows AS (
-        SELECT {_STATE_SOURCE_CASE.format(col='v.source')} AS key, v.entity_id::text AS eid,
+        SELECT 
+        CASE lower(btrim(v.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+          WHEN 'sam_extract_supplementary' THEN 'sam_extract'
+          WHEN 'cms_ppef_enrollment' THEN 'cms_enrollment'
+          WHEN 'cms_revocation' THEN 'cms_revocation'
+        END AS key, v.entity_id::text AS eid,
                CASE WHEN lower(coalesce(v.detail, '')) LIKE '%deactivat%' THEN 'deactivated'
                     ELSE (CASE lower(btrim(coalesce(v.verification_status, '')))
                        WHEN 'verified' THEN 'found' WHEN 'match' THEN 'found' WHEN 'matched' THEN 'found'
@@ -587,8 +758,17 @@ _STATE_ROWS_SQL = f"""
         FROM tefca_verifications v
         WHERE v.entity_id IN (SELECT eid FROM pop_uuid)
         UNION ALL
-        SELECT {_STATE_SOURCE_CASE.format(col='d.source')} AS key, d.entity_id AS eid,
-               CASE WHEN {_DISABLED_ROW_SQL} THEN '{NOT_ATTEMPTED_DISABLED}'
+        SELECT 
+        CASE lower(btrim(d.source))
+          WHEN 'nppes' THEN 'nppes' WHEN 'npi_registry' THEN 'nppes' WHEN 'cms_nppes' THEN 'nppes'
+          WHEN 'pecos' THEN 'pecos'
+          WHEN 'leie' THEN 'leie' WHEN 'oig_leie' THEN 'leie' WHEN 'oig' THEN 'leie' WHEN 'oig-leie' THEN 'leie'
+          WHEN 'sam' THEN 'sam' WHEN 'sam_gov' THEN 'sam' WHEN 'sam.gov' THEN 'sam' WHEN 'samgov' THEN 'sam'
+          WHEN 'sam_extract_supplementary' THEN 'sam_extract'
+          WHEN 'cms_ppef_enrollment' THEN 'cms_enrollment'
+          WHEN 'cms_revocation' THEN 'cms_revocation'
+        END AS key, d.entity_id AS eid,
+               CASE WHEN (upper(btrim(coalesce(d.source, ''))) = 'SAM_GOV' AND coalesce(d.normalized_values->>'failure_class', '') IN ('NOT_ATTEMPTED_DISABLED', 'NOT_ATTEMPTED_STOPPED')) THEN 'not_attempted_disabled'
                     ELSE (CASE upper(btrim(coalesce(d.disposition, '')))
                     WHEN 'PASS' THEN 'found' WHEN 'CORROBORATED' THEN 'found'
                     WHEN 'NOT_FOUND' THEN 'not_found' WHEN 'REVIEW' THEN 'potential_match'
@@ -599,8 +779,8 @@ _STATE_ROWS_SQL = f"""
         WHERE d.entity_id IN (SELECT eid FROM pop_text)),
     per_entity AS (
         SELECT key, eid,
-               bool_or(state <> '{NOT_ATTEMPTED_DISABLED}') AS any_attempt,
-               bool_or(state = '{NOT_ATTEMPTED_DISABLED}') AS disabled,
+               bool_or(state <> 'not_attempted_disabled') AS any_attempt,
+               bool_or(state = 'not_attempted_disabled') AS disabled,
                bool_or(state IN ('found','not_found','potential_match','deactivated')) AS answered,
                bool_or(state = 'unavailable') AS unavailable,
                bool_or(state = 'failed') AS failed,
@@ -620,7 +800,7 @@ _STATE_ROWS_SQL = f"""
            count(*) FILTER (WHERE disabled AND NOT any_attempt) AS not_attempted_disabled_only,
            count(*) AS with_evidence_row
     FROM per_entity GROUP BY key
-"""  # nosec B608  # BEX-B608-14: constant SQL fragments; values bound
+"""
 
 #: `not_attempted_disabled`      entities with >=1 row recording "not attempted - disabled for this run"
 #: `not_attempted_disabled_only` ... and NO row of any other kind for the source (never actually asked)
