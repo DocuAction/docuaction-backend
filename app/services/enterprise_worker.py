@@ -251,9 +251,9 @@ async def process_job(db: AsyncSession, job_id: str, tenant_id: str) -> dict:
         )
 
         if ai_result.get("_meta", {}).get("status") == "no_text":
-            # Nothing was processed (unreadable file, or the reader was busy):
-            # failed and retryable, never "completed" with nothing in it.
-            raise RuntimeError("No text could be read from the document; nothing was processed")
+            # Nothing was processed (unreadable file, too little text, or the reader
+            # was busy): failed and retryable, never "completed" with nothing in it.
+            raise RuntimeError("Not enough readable text in the document; nothing was processed")
 
         processing_ms = int((time.time() - start_time) * 1000)
         job.processing_time_ms = processing_ms

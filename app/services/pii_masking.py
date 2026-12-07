@@ -145,6 +145,24 @@ def _replace_spans(text: str, spans: List[Tuple[int, int]], replacement: str) ->
     return "".join(parts)
 
 
+def _with_overlapping_matches(text: str, addresses: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Widen each address to cover any other rule's match that overlaps it, so
+    replacing the address cannot leave the rest of that match behind."""
+    if not addresses:
+        return addresses
+    spans = [(start, end, True) for start, end in addresses]
+    spans += [(start, end, False) for pattern, _, pii_type in PATTERNS if pii_type != 'EMAIL'
+              for start, end in _spans(pattern, pii_type, text)]
+    groups: list = []                      # [start, end, holds an address], one pass
+    for start, end, is_address in sorted(spans):
+        if groups and start < groups[-1][1]:
+            groups[-1][1] = max(groups[-1][1], end)
+            groups[-1][2] = groups[-1][2] or is_address
+        else:
+            groups.append([start, end, is_address])
+    return [(start, end) for start, end, holds_address in groups if holds_address]
+
+
 def mask_pii(text: str, log_types: bool = True) -> Tuple[str, int]:
     """
     Scan text for PII patterns and replace with classification tokens.
@@ -163,7 +181,7 @@ def mask_pii(text: str, log_types: bool = True) -> Tuple[str, int]:
     # the address and leave its domain unmasked.
     for pattern, replacement, pii_type in sorted(PATTERNS, key=lambda rule: rule[2] != 'EMAIL'):
         if pii_type == 'EMAIL':
-            spans = _email_spans(masked)
+            spans = _with_overlapping_matches(masked, _email_spans(masked))
             count = len(spans)
             if count > 0:
                 masked = _replace_spans(masked, spans, replacement)

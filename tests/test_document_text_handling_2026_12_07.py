@@ -15,6 +15,15 @@ def test_an_address_with_a_number_before_the_at_sign_is_masked_whole(address):
     assert masked == "Write to [EMAIL_REDACTED] today." and count == 1
 
 
+@pytest.mark.parametrize("value", [
+    "4111 1111 1111 1111@example.org", "555 123 4567@example.org",
+    "account 123456789012@example.org", "EIN: 12-3456789@example.org",
+])
+def test_a_number_that_runs_into_an_address_is_masked_with_it(value):
+    masked, count = mask_pii(f"Ref: {value} today.")
+    assert masked == "Ref: [EMAIL_REDACTED] today." and count == 1
+
+
 def test_a_reader_thread_that_cannot_start_does_not_leave_the_child(monkeypatch, tmp_path):
     events = []
 
