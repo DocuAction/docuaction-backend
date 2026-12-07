@@ -45,8 +45,18 @@ def _emit(status, text="", pages=0, pages_read=0, truncated=False, limit=None, r
     sys.stdout.buffer.flush()
 
 
+class MemoryCeilingUnavailable(Exception):
+    """The configured address-space ceiling could not be put in place."""
+
+
 def _apply_process_limits(megabytes, seconds):
-    """Address-space and CPU ceilings, set by this process on itself."""
+    """Address-space and CPU ceilings, set by this process on itself.
+
+    Where the platform has rlimits, the memory ceiling is required: if it
+    cannot be installed and no ceiling at least as low is already in force,
+    MemoryCeilingUnavailable is raised and nothing is parsed. Platforms without
+    the resource module (Windows) keep the documented fallback: the parent's
+    wall-clock limit only."""
     try:
         import resource
     except ImportError:  # Windows: no rlimit; the parent's timeout still applies
@@ -56,7 +66,12 @@ def _apply_process_limits(megabytes, seconds):
         try:
             resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         except (ValueError, OSError):
-            pass
+            try:
+                soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
+            except (ValueError, OSError):
+                soft = resource.RLIM_INFINITY
+            if soft == resource.RLIM_INFINITY or soft > limit:
+                raise MemoryCeilingUnavailable()
     cpu = int(seconds) + 2
     try:
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
@@ -128,7 +143,10 @@ def self_test(spec=None):
     import io
 
     spec = spec or {}
-    _apply_process_limits(int(spec.get("max_memory_mb") or 0), float(spec.get("max_seconds") or 30))
+    try:
+        _apply_process_limits(int(spec.get("max_memory_mb") or 0), float(spec.get("max_seconds") or 30))
+    except MemoryCeilingUnavailable:
+        return _raw_emit({"status": "service_fault", "missing": ["max_memory_mb"]})
 
     import pypdf
 
@@ -166,7 +184,11 @@ def main(argv):
     stream_bytes = int(limits["max_stream_bytes"])
     deadline = time.monotonic() + max_seconds
 
-    _apply_process_limits(limits.get("max_memory_mb"), max_seconds)
+    try:
+        _apply_process_limits(limits.get("max_memory_mb"), max_seconds)
+    except MemoryCeilingUnavailable:
+        # Refuse before the parser is even imported: no ceiling, no parse.
+        return _raw_emit({"status": "service_fault", "missing": ["max_memory_mb"]})
 
     import pypdf
     from pypdf import errors as pdf_errors
