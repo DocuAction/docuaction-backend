@@ -79,17 +79,17 @@
     {
       "path": "app/reports/data/verification_drilldown.py",
       "symbol": "_BASE_SQL",
-      "fingerprint": "76f3edd0e79ce829cf8fd934b8dbf4fd200dc4205f0744f51f75dcfc44eac7b7"
+      "fingerprint": "bc3820dd097f9dd10387dc8c2ee89df24eee9e4aafff2f891177842b0b69a657"
     },
     {
       "path": "app/reports/data/verification_drilldown.py",
       "symbol": "_COUNT_SQL",
-      "fingerprint": "208f43c7e0dac2af307d16e3d72e3b9b22b69d34fea38a009a0b402ff13430f1"
+      "fingerprint": "52730fb7fd7fd2e31cf95b3ed52c04ec0c3c716c7758c8c9bea8139189e32b9d"
     },
     {
       "path": "app/reports/data/verification_drilldown.py",
       "symbol": "_STATEMENTS_BY_SORT",
-      "fingerprint": "8fce702ca4a3cf1faf74435aeb1bc1048193ac25871b5f246498237b79f7a93c"
+      "fingerprint": "8024efe933f252c3dc6d568ebfd12f0e212178d83ce98c6bfade69f17bd18a75"
     },
     {
       "path": "app/Tefca/reporting.py",

@@ -45,6 +45,9 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
+_RANK = {"ok-skip": 0, "passed": 1, "bad-skip": 2, "failed": 3, "error": 3}
+
+
 def outcomes(path: str) -> dict[str, tuple[str, str]]:
     """test id -> (passed | failed | error | bad-skip | ok-skip, one-line reason)."""
     out: dict[str, tuple[str, str]] = {}
@@ -67,7 +70,9 @@ def outcomes(path: str) -> dict[str, tuple[str, str]]:
                     state, reason = "bad-skip", f"[{kind}] {text[:300]}"
                     break
                 state, reason = "ok-skip", text[:300]
-        out[tid] = (state, reason)
+        # Two cases can normalise to one id: the worst result stands.
+        if tid not in out or _RANK[state] > _RANK[out[tid][0]]:
+            out[tid] = (state, reason)
     return out
 
 

@@ -330,9 +330,16 @@ def evaluate_gate(report: Dict[str, Any], exceptions: List[Dict[str, Any]]) -> D
 
     seen = set()
     findings: List[Dict[str, Any]] = []
-    for m in matches:
+    for n, m in enumerate(matches):
+        if not isinstance(m, dict):
+            raise CheckError(f"vulnerability report match {n} is not an object")
         f = _finding(m)
-        key = (f["id"], f["package"], f["version"], f["type"])
+        if not f["id"] or not f["package"]:
+            # It would be counted as "Unknown" and so never gate anything.
+            raise CheckError(f"vulnerability report match {n} names no advisory or no package")
+        # Namespace, severity and fix state are part of the key: a second feed's
+        # "fixed High" must not disappear behind an earlier unfixed entry.
+        key = (f["id"], f["package"], f["version"], f["type"], f["namespace"], f["severity"], f["fix_state"])
         if key in seen:
             continue
         seen.add(key)
@@ -393,7 +400,8 @@ def cmd_gate(args: argparse.Namespace) -> int:
     report = read_json(args.report, "vulnerability report")
     today = args.today or dt.datetime.now(dt.timezone.utc).date()
     try:
-        exceptions = scanner_exceptions.load(args.exceptions, today)
+        exceptions = [e for e in scanner_exceptions.load(args.exceptions, today)
+                      if not scanner_exceptions.unapproved([e], today, "pip_audit")]
     except scanner_exceptions.ExceptionFileError as exc:
         raise CheckError(f"invalid scanner exceptions file\n{exc}") from exc
     result = evaluate_gate(report, exceptions)
