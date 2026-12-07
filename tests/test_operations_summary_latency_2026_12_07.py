@@ -147,7 +147,8 @@ async def test_the_batched_priority_list_equals_one_lookup_per_request(rolled_ba
     reads = []
 
     def record(conn, cursor, statement, parameters, context, executemany):
-        if "FROM review_records" in statement:
+        # The unindexed search inside the snapshot, not a lookup by review id.
+        if "verification_results ->>" in statement.partition("WHERE")[2]:
             reads.append(statement)
 
     sync_connection = (await db.connection()).sync_connection
@@ -161,4 +162,4 @@ async def test_the_batched_priority_list_equals_one_lookup_per_request(rolled_ba
                 for c in sorted(cases, key=lambda c: c.assigned_date, reverse=True)
                 if cases.index(c) % 3 != 2]
     assert [i for i in listed if i["priority_case_id"] in mine] == expected
-    assert len(reads) == 1, f"review cases read {len(reads)} times for 6 requests"
+    assert len(reads) == 1, f"snapshots searched {len(reads)} times for 6 requests"

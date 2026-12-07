@@ -477,7 +477,7 @@ _PAYLOAD_KEYS = (
     "pending_exclusion_candidate")
 
 
-async def _slim_records(db, stmt) -> List[Any]:
+async def _slim_records(db, stmt, *, once: bool = True) -> List[Any]:
     """The rows of a `ReviewRecord` select without their evidence snapshots.
 
     `verification_results` holds the full evidence of a review. Loading it for
@@ -490,19 +490,25 @@ async def _slim_records(db, stmt) -> List[Any]:
     # decompresses all of it again. Appending an empty object returns the whole
     # document decompressed once; OFFSET keeps the planner from inlining the
     # expression back into each key lookup.
-    document = (select(record.verification_results.op("||", return_type=JSONB)(
-        literal_column("'{}'::jsonb", JSONB)).label("doc"))
-        .correlate(record).offset(0).lateral("snapshot"))
+    # `once=False` for a sorted, limited statement: there the whole document
+    # would be carried through the sort for every matching row.
+    column = record.verification_results
+    if once:
+        document = (select(column.op("||", return_type=JSONB)(
+            literal_column("'{}'::jsonb", JSONB)).label("doc"))
+            .correlate(record).offset(0).lateral("snapshot"))
+        stmt = stmt.outerjoin(document, true())
+        column = document.c.doc
     pairs: List[Any] = []
     for key in _PAYLOAD_KEYS:
         pairs.append(literal(key, String, literal_execute=True))
-        pairs.append(document.c.doc[key])
+        pairs.append(column[key])
     return (await db.execute(stmt.with_only_columns(
         record.review_id, record.entity_id, record.source_record_id,
         record.assigned_to_user_id, record.assigned_at, record.created_at,
         record.reportable_at,
         func.jsonb_build_object(*pairs, type_=JSONB)
-        .label("verification_results")).outerjoin(document, true()))).all()
+        .label("verification_results")))).all()
 
 
 async def _derived(db, records: Sequence[Any], **options):
@@ -682,7 +688,7 @@ async def work_queue(db, *, queue_source: Optional[str] = None,
     # bound is stated in the payload rather than hidden: a truncated queue that
     # looks complete is worse than one that says it was truncated.
     ceiling = 2000
-    records = await _slim_records(db, stmt.limit(ceiling))
+    records = await _slim_records(db, stmt.limit(ceiling), once=False)
     items = await _work_items(db, list(records), now=now,
                               due_soon_within_hours=due_soon_within_hours,
                               stale_after_days=stale_after_days)
@@ -919,8 +925,12 @@ async def qa_workload(db, *, queue_source: Optional[str] = None,
     from app.tefca_registry.qa_gate import _latest_determination
 
     now = now or datetime.utcnow()
-    records = await _slim_records(
-        db, _scoped(select(reg.ReviewRecord), queue_source))
+    # State and QA lists come from the events and these three columns; the
+    # evidence snapshot is not needed here at all.
+    records = (await db.execute(_scoped(
+        select(reg.ReviewRecord), queue_source).with_only_columns(
+            reg.ReviewRecord.review_id, reg.ReviewRecord.reportable_at,
+            reg.ReviewRecord.assigned_to_user_id))).all()
 
     awaiting, returned, escalated, approved = [], [], [], []
     events: Dict[str, List[reg.ReviewDecisionEvent]] = {}
