@@ -379,6 +379,14 @@ jobs:
       previous_image: ${{ steps.capture.outputs.previous_image }}
       deployed_digest: ${{ steps.resolve.outputs.digest }}
     steps:
+      # prod-preflight runs beside this job, so its refusal arrives too late to
+      # stop a migration here. The same rule is applied before anything happens.
+      - name: Refuse a Production request that asks for migrations
+        if: inputs.environment == 'production' && inputs.run_migrations != 'false'
+        run: |
+          echo "::error::run_migrations must be 'false' for a Production release; nothing was changed in DEV"
+          exit 1
+
       # This job RUNS ALEMBIC. Without a checkout there is no alembic.ini and no
       # alembic/versions, and `alembic current` fails with "No config file
       # found" - which the capture step swallowed into an `|| echo`, so the
@@ -725,11 +733,26 @@ jobs:
           set -euo pipefail
           # Healthy is not enough: the process answering must report the candidate commit.
           # An image that does not expose git_sha fails closed (and is rolled back).
-          LIVE=$(curl -s -m 20 "https://${PROD_HOSTNAME}/health" | python3 -c "import sys,json;print(json.load(sys.stdin).get('git_sha') or '')")
+          #
+          # Polled, not read once: after a restart the outgoing container can still
+          # answer, and a single slow or non-JSON reply says nothing about which
+          # build is running. Reading once could roll back a good release.
+          # Bounded: 20 reads, 15 s apart. The exact-SHA requirement is unchanged.
+          LIVE=""
+          for i in $(seq 1 20); do
+            LIVE=$(curl -s -m 20 "https://${PROD_HOSTNAME}/health" | python3 -c "import sys,json;print(json.load(sys.stdin).get('git_sha') or '')" 2>/dev/null) || LIVE=""
+            [ "$LIVE" = "$RELEASE_SHA" ] && break
+            echo "read $i: git_sha is '${LIVE:-<none>}', waiting for ${RELEASE_SHA}"
+            if [ "$i" -lt 20 ]; then sleep 15; fi
+          done
           echo "PROD reports git_sha: ${LIVE:-<none>}"
           [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
 
+      # The manifest is a record of the release, not a check of it. A failure here
+      # must not roll Production back; the last step of this job still fails it.
       - name: Write the release manifest
+        id: manifest
+        continue-on-error: true
         if: always() && steps.capture.outputs.previous_image != ''
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
@@ -756,6 +779,8 @@ jobs:
           PY
           cat release-manifest.json
       - name: Upload the release manifest
+        id: manifest_upload
+        continue-on-error: true
         if: always() && steps.capture.outputs.previous_image != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -772,3 +797,9 @@ jobs:
           echo "ROLLING BACK PROD to $PREV"
           az rest --method PATCH --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${PROD_RG}/providers/Microsoft.Web/sites/${PROD_APP}/config/web?api-version=2023-12-01" --headers "Content-Type=application/json" --body "{\"properties\":{\"linuxFxVersion\":\"${PREV}\"}}"
           az webapp restart --name "$PROD_APP" --resource-group "$PROD_RG"
+
+      - name: Fail the job if the release manifest was not recorded
+        if: always() && (steps.manifest.outcome == 'failure' || steps.manifest_upload.outcome == 'failure')
+        run: |
+          echo "::error::the release manifest was not recorded; record it by hand. This alone does not roll Production back."
+          exit 1
