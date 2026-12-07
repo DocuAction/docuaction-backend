@@ -1,8 +1,12 @@
 """Static safety properties of the 20260903_delivery_grants managed profile. No database."""
 import ast
+import datetime
 import importlib.util
 import io
 import os
+import re
+
+import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROFILE = os.path.join(REPO, "scripts", "prod_managed_profile_20260903.py")
@@ -48,17 +52,24 @@ def test_every_write_statement_is_a_literal_and_exactly_the_pinned_set():
     writes = sorted(c.args[0].value for c in calls if c.args[0].value.split()[0] in ("GRANT", "REVOKE", "ALTER"))
     altered = ("rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts", "rce_issues",
                "report_export_jobs", "review_records")
-    expected = ["GRANT USAGE, CREATE ON SCHEMA public TO docuaction_owner",
+    expected = ["GRANT USAGE ON SCHEMA public TO docuaction_owner", "GRANT CREATE ON SCHEMA public TO docuaction_owner",
+                "REVOKE USAGE ON SCHEMA public FROM docuaction_owner",
+                "REVOKE CREATE ON SCHEMA public FROM docuaction_owner",
                 "GRANT INSERT ON public.tefca_reg_audit_log TO docuaction_owner",
                 "REVOKE INSERT ON public.tefca_reg_audit_log FROM docuaction_owner"]
-    expected += [f"GRANT REFERENCES ON public.{t} TO docuaction_owner"
-                 for t in ("audit_logs", "tefca_entity_versions", "tefca_entity_relationships")]
+    for t in ("audit_logs", "tefca_entity_versions", "tefca_entity_relationships"):
+        expected += [f"GRANT REFERENCES ON public.{t} TO docuaction_owner",
+                     f"REVOKE REFERENCES ON public.{t} FROM docuaction_owner"]
     for t in altered:
         expected += [f"ALTER TABLE public.{t} OWNER TO docuaction_owner",
                      f"ALTER TABLE public.{t} OWNER TO docuaction_app",
                      f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.{t} TO docuaction_app"]
     assert writes == sorted(expected)
     module = _module()
+    for key, (kind, name, privilege, grant, revoke) in module._TEMPORARY_GRANTS.items():
+        target = "SCHEMA public" if kind == "schema" else f"public.{name}"
+        assert str(grant) == f"GRANT {privilege} ON {target} TO docuaction_owner", key
+        assert str(revoke) == f"REVOKE {privilege} ON {target} FROM docuaction_owner", key
     for mapping in (module._TO_OWNER, module._APP_DML, module._TO_APP):
         for table, statement in mapping.items():
             assert f"public.{table} " in str(statement), "each key runs the statement for its own table"
@@ -79,13 +90,47 @@ def test_each_write_step_is_gated_and_dry_run_is_default():
     for flag in ("prepare", "migration", "finalize", "abort"):
         assert f"if not args.i_understand_{flag}_writes:" in code
     gate = _func("gate")
-    for banned in ("GRANT ", "REVOKE", "OWNER TO", "ALTER ", "command.upgrade", "_GRANT", "_TO_", "_APP_DML", "_REVOKE"):
+    for banned in ("GRANT ", "REVOKE", "OWNER TO", "ALTER ", "command.upgrade", "_TEMPORARY_GRANTS", "_TO_", "_APP_DML", "_write_record", "_STORE_RECORD"):
         assert banned not in gate, f"the gate must be read-only ({banned!r})"
     migrate = _func("managed_migrate")
     assert "gate(conn, after_prepare=True)" in migrate and "_prove_managed_migration_identity" in migrate
-    assert not any(name in migrate for name in ("_TO_OWNER", "_TO_APP", "_GRANT", "_APP_DML", "_REVOKE"))
+    assert "resume_gate(conn, resume_from)" in migrate
+    for name in ("_TO_OWNER", "_TO_APP", "_TEMPORARY_GRANTS", "_APP_DML", "_write_record"):
+        assert name not in migrate, name
     finalize = _func("finalize")
     assert finalize.index("if rows != heads") < finalize.index("finalize_ownership"), "head check before any change"
+    assert finalize.count("engine.begin()") == 1 and "_SameTransaction(conn)" in finalize, "one transaction"
+
+
+def test_the_chain_is_never_repaired_outside_alembic():
+    code = _code()
+    assert "run_chain_and_verify" not in code and "create_all" not in code
+
+
+def test_resume_is_limited_to_the_revisions_the_chain_commits_at():
+    versions = os.path.join(REPO, "alembic", "versions")
+    commits_before = set()
+    for name in os.listdir(versions):
+        if not name.endswith(".py") or name[:8] <= "20260903":
+            continue
+        source = _read("alembic", "versions", name)
+        if "autocommit_block():" in source:
+            commits_before.add(re.search(r"""^down_revision[^=]*=\s*["']([^"']+)""", source, re.M).group(1))
+    assert commits_before == set(_module().RESUME_REVISIONS), "a new concurrent revision needs its resume point reviewed"
+    workflow = _read(".github", "workflows", "prod-migration.yml")
+    for revision in _module().RESUME_REVISIONS:
+        assert f"--managed-resume --i-understand-migration-writes --expected-current {revision}" in workflow
+
+
+def test_restore_point_must_be_a_recent_utc_time():
+    parse = _module().parse_restore_point
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert parse(stamp) == stamp
+    for bad in (None, "", "yesterday", stamp[:-1], (now - datetime.timedelta(days=2)).isoformat(),
+                (now + datetime.timedelta(hours=1)).isoformat()):
+        with pytest.raises(SystemExit):
+            parse(bad)
 
 
 def test_the_owner_move_for_segregation_of_duties_stays_a_manual_step():

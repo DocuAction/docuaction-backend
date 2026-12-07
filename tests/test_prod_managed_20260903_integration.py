@@ -10,7 +10,9 @@ own models and startup DDL; five legacy tables with no definition in it are stub
 
 A shallow checkout cannot build the fixture and fails (it does not skip).
 """
+import datetime
 import io
+import json
 import os
 import subprocess
 import sys
@@ -162,9 +164,14 @@ def _seed(eng):
                       {"i": str(uuid.uuid4()), "r": rid, "e": entity, "w": rationale})
 
 
-def _run(url, *args, ok=True):
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _run(url, *args, ok=True, env_extra=None):
     env = dict(os.environ, DATABASE_URL=url, SECRET_KEY="t" * 64, ALLOWED_HOSTS="*", CONV_ADMIN_ROLE=LEGACY_OWNER)
     env.pop("DB_MIGRATION_LOCK_TIMEOUT", None)
+    env.update(env_extra or {})
     r = subprocess.run([sys.executable, PROFILE, *args], cwd=REPO, env=env, capture_output=True, text=True)
     if ok:
         assert r.returncode == 0, f"profile step failed:\n{r.stdout[-2000:]}\n{r.stderr[-2500:]}"
@@ -173,13 +180,19 @@ def _run(url, *args, ok=True):
     return r.stdout + r.stderr
 
 
-def _prepare(fixture_db):
+def _prepare(fixture_db, restore_point=None):
     return _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
-                "--bootstrap-as-role", LEGACY_OWNER)
+                "--restore-point", restore_point or _now(), "--bootstrap-as-role", LEGACY_OWNER)
 
 
-def _migrate(fixture_db, ok=True):
-    return _run(_url_as(fixture_db, MIGRATION_ID), "--managed-migrate", "--i-understand-migration-writes", ok=ok)
+def _migrate(fixture_db, ok=True, env_extra=None):
+    return _run(_url_as(fixture_db, MIGRATION_ID), "--managed-migrate", "--i-understand-migration-writes", ok=ok,
+                env_extra=env_extra)
+
+
+def _resume(fixture_db, current, ok=True):
+    return _run(_url_as(fixture_db, MIGRATION_ID), "--managed-resume", "--i-understand-migration-writes",
+                "--expected-current", current, ok=ok)
 
 
 def _owner_step(fixture_db, step, ack, ok=True):
@@ -199,6 +212,22 @@ def _sql(eng, statement, **params):
     with eng.begin() as c:
         r = c.execute(text(statement), params)
         return r.fetchall() if r.returns_rows else None
+
+
+def _grants_to_owner_role(su):
+    """Explicit ACL entries of docuaction_owner on the schema and on the tables PREPARE grants on."""
+    return sorted(tuple(r) for r in _sql(su, """
+        select 'schema', a.privilege_type from pg_namespace n cross join lateral aclexplode(n.nspacl) a
+         where n.nspname = 'public' and a.grantee = to_regrole('docuaction_owner')
+        union all
+        select c.relname, a.privilege_type from pg_class c cross join lateral aclexplode(c.relacl) a
+         where c.relnamespace = 'public'::regnamespace and a.grantee = to_regrole('docuaction_owner')
+           and c.relname in ('audit_logs','tefca_entity_versions','tefca_entity_relationships','tefca_reg_audit_log')"""))
+
+
+def _record(su):
+    raw = _sql(su, "select obj_description(to_regclass('public.alembic_version'), 'pg_class')")[0][0]
+    return json.loads(raw) if raw else None
 
 
 def _map_migration_identity(su):
@@ -301,6 +330,11 @@ def test_gate_refuses_each_deviation(fixture_db, old_tree):
               "grant select on rce_ingestion_runs to docuaction_app")
     deviation("owned by neither", f"alter table documents owner to {LEGACY_OWNER}",
               "alter table documents owner to docuaction_app")
+    deviation("no PREPARE record", "comment on table alembic_version is null", "select 1")
+    _prepare(fixture_db)
+    deviation("not a PREPARE record", "comment on table alembic_version is 'something else'",
+              "comment on table alembic_version is null")
+    _prepare(fixture_db)
     deviation("default table privileges", "alter default privileges for role docuaction_owner grant update on tables to docuaction_app",
               "alter default privileges for role docuaction_owner revoke update on tables from docuaction_app")
     # a different start revision cannot be talked into this profile
@@ -325,18 +359,55 @@ def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
                                    if c not in ("classification_rule", "classification_rule_version")]
     before = _checksums(su, unchanged)
 
-    out = _prepare(fixture_db)
+    # a grant that already exists must survive FINALIZE
+    _sql(su, "grant references on audit_logs to docuaction_owner")
+    grants_before = _grants_to_owner_role(su)
+
+    restore_point = _now()
+    out = _prepare(fixture_db, restore_point)
     assert "MANAGED PREPARE COMPLETE" in out and f"for the chain={CHAIN_ALTERS}" in out, out[-900:]
+    first = _record(su)
+    assert first["restore_point"] == restore_point and "references:audit_logs" not in first["added"], first
+    assert {"insert:tefca_reg_audit_log", "references:tefca_entity_versions"} <= set(first["added"]), first
     assert "for the chain=[]" in _prepare(fixture_db), "PREPARE is idempotent"
+    assert _record(su) == first, "a repeat keeps the first restore point and the full list of what was added"
     for t in CHAIN_ALTERS:      # the application keeps working during the window
         assert _privileges(su, t) == {"SELECT", "INSERT", "UPDATE", "DELETE"}, t
 
+    # why the application must not restart with startup schema mutation on during the window
+    _expect_db_error(lambda: _run_sql_as(
+        app_url, "ALTER TABLE tefca_reg_entities ADD COLUMN IF NOT EXISTS confidence_score double precision"),
+        "must be owner")
     out = _migrate(fixture_db)
     assert "MANAGED MIGRATE COMPLETE" in out and "lock_timeout for the chain: 60s" in out, out[-1200:]
+    assert f"recorded restore point: {restore_point}" in out
     assert f"second upgrade head: NO-OP (version={HEAD}, heads=1, pending=0)" in out
     assert "the chain missed" not in out, "every table must come from the chain"
     assert "already at head" in _migrate(fixture_db, ok=False)
     assert "ABORT only while" in _abort(fixture_db, ok=False)
+
+    # a failed verification changes nothing at all: no ownership, grant or record
+    with su.connect() as c:
+        owned_at_head = _tables(c)
+    grants_at_head, record_at_head = _grants_to_owner_role(su), _record(su)
+    _sql(su, "grant delete on rce_delivery_jobs to docuaction_app")
+    out = _finalize(fixture_db, ok=False)
+    assert "nothing was changed" in out and "DELETE on protected table rce_delivery_jobs" in out, out[-900:]
+    with su.connect() as c:
+        assert _tables(c) == owned_at_head
+    assert _grants_to_owner_role(su) == grants_at_head and _record(su) == record_at_head
+    _sql(su, "revoke delete on rce_delivery_jobs from docuaction_app")
+
+    # a table the chain failed to create is an error, never silently created
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import prod_managed_profile_20260903 as profile
+    with su.connect() as c:
+        transaction = c.begin()
+        c.execute(text("alter table usps_call_quota rename to usps_call_quota_hidden"))
+        with pytest.raises(SystemExit, match="the chain did not create: .*usps_call_quota"):
+            profile.verify_chain_result(c)
+        assert "usps_call_quota" not in _tables(c)
+        transaction.rollback()
 
     out = _finalize(fixture_db)
     assert "FINALIZE COMPLETE" in out and "post-finalize verification" in out, out[-900:]
@@ -361,6 +432,8 @@ def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
         want = {"SELECT"} if t in read_only else {"SELECT", "INSERT"} | ({"UPDATE"} if t in updatable else set())
         assert _privileges(su, t) == want, (t, _privileges(su, t))
     assert not _sql(su, "select has_table_privilege('docuaction_owner','tefca_reg_audit_log','INSERT')")[0][0]
+    assert _grants_to_owner_role(su) == grants_before, "exactly what PREPARE added is removed"
+    assert _record(su) is None
 
     # data: every pre-existing row and value is intact; the backfill did exactly its one row
     assert _checksums(su, unchanged) == before
@@ -417,6 +490,14 @@ def test_abort_and_finalize_guard_before_head(fixture_db, old_tree):
     _apply_sod_runbook_as_simulated_dba(fixture_db)
     with su.connect() as c:
         start = _tables(c)
+    grants_before = _grants_to_owner_role(su)
+    admin = _url_as(fixture_db, ENTRA_ADMIN)
+    for restore in ([], ["--restore-point", "2020-01-01T00:00:00Z"]):
+        out = _run(admin, "--managed-prepare", "--i-understand-prepare-writes", "--bootstrap-as-role", LEGACY_OWNER,
+                   *restore, ok=False)
+        assert "--restore-point" in out
+    with su.connect() as c:
+        assert _tables(c) == start
     _prepare(fixture_db)
     assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
     with su.connect() as c:
@@ -425,28 +506,83 @@ def test_abort_and_finalize_guard_before_head(fixture_db, old_tree):
     assert "ABORT COMPLETE" in _abort(fixture_db), "ABORT is idempotent"
     with su.connect() as c:
         assert _tables(c) == start and _version(c) == [START]
-    assert not _sql(su, "select has_table_privilege('docuaction_owner','tefca_reg_audit_log','INSERT')")[0][0]
+    assert _grants_to_owner_role(su) == grants_before and _record(su) is None
 
 
-@pytest.mark.parametrize("decoy,stops_at", [
-    ("ix_rce_delivery_stage_events_job_id", START),                        # before the first concurrent index
-    ("ix_rce_disp_followup_intake", "20261030_default_routing_prov"),         # 20261118, after both
-])
-def test_failure_inside_the_chain_fails_closed(fixture_db, old_tree, decoy, stops_at):
+def _plant_index(fixture_db, name):
+    """An index that already has the name a later revision creates: that revision then fails."""
+    from sqlalchemy import text
+    with _eng(_url_as(fixture_db, MIGRATION_ID)).begin() as c:
+        c.execute(text("SET ROLE docuaction_owner"))
+        c.execute(text(f"CREATE INDEX {name} ON public.rce_ingestion_runs (id)"))
+
+
+def _ready(fixture_db, old_tree):
     su = _build(fixture_db, old_tree)
     _apply_sod_runbook_as_simulated_dba(fixture_db)
     _map_migration_identity(su)
     _prepare(fixture_db)
-    with _eng(_url_as(fixture_db, MIGRATION_ID)).begin() as c:
-        from sqlalchemy import text
-        c.execute(text("SET ROLE docuaction_owner"))
-        c.execute(text(f"CREATE INDEX {decoy} ON public.rce_ingestion_runs (id)"))
+    return su
+
+
+def _assert_stopped(fixture_db, su, revision):
+    with su.connect() as c:
+        assert _version(c) == [revision]
+    assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
+    assert "AHEAD of the start revision" in _migrate(fixture_db, ok=False)
+    assert "ABORT only while" in _abort(fixture_db, ok=False)
+    other = [r for r in ("20261008_record_check_results", "20261030_default_routing_prov") if r != revision][0]
+    assert "but --expected-current is" in _resume(fixture_db, other, ok=False)
+
+
+def _resume_and_finish(fixture_db, su, revision):
+    out = _resume(fixture_db, revision)
+    assert "MANAGED RESUME COMPLETE" in out and "recorded restore point" in out, out[-1500:]
+    assert "FINALIZE COMPLETE" in _finalize(fixture_db)
+    with su.connect() as c:
+        assert _version(c) == [HEAD]
+        for t in CHAIN_ALTERS:
+            assert _owner(c, t) == "docuaction_app"
+    assert _sql(su, "select count(*) from pg_index where not indisvalid") == [(0,)]
+    assert _sql(su, "select count(*) from tefca_reg_audit_log "
+                    "where action='classification_provenance_backfill'") == [(1,)]
+
+
+def test_failure_before_the_first_commit_returns_to_the_start(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _plant_index(fixture_db, "ix_rce_delivery_stage_events_job_id")
     _migrate(fixture_db, ok=False)
     with su.connect() as c:
-        assert _version(c) == [stops_at]
+        assert _version(c) == [START]
+    assert "resume is only possible from" in _resume(fixture_db, START, ok=False)
     assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
-    if stops_at == START:
-        assert "ABORT COMPLETE" in _abort(fixture_db)
-    else:
-        assert "AHEAD of the start revision" in _migrate(fixture_db, ok=False)
-        assert "ABORT only while" in _abort(fixture_db, ok=False)
+    assert "ABORT COMPLETE" in _abort(fixture_db)
+
+
+def test_concurrent_index_lock_timeout_is_resumable(fixture_db, old_tree):
+    """An older open transaction makes the concurrent build exceed lock_timeout and leaves an INVALID index."""
+    from sqlalchemy import text
+    su = _ready(fixture_db, old_tree)
+    holder = _eng(fixture_db).connect().execution_options(isolation_level="REPEATABLE READ")
+    try:
+        holder.execute(text("select count(*) from users"))
+        out = _migrate(fixture_db, ok=False, env_extra={"DB_MIGRATION_LOCK_TIMEOUT": "3s"})
+        assert "lock timeout" in out, out[-1500:]
+    finally:
+        holder.close()
+    assert _sql(su, "select count(*) from pg_index where not indisvalid")[0][0] >= 1
+    _assert_stopped(fixture_db, su, "20261008_record_check_results")
+    _resume_and_finish(fixture_db, su, "20261008_record_check_results")
+
+
+@pytest.mark.parametrize("index,stops_at", [
+    ("ix_iqvia_assess_snapshot", "20261008_record_check_results"),      # between the two concurrent builds
+    ("ix_rce_disp_followup_intake", "20261030_default_routing_prov"),   # after both
+])
+def test_failure_after_a_commit_is_resumable(fixture_db, old_tree, index, stops_at):
+    su = _ready(fixture_db, old_tree)
+    _plant_index(fixture_db, index)
+    _migrate(fixture_db, ok=False)
+    _assert_stopped(fixture_db, su, stops_at)
+    _sql(su, f"drop index public.{index}")
+    _resume_and_finish(fixture_db, su, stops_at)

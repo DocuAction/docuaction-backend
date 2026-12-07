@@ -15,6 +15,9 @@ name: PROD Convergence - Step B (Migration)
 #     owner-capable identity (--managed-prepare) - otherwise the script refuses.
 #     The 20260903 profile also requires docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql.
 #   * FINALIZE of the same profile is run by that identity after this job.
+#   * Do not restart or redeploy the application between PREPARE and FINALIZE.
+#   * resume_from is only for a 20260903 run that stopped after committing; the
+#     script refuses unless the database is at exactly that revision.
 #   * The migration service principal is mapped as a PostgreSQL principal and is
 #     a member of docuaction_owner ONLY.
 # docuaction-db (same resource group) is the STALE, idle server: never target it.
@@ -35,6 +38,15 @@ on:
         options:
           - 20260903_delivery_grants
           - 20260829_report_artifacts
+      resume_from:
+        description: 'Only after a stopped 20260903 run: the revision the database is at now'
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - 20261008_record_check_results
+          - 20261030_default_routing_prov
       handshake_issue:
         description: 'Issue number where this job posts its runner IPv4 for the operator temporary /32'
         required: true
@@ -89,6 +101,7 @@ jobs:
           PGUSER: github-actions-docuaction-backend-prod-migration
           ALLOWED_HOSTS: '*'
           START_REVISION: ${{ inputs.start_revision }}
+          RESUME_FROM: ${{ inputs.resume_from }}
         run: |
           set -euo pipefail
           # The convergence utility imports the application models (candidate metadata);
@@ -126,15 +139,21 @@ jobs:
           PY
           echo "Running MANAGED MIGRATE (reviewed Alembic chain, start revision $START_REVISION -> head) as the migration identity"
           export DATABASE_URL="postgresql://${PGUSER}:${TOKEN}@${PGHOST}:5432/postgres?sslmode=require"
-          case "$START_REVISION" in
-            20260903_delivery_grants)
+          case "$START_REVISION/$RESUME_FROM" in
+            20260903_delivery_grants/none)
               python scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes --expected-revision 20260903_delivery_grants --admin-role pgadmin
               ;;
-            20260829_report_artifacts)
+            20260903_delivery_grants/20261008_record_check_results)
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261008_record_check_results --admin-role pgadmin
+              ;;
+            20260903_delivery_grants/20261030_default_routing_prov)
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261030_default_routing_prov --admin-role pgadmin
+              ;;
+            20260829_report_artifacts/none)
               python scripts/prod_legacy_convergence.py --managed-migrate --i-understand-migration-writes --expected-revision 20260829_report_artifacts --admin-role pgadmin
               ;;
             *)
-              echo "unknown profile"; exit 1
+              echo "unsupported profile/resume combination"; exit 1
               ;;
           esac
           echo "MANAGED MIGRATE COMPLETE (database at head; second upgrade proven no-op). Run FINALIZE for this profile."
