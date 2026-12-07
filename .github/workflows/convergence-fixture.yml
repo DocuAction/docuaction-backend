@@ -14,6 +14,10 @@ on:
     branches: [main, 'feat/reporting-architecture-2026-10-01', 'feat/treatment-b4-rule-and-full-population-2026-11-06']
     paths:
       - 'scripts/prod_legacy_convergence.py'
+      - 'scripts/prod_managed_profile_20260903.py'
+      - 'tests/test_prod_managed_20260903_integration.py'
+      - 'tests/rehearsal_previous_app_20260903.py'
+      - 'tests/rehearsal_isolation.py'
       - 'tests/test_prod_convergence_integration.py'
       - 'tests/test_prod_managed_migration_integration.py'
       - '.github/workflows/convergence-fixture.yml'
@@ -41,6 +45,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0   # the 20260903 fixture builds its start schema from an older commit
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -61,7 +66,46 @@ jobs:
           OUTBOUND_REFUSE_NON_LOOPBACK: '1'
           OUTBOUND_RECORD_FILE: outbound-attempts-convergence-fixture.tsv
         run: |
-          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
+          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_prod_managed_20260903_integration.py tests/test_prod_managed_20260903_profile.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
       - name: Report outbound network attempts (recorded; project hosts refused)
         if: always()
         run: python scripts/ci/outbound_report.py outbound-attempts-convergence-fixture.tsv
+
+  rehearsal-20260903:
+    # Synthetic data only: the managed profile end to end, with the previous application commit
+    # started against the schema before, during and after, and a restore drill.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: convtest
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies (current, and the previous commit's in its own environment)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest psycopg2-binary
+          git show 4476f25:requirements.txt > "$RUNNER_TEMP/previous-requirements.txt"
+          python -m venv "$RUNNER_TEMP/previous"
+          "$RUNNER_TEMP/previous/bin/pip" install -q -r "$RUNNER_TEMP/previous-requirements.txt"
+      - name: Rehearsal
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          CONV_SUPERUSER_URL: postgresql://postgres:convtest@127.0.0.1:5432/postgres
+          SECRET_KEY: convtestconvtestconvtestconvtestconvtestconvtestconvtestconvtest
+          ALLOWED_HOSTS: '*'
+        run: |
+          OLD_APP_PYTHON="$RUNNER_TEMP/previous/bin/python" python tests/rehearsal_previous_app_20260903.py
