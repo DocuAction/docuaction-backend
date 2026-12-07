@@ -4,7 +4,7 @@ import types
 
 import pytest
 
-from app.services import ai_engine, enterprise_worker, pdf_text
+from app.services import ai_engine, document_processor, enterprise_worker, pdf_text
 from app.services.pii_masking import mask_pii
 
 
@@ -64,3 +64,32 @@ def test_a_job_with_no_readable_text_is_failed_not_completed(monkeypatch):
     outcome = asyncio.run(enterprise_worker.process_job(Db(), "j", "t"))
     assert outcome["success"] is False and outcome["retry_count"] == 1
     assert states == ["processing", "failed"]
+
+
+def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
+    walked = []
+
+    def rows(values_only=True):
+        yield ("first", None)
+        for n in range(1_000_000):
+            walked.append(n)
+            yield (None, None)
+        yield ("far below", None)
+
+    class Book:
+        sheetnames = ["s"]
+
+        def __getitem__(self, name):
+            return types.SimpleNamespace(iter_rows=rows)
+
+        def close(self):
+            pass
+
+    import openpyxl
+
+    monkeypatch.setattr(document_processor, "check_office_archive", lambda path: None)
+    monkeypatch.setattr(openpyxl, "load_workbook", lambda *a, **k: Book())
+    result = document_processor._extract_excel("unused.xlsx")
+    assert result["truncated"] is True and "far below" not in result["text"]
+    assert result["text"].splitlines() == ["--- Sheet: s ---", "first | ", "... (truncated)"]
+    assert len(walked) <= document_processor.EXCEL_MAX_ROWS_SCANNED_PER_SHEET
