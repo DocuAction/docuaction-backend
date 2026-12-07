@@ -1,0 +1,41 @@
+name: tmp-measure
+on:
+  push:
+    branches: [perf/operations-summary-latency]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: measure
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SECRET_KEY: measuremeasuremeasuremeasuremeasuremeasuremeasuremeasuremeasure
+      DATABASE_URL: postgresql+asyncpg://postgres:measure@127.0.0.1:5432/test
+      DB_MIGRATION_ROLE: docuaction_owner
+      DB_APP_ROLE: docuaction_app
+      PGPASSWORD: measure
+      QA_BASE_URL: http://127.0.0.1:9
+      API_PUBLIC_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest pytest-asyncio httpx
+      - run: |
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE docuaction_owner LOGIN PASSWORD 'x';" -c "CREATE ROLE docuaction_app LOGIN PASSWORD 'x';" -c "CREATE DATABASE test OWNER docuaction_owner;"
+          psql -h 127.0.0.1 -U postgres -d test -v ON_ERROR_STOP=1 -c "ALTER SCHEMA public OWNER TO docuaction_owner;" -c "GRANT USAGE, CREATE ON SCHEMA public TO docuaction_app;"
+          python -m alembic upgrade head
+      - run: python -m pytest tests/test_operations_summary_latency_2026_12_07.py tests/test_review_read_memory_bounds_2026_12_07.py tests/test_supervisor_operations.py tests/test_priority_review_operational.py -q -p no:cacheprovider -W ignore::DeprecationWarning
+      - if: always()
+        run: python -W ignore scripts/tmp_measure_ops.py

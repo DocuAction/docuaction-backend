@@ -445,6 +445,18 @@ async def _received_metadata(db, case_id) -> Dict[str, Any]:
     return {}
 
 
+async def _received_by_case(db) -> Dict[str, Dict[str, Any]]:
+    """`_received_metadata` for every request, from one read."""
+    rows = (await db.execute(
+        select(reg.TefcaRegAuditLog)
+        .where(reg.TefcaRegAuditLog.action == ACT_RECEIVED))).scalars().all()
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        metadata = row.metadata_ or {}
+        out.setdefault(metadata.get("priority_case_id"), metadata)
+    return out
+
+
 def _case_status_received():
     from app.Tefca.models import CaseStatus
     return CaseStatus.ASSIGNED
@@ -714,6 +726,23 @@ async def _review_for(db, case_id) -> Optional[reg.ReviewRecord]:
                == str(case_id)).limit(1))).scalars().first()
 
 
+async def _reviews_by_case(db, case_ids) -> Dict[str, reg.ReviewRecord]:
+    """`_review_for` for many requests, in ONE pass over the review cases.
+
+    The id lives inside the evidence snapshot, so each lookup reads and
+    decompresses every case. Doing that once per request is what made the
+    summaries slow.
+    """
+    key = reg.ReviewRecord.verification_results["priority_case_id"].astext
+    rows = (await db.execute(
+        select(reg.ReviewRecord)
+        .where(key.in_([str(i) for i in case_ids])))).scalars().all()
+    out: Dict[str, reg.ReviewRecord] = {}
+    for record in rows:
+        out.setdefault((record.verification_results or {}).get("priority_case_id"), record)
+    return out
+
+
 async def _review_or_refuse(db, case_id) -> reg.ReviewRecord:
     record = await _review_for(db, case_id)
     if record is None:
@@ -739,11 +768,16 @@ async def request_state(db, case_id) -> str:
 
 async def get_request(db, case_id) -> Dict[str, Any]:
     """One request, its case, its deadline standing and its workflow state."""
-    from app.tefca_registry.qa_gate import _events, is_reportable
-
     case = await _case_or_refuse(db, case_id)
     record = await _review_for(db, case.case_id)
     received = await _received_metadata(db, case.case_id)
+    return await _request_item(db, case, record, received)
+
+
+async def _request_item(db, case, record, received) -> Dict[str, Any]:
+    """`get_request` for rows already in hand."""
+    from app.tefca_registry.qa_gate import _events, is_reportable
+
     payload = (record.verification_results or {}) if record is not None else received
     events = await _events(db, record.review_id) if record is not None else []
 
@@ -959,15 +993,20 @@ async def open_requests(db, *, limit: int = 100,
         .order_by(_case_model().assigned_date.desc())
         .limit(limit))).scalars().all()
 
-    out = []
+    out: List[Dict[str, Any]] = []
+    if not cases:
+        return out
+    reviews = await _reviews_by_case(db, [c.case_id for c in cases])
+    arrivals = await _received_by_case(db)
     for case in cases:
-        if await _review_for(db, case.case_id) is None \
-                and not await _received_metadata(db, case.case_id):
+        record = reviews.get(str(case.case_id))
+        received = arrivals.get(str(case.case_id), {})
+        if record is None and not received:
             # Not created by this service (no receipt record, no case). Left
             # alone rather than reinterpreted through a workflow it never
             # entered.
             continue
-        item = await get_request(db, case.case_id)
+        item = await _request_item(db, case, record, received)
         if item["state"] == WITHDRAWN and not include_withdrawn:
             continue
         out.append(item)
