@@ -16,7 +16,7 @@ jobs:
           - 5432:5432
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      SECRET_KEY: measuremeasuremeasuremeasuremeasuremeasuremeasuremeasuremeasure
+      SECRET_KEY: isolationtestisolationtestisolationtestisolationtestisolationtest
       DATABASE_URL: postgresql+asyncpg://postgres:measure@127.0.0.1:5432/test
       DB_MIGRATION_ROLE: docuaction_owner
       DB_APP_ROLE: docuaction_app
