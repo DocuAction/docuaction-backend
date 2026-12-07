@@ -17,21 +17,21 @@ WHY
 WHAT IT CHANGES (existing table, no data change)
   1. GRANT UPDATE (source_metadata) ON rce_source_intakes TO DB_APP_ROLE. Column-level:
      no other column becomes writable, and no DELETE/TRUNCATE.
-  2. A BEFORE UPDATE OF source_metadata trigger that, for the runtime role only, refuses
-     any change to `source_metadata` other than the snapshot-date keys below. The receipt
-     evidence and every other key recorded at intake stay immutable for the application.
-     Other roles (the owner, an administrator running an operator script) are not
-     constrained by the trigger; they are constrained by their own privileges as before.
-
-  The role name is baked into the trigger function at migration time (DB_APP_ROLE),
-  exactly as the grant is.
+  2. A BEFORE UPDATE OF source_metadata trigger that refuses, for every caller that is
+     not the table owner (or a member of the owner role, or a superuser), any change to
+     `source_metadata` other than the snapshot-date keys below. The receipt evidence and
+     every other key recorded at intake stay immutable for the application, including
+     for any login that inherits the runtime role. The owner (migrations, operator
+     scripts run as the owner) is not constrained by it.
 
 PREREQUISITE
   Run as the owner of rce_source_intakes (creating a trigger needs ownership); the
   managed Production path runs the chain as the owner role.
 
 DOWNGRADE
-  Revokes the column grant, drops the trigger and the function. Snapshot dates already
+  Revokes the column-level UPDATE on source_metadata from every role that holds it
+  (read from the catalogue, so a changed DB_APP_ROLE cannot leave the original grantee
+  with an unguarded grant), then drops the trigger and the function. Snapshot dates already
   recorded stay in place (they are data, not schema).
 """
 from __future__ import annotations
@@ -77,29 +77,62 @@ def _keys_array() -> str:
     return "ARRAY[" + ", ".join(f"'{k}'" for k in SNAPSHOT_KEYS) + "]::text[]"
 
 
-def upgrade() -> None:
-    role = _app_role()
-    keys = _keys_array()
-    op.execute(f"""
+#: The trigger function. It names no role: every caller that is not the table
+#: owner (or a member of the owner role, or a superuser) is held to the snapshot
+#: keys, so a login that merely INHERITS the runtime role's grant, or a role
+#: granted later, is constrained exactly as the runtime role is.
+FUNCTION_SQL = f"""
 CREATE OR REPLACE FUNCTION {FUNCTION}() RETURNS trigger
 LANGUAGE plpgsql AS $guard$
+DECLARE
+    owner_oid oid;
 BEGIN
-    IF current_user = '{role}'
-       AND (COALESCE(OLD.{COLUMN}, '{{}}'::jsonb) - {keys})
-           IS DISTINCT FROM (COALESCE(NEW.{COLUMN}, '{{}}'::jsonb) - {keys}) THEN
-        RAISE EXCEPTION '{TABLE}.{COLUMN}: the runtime role may change only the snapshot-date keys'
+    SELECT relowner INTO owner_oid FROM pg_class WHERE oid = TG_RELID;
+    IF NOT pg_has_role(current_user, owner_oid, 'USAGE')
+       AND (COALESCE(OLD.{COLUMN}, '{{}}'::jsonb) - {_keys_array()})
+           IS DISTINCT FROM (COALESCE(NEW.{COLUMN}, '{{}}'::jsonb) - {_keys_array()}) THEN
+        RAISE EXCEPTION '{TABLE}.{COLUMN}: only the snapshot-date keys may be changed by a non-owner'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
     RETURN NEW;
 END
-$guard$""")
+$guard$"""
+
+#: Downgrade revokes the COLUMN-level UPDATE on source_metadata from every role
+#: that holds one now (read from the catalogue), not from whatever DB_APP_ROLE
+#: says at downgrade time: if the setting changed in between, the original
+#: grantee must not keep unrestricted updates once the trigger is gone.
+#: Table-level privileges are untouched (none on this table includes UPDATE).
+REVOKE_ALL_COLUMN_GRANTS_SQL = f"""
+DO $revoke$
+DECLARE
+    grantee_name text;
+BEGIN
+    FOR grantee_name IN
+        SELECT DISTINCT r.rolname
+        FROM pg_attribute a
+        CROSS JOIN LATERAL aclexplode(a.attacl) acl
+        JOIN pg_roles r ON r.oid = acl.grantee
+        WHERE a.attrelid = '{TABLE}'::regclass AND a.attname = '{COLUMN}'
+          AND acl.privilege_type = 'UPDATE'
+          AND acl.grantee <> (SELECT relowner FROM pg_class WHERE oid = '{TABLE}'::regclass)
+    LOOP
+        EXECUTE format('REVOKE UPDATE ({COLUMN}) ON {TABLE} FROM %I', grantee_name);
+    END LOOP;
+END
+$revoke$"""
+
+
+def upgrade() -> None:
+    role = _app_role()
+    op.execute(FUNCTION_SQL)
     op.execute(f"CREATE TRIGGER {TRIGGER} BEFORE UPDATE OF {COLUMN} ON {TABLE} "
                f"FOR EACH ROW EXECUTE FUNCTION {FUNCTION}()")
     op.execute(f'GRANT UPDATE ({COLUMN}) ON {TABLE} TO "{role}"')
 
 
 def downgrade() -> None:
-    role = _app_role()
-    op.execute(f'REVOKE UPDATE ({COLUMN}) ON {TABLE} FROM "{role}"')
+    # Revoke first, then drop the guard: no moment where a grant exists unguarded.
+    op.execute(REVOKE_ALL_COLUMN_GRANTS_SQL)
     op.execute(f"DROP TRIGGER IF EXISTS {TRIGGER} ON {TABLE}")
     op.execute(f"DROP FUNCTION IF EXISTS {FUNCTION}()")

@@ -132,7 +132,47 @@ async def test_the_runtime_role_cannot_change_anything_else(rolled_back_db, sql)
     intake_id, _ = await seed_intake(db, make_rows(1), with_job=False)
     await db.execute(text(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{APP_ROLE}"'))
     error = await _attempt(db, sql, {"i": intake_id})
-    assert error and ("permission denied" in error or "may change only the snapshot-date keys" in error)
+    assert error and ("permission denied" in error or "only the snapshot-date keys may be changed" in error)
+
+
+async def test_a_login_inheriting_the_runtime_role_is_held_to_the_snapshot_keys(rolled_back_db):
+    """Review (Codex, #299): a login that inherits the runtime role's column grant has
+    current_user = its own name; a trigger keyed on the runtime role's name let it
+    overwrite receipt evidence. The role is created inside the rolled-back transaction."""
+    db = rolled_back_db
+    await _require_role(db)
+    intake_id, _ = await seed_intake(db, make_rows(1), with_job=False)
+    await db.execute(text(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{APP_ROLE}"'))
+    member = f"synthetic_member_{uuid.uuid4().hex[:8]}"
+    await db.execute(text(f'CREATE ROLE "{member}" INHERIT IN ROLE "{APP_ROLE}"'))
+    wipe = "update rce_source_intakes set source_metadata = '{}'::jsonb where id = :i"
+    error = await _attempt(db, wipe, {"i": intake_id}, role=member)
+    assert error and "only the snapshot-date keys may be changed" in error
+    ok = await _attempt(db, "update rce_source_intakes set source_metadata = "
+                            "source_metadata || cast(:m as jsonb) where id = :i",
+                        {"m": json.dumps(SNAPSHOT), "i": intake_id}, role=member)
+    assert ok is None, ok
+
+
+async def test_downgrade_revokes_from_the_actual_grantee_not_the_current_setting(rolled_back_db):
+    """Review (Codex, #299): if DB_APP_ROLE changed between upgrade and downgrade, a
+    revoke keyed on the setting left the original grantee with an unguarded grant.
+    The downgrade SQL is run inside the rolled-back transaction (DDL is transactional)."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    db = rolled_back_db
+    await _require_role(db)
+    module = ScriptDirectory.from_config(Config("alembic.ini")).get_revision(REVISION).module
+    other = f"synthetic_grantee_{uuid.uuid4().hex[:8]}"
+    await db.execute(text(f'CREATE ROLE "{other}"'))
+    await db.execute(text(f'GRANT UPDATE (source_metadata) ON rce_source_intakes TO "{other}"'))
+    await db.execute(text(module.REVOKE_ALL_COLUMN_GRANTS_SQL))
+    for role in (APP_ROLE, other):
+        held = (await db.execute(text(
+            "select has_column_privilege(:r, 'rce_source_intakes', 'source_metadata', 'UPDATE')"),
+            {"r": role})).scalar()
+        assert held is False, role
 
 
 async def test_the_real_writer_records_the_date_as_the_runtime_role(rolled_back_db):
@@ -170,11 +210,14 @@ async def test_the_existing_snapshot_check_is_serialized(db_required):
 
     engine = create_async_engine(_normalize_url(os.environ["DATABASE_URL"]), poolclass=NullPool)
     intake_id = uuid.uuid4()
+    had_select = None
     try:
         async with AsyncSession(engine, expire_on_commit=False) as setup:
             if not (await setup.execute(text("select 1 from pg_roles where rolname = :r"),
                                         {"r": APP_ROLE})).first():
                 pytest.skip(f"role {APP_ROLE} does not exist on this database")
+            had_select = (await setup.execute(text(
+                "select has_table_privilege(:r, 'rce_source_intakes', 'SELECT')"), {"r": APP_ROLE})).scalar()
             await setup.execute(text(f'GRANT SELECT ON rce_source_intakes TO "{APP_ROLE}"'))
             setup.add(m.RceSourceIntake(
                 id=intake_id, delivery_label=f"{SYN}-LOCK", original_filename="synthetic.csv",
@@ -206,5 +249,35 @@ async def test_the_existing_snapshot_check_is_serialized(db_required):
     finally:
         async with AsyncSession(engine) as cleanup:
             await cleanup.execute(text("delete from rce_source_intakes where id = :i"), {"i": intake_id})
+            if had_select is False:  # leave the role's privileges exactly as found
+                await cleanup.execute(text(f'REVOKE SELECT ON rce_source_intakes FROM "{APP_ROLE}"'))
             await cleanup.commit()
         await engine.dispose()
+
+
+# ── No database: deleted between lookup and lock is a 404, not a 500 ────────
+def test_an_intake_deleted_before_the_lock_is_a_404():
+    """Review (Codex, #299): `lock_intake` returns None when the row vanished after
+    the first lookup; the route must answer 404 instead of handing None on."""
+    import asyncio
+
+    from fastapi import HTTPException
+
+    from app.tefca_registry.rce import delivery_routes as routes
+
+    class _Db:
+        def __init__(self):
+            self.calls = []
+
+        async def get(self, model, key, **options):
+            self.calls.append(options)
+            return SimpleNamespace(id=key, source_metadata={}) if not options else None
+
+    db = _Db()
+    request = SimpleNamespace(client=None)
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(routes.delivery_snapshot_date_route(
+            str(uuid.uuid4()), request, snapshot_date="2026-11-30",
+            basis=f"{SYN} transmittal note", db=db, user=SimpleNamespace(id=None, email=SYN)))
+    assert refused.value.status_code == 404
+    assert db.calls == [{}, {"with_for_update": True, "populate_existing": True}]
