@@ -26,7 +26,7 @@ EXCEL_MAX_ROWS_PER_SHEET = 500
 EXCEL_MAX_ROWS_SCANNED_PER_SHEET = 5000
 #: cells walked per workbook; only a pathologically wide file reaches it
 EXCEL_MAX_CELLS_SCANNED = 2_000_000
-#: rows wider than this are written as their filled cells only, without column separators for the gaps
+#: rows wider than this are written as "column=value" pairs, so gaps keep their meaning without padding
 EXCEL_COMPACT_ROW_WIDTH = 512
 
 
@@ -135,6 +135,7 @@ def _extract_excel(file_path: str) -> dict:
         # The archive's expanded size is checked before anything opens it.
         check_office_archive(file_path)
         from openpyxl import load_workbook
+        from openpyxl.utils import get_column_letter
         wb = load_workbook(file_path, read_only=True, data_only=True)
         text_parts = []
         truncated = False
@@ -142,6 +143,8 @@ def _extract_excel(file_path: str) -> dict:
 
         try:
             for sheet in wb.sheetnames:
+                if cells > EXCEL_MAX_CELLS_SCANNED:
+                    break                       # the limit is for the whole workbook
                 ws = wb[sheet]
                 text_parts.append(f"--- Sheet: {sheet} ---")
                 rows = 0
@@ -160,7 +163,7 @@ def _extract_excel(file_path: str) -> dict:
                         truncated = True
                         break
                     if len(row) > EXCEL_COMPACT_ROW_WIDTH:
-                        row = [cell for cell in row if cell is not None]
+                        row = [f"{get_column_letter(n)}={cell}" for n, cell in enumerate(row, 1) if cell is not None]
                     row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
                     if not any(cell is not None and str(cell).strip() for cell in row):
                         continue            # separators alone are not content

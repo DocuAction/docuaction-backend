@@ -110,7 +110,7 @@ def test_a_stray_cell_in_the_last_column_is_kept_without_padding_the_sheet(tmp_p
     cells = [(i, 1, f"row {i}") for i in range(1, 21)] + [(1, 16384, "far")]
     out = document_processor._extract_excel(_workbook(tmp_path, cells))
     assert out["truncated"] is False
-    assert "row 20" in out["text"] and "row 1 | far" in out["text"]
+    assert "row 20" in out["text"] and "A=row 1 | XFD=far" in out["text"]
     assert len(out["text"]) < 1000
 
 
@@ -123,3 +123,20 @@ def test_a_sheet_that_is_wide_on_every_row_stops_at_the_cell_limit(tmp_path):
     cells = [(i, 16384, "x") for i in range(1, 201)]
     out = document_processor._extract_excel(_workbook(tmp_path, cells))
     assert out["truncated"] is True and len(out["text"]) < 2000
+
+
+def test_the_cell_limit_covers_the_whole_workbook(tmp_path, monkeypatch):
+    from openpyxl import Workbook
+
+    monkeypatch.setattr(document_processor, "EXCEL_MAX_CELLS_SCANNED", 3)
+    wb = Workbook()
+    wb.active.title = "one"
+    for sheet in (wb.active, wb.create_sheet("two")):
+        for row in range(1, 6):
+            sheet.cell(row=row, column=1, value=f"{sheet.title} {row}")
+    path = tmp_path / "many.xlsx"
+    wb.save(path)
+
+    out = document_processor._extract_excel(str(path))
+    assert out["truncated"] is True and "one 3" in out["text"]
+    assert "one 4" not in out["text"] and "two" not in out["text"]
