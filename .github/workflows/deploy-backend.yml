@@ -730,8 +730,11 @@ jobs:
           [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
 
       # Fails the release (and so rolls the image back) unless Production serves the
-      # intended program profile. The app setting DOCUACTION_PROGRAM is set by an
-      # operator before the release; this workflow cannot read or write app settings.
+      # intended program profile. Before the release an operator sets, in ONE update,
+      # DOCUACTION_PROGRAM=TEFCA_ARC_BULLETIN and
+      # DOCUACTION_MODULES_ENABLED=bulletin_intelligence. The second setting keeps
+      # Bulletin served by an image that predates this profile (before the image
+      # change, and after a rollback). This workflow cannot read or write app settings.
       - name: Verify the deployment program profile (else roll back)
         env:
           EXPECTED_PROGRAM: TEFCA_ARC_BULLETIN
@@ -777,8 +780,8 @@ jobs:
                   problems.append("%s answered %s" % (path, code))
           if problems:
               sys.exit("::error::PROD does not serve the expected program profile " + expected + ": "
-                       + "; ".join(problems) + ". If the image is rolled back to one without this "
-                       + "profile, set DOCUACTION_PROGRAM=ALL.")
+                       + "; ".join(problems) + ". An image without this profile keeps Bulletin only "
+                       + "with DOCUACTION_MODULES_ENABLED=bulletin_intelligence.")
           PY
 
       - name: Write the release manifest
