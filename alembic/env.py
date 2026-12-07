@@ -236,6 +236,10 @@ async def run_async_migrations():
     migration_role = os.getenv("DB_MIGRATION_ROLE", "").strip()
     if migration_role:
         connect_args["server_settings"] = {"role": migration_role}
+    # Opt-in bound on lock waits (e.g. "60s"); unset leaves the server default.
+    lock_timeout = os.getenv("DB_MIGRATION_LOCK_TIMEOUT", "").strip()
+    if lock_timeout:
+        connect_args.setdefault("server_settings", {})["lock_timeout"] = lock_timeout
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

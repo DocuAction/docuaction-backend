@@ -1,16 +1,20 @@
 name: PROD Convergence - Step B (Migration)
 
 # MANAGED MIGRATE for the AUTHORITATIVE PROD database docuaction-db-geo, which
-# is already Alembic-managed (measured read-only 2026-09-08: alembic_version =
-# 20260829_report_artifacts, five revisions pending). Runs the reviewed Alembic
+# is already Alembic-managed. The operator selects the profile by its start
+# revision; each profile pins that revision and its own fail-closed gate:
+#   20260903_delivery_grants    scripts/prod_managed_profile_20260903.py
+#   20260829_report_artifacts   scripts/prod_legacy_convergence.py
+# Runs the reviewed Alembic
 # chain expected -> head AS the dedicated, secretless migration identity
 # (federated OIDC), never as pgadmin. Manual, production-environment gated (a
 # human reviewer must approve the run). The utility's managed gate fails closed
 # unless alembic_version is exactly the expected revision and the measured
 # roles/ownership/schema fingerprint matches. Prerequisites, done separately:
-#   * MANAGED PREPARE already executed by the owner-capable identity
-#     (--managed-prepare: decisions model-only columns, alembic_version owned by
-#     docuaction_owner) - otherwise the utility refuses.
+#   * MANAGED PREPARE of the selected profile already executed by the
+#     owner-capable identity (--managed-prepare) - otherwise the script refuses.
+#     The 20260903 profile also requires docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql.
+#   * FINALIZE of the same profile is run by that identity after this job.
 #   * The migration service principal is mapped as a PostgreSQL principal and is
 #     a member of docuaction_owner ONLY.
 # docuaction-db (same resource group) is the STALE, idle server: never target it.
@@ -24,6 +28,13 @@ name: PROD Convergence - Step B (Migration)
 on:
   workflow_dispatch:
     inputs:
+      start_revision:
+        description: 'Profile: the revision the database must be at (the gate refuses anything else)'
+        required: true
+        type: choice
+        options:
+          - 20260903_delivery_grants
+          - 20260829_report_artifacts
       handshake_issue:
         description: 'Issue number where this job posts its runner IPv4 for the operator temporary /32'
         required: true
@@ -77,6 +88,7 @@ jobs:
           PGHOST: docuaction-db-geo.postgres.database.azure.com
           PGUSER: github-actions-docuaction-backend-prod-migration
           ALLOWED_HOSTS: '*'
+          START_REVISION: ${{ inputs.start_revision }}
         run: |
           set -euo pipefail
           # The convergence utility imports the application models (candidate metadata);
@@ -112,7 +124,17 @@ jobs:
           conn.close()
           print("IDENTITY PROVEN: session_user=migration identity; current_user=docuaction_owner")
           PY
-          echo "Running MANAGED MIGRATE (reviewed Alembic chain 20260829_report_artifacts -> head) as the migration identity"
+          echo "Running MANAGED MIGRATE (reviewed Alembic chain, start revision $START_REVISION -> head) as the migration identity"
           export DATABASE_URL="postgresql://${PGUSER}:${TOKEN}@${PGHOST}:5432/postgres?sslmode=require"
-          python scripts/prod_legacy_convergence.py --managed-migrate --i-understand-migration-writes --expected-revision 20260829_report_artifacts --admin-role pgadmin
-          echo "MANAGED MIGRATE COMPLETE (revision must be 20260903_delivery_grants; second upgrade proven no-op)"
+          case "$START_REVISION" in
+            20260903_delivery_grants)
+              python scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes --expected-revision 20260903_delivery_grants --admin-role pgadmin
+              ;;
+            20260829_report_artifacts)
+              python scripts/prod_legacy_convergence.py --managed-migrate --i-understand-migration-writes --expected-revision 20260829_report_artifacts --admin-role pgadmin
+              ;;
+            *)
+              echo "unknown profile"; exit 1
+              ;;
+          esac
+          echo "MANAGED MIGRATE COMPLETE (database at head; second upgrade proven no-op). Run FINALIZE for this profile."

@@ -1,0 +1,449 @@
+"""Managed profile for start revision 20260903_delivery_grants, against a real
+disposable PostgreSQL. Skips unless CONV_SUPERUSER_URL is set. Synthetic data only.
+
+The starting database is built from HISTORY, not from today's models: the tree of
+commit 4476f25 (whose Alembic head is 20260903_delivery_grants) is exported with
+git and its own chain is run, so the early create_all revisions see the models of
+that time. The recorded starting ownership model is then applied: docuaction_owner owns the five Area-1 tables and alembic_version,
+docuaction_app owns the rest. Tables the chain never creates come from that tree's
+own models and startup DDL; five legacy tables with no definition in it are stubs.
+
+A shallow checkout cannot build the fixture and fails (it does not skip).
+"""
+import io
+import os
+import subprocess
+import sys
+import tarfile
+import uuid
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_prod_convergence_integration import (  # noqa: E402,F401
+    SU, REPO, APP_PW, LEGACY_OWNER, MIGRATION_ID, _ALL_ROLES, _eng, _url_as, fixture_db,
+    _expect_db_error, _run_sql_as, _owner,
+)
+from test_prod_managed_migration_integration import (  # noqa: E402
+    ENTRA_ADMIN, HEAD, AREA1_FINAL, AREA1_PRESENT, LEGACY_ONLY, _apply_sod_runbook_as_simulated_dba,
+    _tables, _version, _candidate_names, REVIEW_COLS, CK,
+)
+
+pytestmark = pytest.mark.skipif(not SU, reason="CONV_SUPERUSER_URL not set (needs a superuser test DB)")
+
+OLD_COMMIT = "4476f25"
+START = "20260903_delivery_grants"
+PROFILE = os.path.join(REPO, "scripts", "prod_managed_profile_20260903.py")
+CHAIN_ALTERS = ["rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts", "rce_issues",
+                "report_export_jobs", "review_records"]
+BULLETIN = [t for t in LEGACY_ONLY if t.startswith("bulletin_")]
+STUBS = ["automation_rules", "document_comparisons", "document_patterns", "document_relationships",
+         "structured_extractions"]
+OWNER_AT_START = sorted(AREA1_PRESENT + ["rce_delivery_jobs", "alembic_version"])
+DEFAULT_RATIONALE = ("No active rule matched these results, so the review defaults to B3 for manual "
+                     "examination rather than being passed silently.")
+
+_OLD_SCHEMA = r"""
+import sys, os
+sys.path.insert(0, os.getcwd())
+import sqlalchemy as sa
+import app.models.database, app.platform_config.models, app.tefca_registry.models  # noqa
+import app.tefca_registry.rce.models, app.Tefca.models, app.api.templates, app.api.validation_routes  # noqa
+from app.core.database import Base
+from app.bulletin_intelligence.bulletin_store import _DDL
+from app.Tefca.qa_engine import QA_TABLE_DDL
+wanted = set(sys.argv[1].split(","))
+engine = sa.create_engine(os.environ["OLD_SYNC_URL"])
+with engine.begin() as c:
+    Base.metadata.create_all(bind=c, tables=[t for t in Base.metadata.sorted_tables if t.name in wanted])
+    for ddl in list(_DDL) + list(QA_TABLE_DDL):
+        c.execute(sa.text(ddl))
+"""
+
+
+@pytest.fixture(scope="module")
+def old_tree(tmp_path_factory):
+    r = subprocess.run(["git", "archive", "--format=tar", OLD_COMMIT, "app", "alembic", "alembic.ini"],
+                       cwd=REPO, capture_output=True)
+    assert r.returncode == 0, (f"cannot export {OLD_COMMIT} (full history required, fetch-depth: 0): "
+                               f"{r.stderr.decode(errors='replace')[:300]}")
+    target = tmp_path_factory.mktemp("old_tree")
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+        tar.extractall(target, filter="data")
+    return str(target)
+
+
+def _old_run(old_tree, url, args):
+    env = dict(os.environ, DATABASE_URL=url, OLD_SYNC_URL=url, SECRET_KEY="t" * 64, ALLOWED_HOSTS="*",
+               DB_MIGRATION_ROLE="docuaction_owner", DB_APP_ROLE="docuaction_app", PYTHONPATH=old_tree)
+    r = subprocess.run([sys.executable, *args], cwd=old_tree, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"old-tree step failed:\n{r.stdout[-1500:]}\n{r.stderr[-2500:]}"
+    return r
+
+
+def _build(url, old_tree):
+    from sqlalchemy import text
+    eng = _eng(url)
+    dbname = url.rsplit("/", 1)[1]
+    with eng.begin() as c:
+        for r in _ALL_ROLES:
+            c.execute(text(f'DROP ROLE IF EXISTS "{r}"'))
+        c.execute(text(f"CREATE ROLE {LEGACY_OWNER} LOGIN PASSWORD 'x' NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS"))
+        c.execute(text(f"CREATE ROLE docuaction_app LOGIN PASSWORD '{APP_PW}' "
+                       "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"))
+        c.execute(text("CREATE ROLE docuaction_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"))
+        c.execute(text(f"CREATE ROLE {MIGRATION_ID} LOGIN PASSWORD 'x' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"))
+        c.execute(text(f"CREATE ROLE {ENTRA_ADMIN} LOGIN PASSWORD 'x' NOSUPERUSER NOINHERIT CREATEROLE NOCREATEDB NOBYPASSRLS"))
+        c.execute(text(f"GRANT {LEGACY_OWNER} TO {ENTRA_ADMIN}"))
+        c.execute(text(f"GRANT docuaction_app TO {LEGACY_OWNER} WITH ADMIN OPTION"))
+        c.execute(text(f"GRANT docuaction_owner TO {LEGACY_OWNER} WITH ADMIN OPTION"))
+        c.execute(text(f"ALTER SCHEMA public OWNER TO {LEGACY_OWNER}"))
+        c.execute(text(f'GRANT CONNECT ON DATABASE "{dbname}" TO docuaction_app'))
+        c.execute(text("GRANT USAGE, CREATE ON SCHEMA public TO docuaction_app, docuaction_owner"))
+    # 1. the chain, from history, as the owner role. In between, review_records gets the shape it had before
+    #    20260831_review_case, so that revision does there what it did originally (it cannot run from empty).
+    _old_run(old_tree, url, ["-m", "alembic", "upgrade", "20260830_run_lifecycle"])
+    with eng.begin() as c:
+        for column in REVIEW_COLS:
+            c.execute(text(f'ALTER TABLE public.review_records DROP COLUMN "{column}"'))
+        c.execute(text(f'ALTER TABLE public.review_records DROP CONSTRAINT IF EXISTS "{CK}"'))
+        c.execute(text("ALTER TABLE public.review_records ALTER COLUMN entity_id SET NOT NULL"))
+    _old_run(old_tree, url, ["-m", "alembic", "upgrade", "head"])
+    with eng.connect() as c:
+        assert _version(c) == [START], "the historical tree must stop exactly at the start revision"
+    # 2. what application startup of that time created
+    wanted = _candidate_names() | {"report_export_jobs", "rce_delivery_jobs", "output_templates", "validation_queue"}
+    _old_run(old_tree, url, ["-c", _OLD_SCHEMA, ",".join(sorted(wanted))])
+    with eng.begin() as c:
+        for t in STUBS:
+            c.execute(text(f'CREATE TABLE IF NOT EXISTS public."{t}" (id uuid primary key, note text)'))
+        # 3. the recorded ownership model
+        for t in _tables(c):
+            if t not in OWNER_AT_START:
+                c.execute(text(f'ALTER TABLE public."{t}" OWNER TO docuaction_app'))
+        c.execute(text("ALTER TABLE public.alembic_version OWNER TO docuaction_owner"))
+        # recorded state, not produced by the chain: the application may read and append the Area-1 tables
+        for t in AREA1_PRESENT:
+            c.execute(text(f'GRANT SELECT, INSERT ON public."{t}" TO docuaction_app'))
+        for obj in ("VIEW review_effective_determination", "FUNCTION review_event_enforce_sod()"):
+            c.execute(text(f"ALTER {obj} OWNER TO docuaction_app"))
+    _seed(eng)
+    with eng.connect() as c:
+        tables = _tables(c)
+        assert len(tables) == 95, (len(tables), sorted(tables))
+        assert sorted(t for t, o in tables.items() if o == "docuaction_owner") == OWNER_AT_START
+        assert sum(1 for o in tables.values() if o == "docuaction_app") == 89
+    return eng
+
+
+def _seed(eng):
+    from sqlalchemy import text
+    with eng.begin() as c:
+        c.execute(text(
+            "insert into users (id,tenant_id,email,password_hash,full_name,company,role,plan,allowed_modules,"
+            "is_active,is_verified,status,created_at,updated_at,last_active_at) values "
+            "(:i,'t','u@synthetic.invalid','x','U','C','viewer','free','[]'::json,true,true,'active',now(),now(),now())"),
+            {"i": str(uuid.uuid4())})
+        c.execute(text("insert into audit_logs (id,tenant_id,action,created_at) values (:i,'t','seed',now())"),
+                  {"i": str(uuid.uuid4())})
+        c.execute(text("insert into bulletin_recipients (id,agency_id,email,active) values ('r1','a','r@synthetic.invalid',true)"))
+        c.execute(text("insert into bulletin_articles (article_id,agency_id,data) values ('a1','a','{}')"))
+        c.execute(text("insert into bulletin_delivery_log (id,agency_id,result) values ('d1','a','sent')"))
+        entity = str(uuid.uuid4())
+        c.execute(text("insert into tefca_reg_entities (id, name, entity_level, entity_type) "
+                       "values (:e, 'Synthetic Entity', 'L1', 'synthetic')"), {"e": entity})
+        # one row the 20261030 backfill must update (and audit), one it must not
+        for rid, rationale in (("REV-DEFAULT", DEFAULT_RATIONALE), ("REV-OTHER", "decided by an analyst")):
+            c.execute(text("insert into review_records (id, review_id, entity_id, classification_bucket, "
+                           "classification_rationale) values (:i,:r,:e,'B3',:w)"),
+                      {"i": str(uuid.uuid4()), "r": rid, "e": entity, "w": rationale})
+
+
+def _run(url, *args, ok=True):
+    env = dict(os.environ, DATABASE_URL=url, SECRET_KEY="t" * 64, ALLOWED_HOSTS="*", CONV_ADMIN_ROLE=LEGACY_OWNER)
+    env.pop("DB_MIGRATION_LOCK_TIMEOUT", None)
+    r = subprocess.run([sys.executable, PROFILE, *args], cwd=REPO, env=env, capture_output=True, text=True)
+    if ok:
+        assert r.returncode == 0, f"profile step failed:\n{r.stdout[-2000:]}\n{r.stderr[-2500:]}"
+    else:
+        assert r.returncode != 0, f"step must have been refused:\n{r.stdout[-2000:]}"
+    return r.stdout + r.stderr
+
+
+def _prepare(fixture_db):
+    return _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                "--bootstrap-as-role", LEGACY_OWNER)
+
+
+def _migrate(fixture_db, ok=True):
+    return _run(_url_as(fixture_db, MIGRATION_ID), "--managed-migrate", "--i-understand-migration-writes", ok=ok)
+
+
+def _owner_step(fixture_db, step, ack, ok=True):
+    return _run(_url_as(fixture_db, ENTRA_ADMIN), step, ack, "--bootstrap-as-role", LEGACY_OWNER, ok=ok)
+
+
+def _finalize(fixture_db, ok=True):
+    return _owner_step(fixture_db, "--finalize", "--i-understand-finalize-writes", ok=ok)
+
+
+def _abort(fixture_db, ok=True):
+    return _owner_step(fixture_db, "--abort-prepare", "--i-understand-abort-writes", ok=ok)
+
+
+def _sql(eng, statement, **params):
+    from sqlalchemy import text
+    with eng.begin() as c:
+        r = c.execute(text(statement), params)
+        return r.fetchall() if r.returns_rows else None
+
+
+def _map_migration_identity(su):
+    from sqlalchemy import text
+    with su.connect() as c:
+        c.execution_options(isolation_level="AUTOCOMMIT").execute(text(f"GRANT docuaction_owner TO {MIGRATION_ID}"))
+
+
+def _checksums(su, tables):
+    """(rows, order-independent digest) over the columns that exist now. Never row contents."""
+    from sqlalchemy import text
+    out = {}
+    with su.connect() as c:
+        for t, cols in tables.items():
+            listed = ", ".join(f'"{x}"' for x in cols)
+            out[t] = tuple(c.execute(text(
+                f'select count(*), coalesce(sum(hashtextextended(r::text, 0)::numeric), 0) '
+                f'from (select {listed} from public."{t}") r')).first())
+    return out
+
+
+def _columns_by_table(su):
+    rows = _sql(su, "select c.relname, a.attname from pg_class c join pg_attribute a on a.attrelid=c.oid "
+                    "where c.relnamespace='public'::regnamespace and c.relkind='r' and a.attnum>0 "
+                    "and not a.attisdropped order by 1, a.attnum")
+    out = {}
+    for table, column in rows:
+        out.setdefault(table, []).append(column)
+    return out
+
+
+def _privileges(su, table):
+    return {p for p in ("SELECT", "INSERT", "UPDATE", "DELETE")
+            if _sql(su, "select has_table_privilege('docuaction_app', to_regclass(:t), :p)",
+                    t=f"public.{table}", p=p)[0][0]}
+
+
+def test_unprepared_database_fails_closed(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    admin = _url_as(fixture_db, ENTRA_ADMIN)
+    _map_migration_identity(su)
+    # before the DBA step: refused, nothing written
+    out = _run(admin, "--managed-prepare", "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "SOD_DB_OWNERSHIP_PREREQUISITE" in out, out[-800:]
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    out = _run(admin, "--managed-prepare", "--bootstrap-as-role", LEGACY_OWNER)
+    assert "gate PASSED" in out and "DRY-RUN" in out, out[-800:]
+    # without PREPARE the managed migrate refuses at the gate
+    assert "run --managed-prepare first" in _migrate(fixture_db, ok=False)
+    # ...and the gate is not the only barrier: the bare chain itself cannot proceed
+    env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, MIGRATION_ID), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*",
+               DB_MIGRATION_ROLE="docuaction_owner", DB_APP_ROLE="docuaction_app")
+    r = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=REPO, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "must be owner" in (r.stdout + r.stderr), r.stderr[-1500:]
+    with su.connect() as c:
+        assert _version(c) == [START]
+        assert sorted(t for t, o in _tables(c).items() if o == "docuaction_owner") == \
+            sorted(OWNER_AT_START + ["review_decision_events"])
+    # the 20260829 profile still refuses this database
+    from test_prod_convergence_integration import _run_conv
+    rr = _run_conv(admin, "--managed-prepare", "--bootstrap-as-role", LEGACY_OWNER, expect_ok=False)
+    assert rr.returncode != 0 and "REFUSED (managed gate)" in (rr.stdout + rr.stderr)
+
+
+def test_gate_refuses_each_deviation(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    _prepare(fixture_db)
+
+    def refused(needle):
+        out = _migrate(fixture_db, ok=False)
+        assert "REFUSED (managed gate 20260903)" in out and needle in out, (needle, out[-900:])
+
+    def deviation(needle, break_sql, restore_sql):
+        _sql(su, break_sql)
+        refused(needle)
+        _sql(su, restore_sql)
+
+    deviation("requires exactly", "update alembic_version set version_num='20260902_delivery_jobs'",
+              f"update alembic_version set version_num='{START}'")
+    deviation("AHEAD of the start revision", "update alembic_version set version_num='20260915_curated_text_columns'",
+              f"update alembic_version set version_num='{START}'")
+    deviation("lacks REFERENCES on audit_logs", "revoke references on audit_logs from docuaction_owner",
+              "grant references on audit_logs to docuaction_owner")
+    deviation("lacks INSERT on tefca_reg_audit_log", "revoke insert on tefca_reg_audit_log from docuaction_owner",
+              "grant insert on tefca_reg_audit_log to docuaction_owner")
+    deviation("lacks UPDATE on rce_issues", "revoke update on rce_issues from docuaction_app",
+              "grant update on rce_issues to docuaction_app")
+    deviation("expected exactly SELECT and INSERT", "grant update on review_decision_events to docuaction_app",
+              "revoke update on review_decision_events from docuaction_app")
+    deviation("already exist on rce_issues", "alter table rce_issues add column build_sha varchar(40)",
+              "alter table rce_issues drop column build_sha")
+    deviation("already present before the chain", "create table usps_call_quota (id int); "
+              "alter table usps_call_quota owner to docuaction_app", "drop table usps_call_quota")
+    deviation("legacy-only table set differs", "create table surprise (id int); alter table surprise owner to docuaction_app",
+              "drop table surprise")
+    deviation("lacks SELECT on rce_ingestion_runs", "revoke select on rce_ingestion_runs from docuaction_app",
+              "grant select on rce_ingestion_runs to docuaction_app")
+    deviation("owned by neither", f"alter table documents owner to {LEGACY_OWNER}",
+              "alter table documents owner to docuaction_app")
+    deviation("default table privileges", "alter default privileges for role docuaction_owner grant update on tables to docuaction_app",
+              "alter default privileges for role docuaction_owner revoke update on tables from docuaction_app")
+    # a different start revision cannot be talked into this profile
+    out = _run(_url_as(fixture_db, MIGRATION_ID), "--managed-migrate", "--expected-revision",
+               "20260829_report_artifacts", ok=False)
+    assert "only starts at" in out
+    # every restore is complete: the gate passes again, and still nothing ran
+    assert "gate PASSED" in _run(_url_as(fixture_db, MIGRATION_ID), "--managed-migrate")
+    with su.connect() as c:
+        assert _version(c) == [START]
+
+
+def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
+    from sqlalchemy import text
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    app_url = _url_as(fixture_db, "docuaction_app", pw=APP_PW)
+    before_columns = _columns_by_table(su)
+    unchanged = {t: c for t, c in before_columns.items() if t not in ("alembic_version", "tefca_reg_audit_log")}
+    unchanged["review_records"] = [c for c in unchanged["review_records"]
+                                   if c not in ("classification_rule", "classification_rule_version")]
+    before = _checksums(su, unchanged)
+
+    out = _prepare(fixture_db)
+    assert "MANAGED PREPARE COMPLETE" in out and f"for the chain={CHAIN_ALTERS}" in out, out[-900:]
+    assert "for the chain=[]" in _prepare(fixture_db), "PREPARE is idempotent"
+    for t in CHAIN_ALTERS:      # the application keeps working during the window
+        assert _privileges(su, t) == {"SELECT", "INSERT", "UPDATE", "DELETE"}, t
+
+    out = _migrate(fixture_db)
+    assert "MANAGED MIGRATE COMPLETE" in out and "lock_timeout for the chain: 60s" in out, out[-1200:]
+    assert f"second upgrade head: NO-OP (version={HEAD}, heads=1, pending=0)" in out
+    assert "the chain missed" not in out, "every table must come from the chain"
+    assert "already at head" in _migrate(fixture_db, ok=False)
+    assert "ABORT only while" in _abort(fixture_db, ok=False)
+
+    out = _finalize(fixture_db)
+    assert "FINALIZE COMPLETE" in out and "post-finalize verification" in out, out[-900:]
+    with su.connect() as c:
+        owned_after_first = _tables(c)
+    again = _finalize(fixture_db)
+    assert "FINALIZE COMPLETE" in again and "FINALIZE applied: 0 non-Area-1 tables" in again, again[-900:]
+
+    with su.connect() as c:
+        final = _tables(c)
+        assert final == owned_after_first and _version(c) == [HEAD]
+        assert sorted(t for t, o in final.items() if o == "docuaction_owner") == \
+            sorted(set(AREA1_FINAL + ["alembic_version", "review_decision_events"]))
+        for t in CHAIN_ALTERS + BULLETIN:
+            assert final[t] == "docuaction_app", t
+
+    # exact runtime privileges on every owner-owned table
+    read_only = {"alembic_version", "rce_source_policies"}
+    updatable = {"rce_delivery_stage_events", "rce_delivery_jobs", "rce_disposition_followups",
+                 "iqvia_snapshot_reconciliation", "usps_call_quota"}
+    for t in AREA1_FINAL + ["alembic_version", "review_decision_events"]:
+        want = {"SELECT"} if t in read_only else {"SELECT", "INSERT"} | ({"UPDATE"} if t in updatable else set())
+        assert _privileges(su, t) == want, (t, _privileges(su, t))
+    assert not _sql(su, "select has_table_privilege('docuaction_owner','tefca_reg_audit_log','INSERT')")[0][0]
+
+    # data: every pre-existing row and value is intact; the backfill did exactly its one row
+    assert _checksums(su, unchanged) == before
+    assert _sql(su, "select classification_rule from review_records order by review_id") == \
+        [("DEFAULT-UNMATCHED",), (None,)]
+    assert _sql(su, "select count(*) from tefca_reg_audit_log where action='classification_provenance_backfill'") == [(1,)]
+
+    # the application, as itself
+    with _eng(app_url).begin() as c:
+        c.execute(text("select version_num from alembic_version"))
+        c.execute(text("update tefca_reg_entities set name = repeat('n', 600)"))
+        c.execute(text("update review_records set assigned_at = now()"))
+        c.execute(text("insert into audit_logs (id,tenant_id,action,created_at) values (:i,'t','app',now())"),
+                  {"i": str(uuid.uuid4())})
+        c.execute(text("insert into report_export_jobs (id,identity,export_type,source_intake_id,classification,"
+                       "generator_version,requested_by,report_type) values (:i,'x','x',:s,'x','x','x','x')"),
+                  {"i": str(uuid.uuid4()), "s": str(uuid.uuid4())})
+        for t in BULLETIN:
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                assert c.execute(text("select has_table_privilege(:t,:p)"), {"t": t, "p": privilege}).scalar(), (t, privilege)
+        c.execute(text("update bulletin_recipients set active = true where id = 'r1'"))
+        c.execute(text("insert into bulletin_delivery_log (id,agency_id,result) values ('d2','a','sent')"))
+        c.execute(text("delete from bulletin_delivery_log where id = 'd2'"))
+        # Bulletin runs its own DDL on every start; ADD COLUMN IF NOT EXISTS needs ownership.
+        sys.path.insert(0, REPO)
+        from app.bulletin_intelligence.bulletin_store import _DDL
+        for ddl in _DDL:
+            c.execute(text(ddl))
+    _expect_db_error(lambda: _run_sql_as(app_url, "UPDATE review_decision_events SET rationale = rationale"),
+                     "permission denied")
+    _expect_db_error(lambda: _run_sql_as(app_url, "DELETE FROM rce_delivery_jobs"), "permission denied")
+    _expect_db_error(lambda: _run_sql_as(app_url, "SET ROLE docuaction_owner"), "permission denied", "cannot")
+
+    # the previous application's tables are all still readable with its column lists
+    readable = r"""
+import sys, os
+sys.path.insert(0, os.getcwd())
+import sqlalchemy as sa
+import app.models.database, app.platform_config.models, app.tefca_registry.models  # noqa
+import app.tefca_registry.rce.models, app.Tefca.models  # noqa
+from app.core.database import Base
+engine = sa.create_engine(os.environ["OLD_SYNC_URL"])
+with engine.connect() as c:
+    existing = set(sa.inspect(c).get_table_names())
+    for t in Base.metadata.sorted_tables:
+        if t.name in existing:
+            c.execute(sa.select(t).limit(0))
+"""
+    _old_run(old_tree, app_url, ["-c", readable])
+
+
+def test_abort_and_finalize_guard_before_head(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    with su.connect() as c:
+        start = _tables(c)
+    _prepare(fixture_db)
+    assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
+    with su.connect() as c:
+        assert _owner(c, "review_records") == "docuaction_owner", "a refused FINALIZE changes nothing"
+    assert "ABORT COMPLETE" in _abort(fixture_db)
+    assert "ABORT COMPLETE" in _abort(fixture_db), "ABORT is idempotent"
+    with su.connect() as c:
+        assert _tables(c) == start and _version(c) == [START]
+    assert not _sql(su, "select has_table_privilege('docuaction_owner','tefca_reg_audit_log','INSERT')")[0][0]
+
+
+@pytest.mark.parametrize("decoy,stops_at", [
+    ("ix_rce_delivery_stage_events_job_id", START),                        # before the first concurrent index
+    ("ix_rce_disp_followup_intake", "20261030_default_routing_prov"),         # 20261118, after both
+])
+def test_failure_inside_the_chain_fails_closed(fixture_db, old_tree, decoy, stops_at):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    _prepare(fixture_db)
+    with _eng(_url_as(fixture_db, MIGRATION_ID)).begin() as c:
+        from sqlalchemy import text
+        c.execute(text("SET ROLE docuaction_owner"))
+        c.execute(text(f"CREATE INDEX {decoy} ON public.rce_ingestion_runs (id)"))
+    _migrate(fixture_db, ok=False)
+    with su.connect() as c:
+        assert _version(c) == [stops_at]
+    assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
+    if stops_at == START:
+        assert "ABORT COMPLETE" in _abort(fixture_db)
+    else:
+        assert "AHEAD of the start revision" in _migrate(fixture_db, ok=False)
+        assert "ABORT only while" in _abort(fixture_db, ok=False)

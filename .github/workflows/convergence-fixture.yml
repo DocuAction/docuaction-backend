@@ -14,6 +14,8 @@ on:
     branches: [main, 'feat/reporting-architecture-2026-10-01', 'feat/treatment-b4-rule-and-full-population-2026-11-06']
     paths:
       - 'scripts/prod_legacy_convergence.py'
+      - 'scripts/prod_managed_profile_20260903.py'
+      - 'tests/test_prod_managed_20260903_integration.py'
       - 'tests/test_prod_convergence_integration.py'
       - 'tests/test_prod_managed_migration_integration.py'
       - '.github/workflows/convergence-fixture.yml'
@@ -41,6 +43,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0   # the 20260903 fixture builds its start schema from an older commit
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -61,7 +64,7 @@ jobs:
           OUTBOUND_REFUSE_NON_LOOPBACK: '1'
           OUTBOUND_RECORD_FILE: outbound-attempts-convergence-fixture.tsv
         run: |
-          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
+          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_prod_managed_20260903_integration.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
       - name: Report outbound network attempts (recorded; project hosts refused)
         if: always()
         run: python scripts/ci/outbound_report.py outbound-attempts-convergence-fixture.tsv

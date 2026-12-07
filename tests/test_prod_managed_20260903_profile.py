@@ -1,0 +1,107 @@
+"""Static safety properties of the 20260903_delivery_grants managed profile. No database."""
+import ast
+import importlib.util
+import io
+import os
+import re
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROFILE = os.path.join(REPO, "scripts", "prod_managed_profile_20260903.py")
+
+
+def _read(*parts):
+    return io.open(os.path.join(REPO, *parts), encoding="utf-8").read()
+
+
+def _code():
+    tree = ast.parse(_read("scripts", "prod_managed_profile_20260903.py"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                body.pop(0)
+    return ast.unparse(tree)
+
+
+def _func(name):
+    return _code().split(f"def {name}(", 1)[1].split("\ndef ", 1)[0]
+
+
+def _module():
+    spec = importlib.util.spec_from_file_location("profile_under_test", PROFILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_no_destructive_sql_stamp_or_role_creation():
+    up = _code().upper()
+    for banned in ("DROP TABLE", "DROP ROLE", "DROP TRIGGER", "TRUNCATE TABLE", "REASSIGN OWNED", "DELETE FROM",
+                   "UPDATE ALEMBIC_VERSION", "INSERT INTO", "CREATE ROLE", "ALTER ROLE", "STAMP", "CREATE_ALL"):
+        assert banned not in up, banned
+
+
+def test_grants_and_revokes_are_exactly_the_pinned_set():
+    code = _code()
+    grants = sorted(re.findall(r"text\(f?['\"]((?:GRANT|REVOKE)[^\n]*?)['\"]\)", code))
+    assert grants == sorted([
+        'GRANT USAGE, CREATE ON SCHEMA public TO "{OWNER_ROLE}"',
+        'GRANT SELECT, INSERT, UPDATE, DELETE ON public."{table}" TO "{APP_ROLE}"',
+        'GRANT REFERENCES ON public."{table}" TO "{OWNER_ROLE}"',
+        'GRANT INSERT ON public."{TEMPORARY_INSERT_TABLE}" TO "{OWNER_ROLE}"',
+        'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"',
+        'REVOKE INSERT ON public."{TEMPORARY_INSERT_TABLE}" FROM "{OWNER_ROLE}"',
+    ])
+    assert not re.search(r'GRANT "', code), "no role-membership grant"
+
+
+def test_pinned_sets():
+    m = _module()
+    assert m.START_REVISION == "20260903_delivery_grants"
+    assert set(m.CHAIN_ALTERS) == {"rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts",
+                                   "rce_issues", "report_export_jobs", "review_records"}
+    assert set(m.CHAIN_REFERENCES) == {"audit_logs", "tefca_entity_versions", "tefca_entity_relationships"}
+    assert m.TEMPORARY_INSERT_TABLE == "tefca_reg_audit_log"
+    assert not m.CHAIN_CREATES & m.PRESENT_AT_START
+
+
+def test_each_write_step_is_gated_and_dry_run_is_default():
+    code = _code()
+    for flag in ("prepare", "migration", "finalize", "abort"):
+        assert f"if not args.i_understand_{flag}_writes:" in code
+    gate = _func("gate")
+    for banned in ("GRANT ", "REVOKE", "OWNER TO", "ALTER ", "command.upgrade"):
+        assert banned not in gate, f"the gate must be read-only ({banned!r})"
+    migrate = _func("managed_migrate")
+    assert "gate(conn, after_prepare=True)" in migrate and "_prove_managed_migration_identity" in migrate
+    assert "OWNER TO" not in migrate
+    finalize = _func("finalize")
+    assert finalize.index("if rows != heads") < finalize.index("finalize_ownership"), "head check before any change"
+
+
+def test_the_owner_move_for_segregation_of_duties_stays_a_manual_step():
+    code = _code()
+    assert "SOD_DB_OWNERSHIP_PREREQUISITE.sql" in code and "open(" not in code
+    assert "review_decision_events" not in " ".join(_module().CHAIN_ALTERS)
+
+
+def test_workflow_offers_a_fixed_choice_of_profiles_and_pins_each():
+    workflow = _read(".github", "workflows", "prod-migration.yml")
+    assert "type: choice" in workflow
+    assert "- 20260829_report_artifacts" in workflow and "- 20260903_delivery_grants" in workflow
+    assert ("scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes "
+            "--expected-revision 20260903_delivery_grants") in workflow
+    assert "--expected-revision $" not in workflow and '--expected-revision "$' not in workflow
+
+
+def test_migration_environment_lock_timeout_is_opt_in():
+    env = _read("alembic", "env.py")
+    assert 'os.getenv("DB_MIGRATION_LOCK_TIMEOUT", "")' in env and "if lock_timeout:" in env
+
+
+def test_fixture_jobs_check_out_full_history():
+    """The fixture exports an older commit; a shallow checkout cannot."""
+    for workflow, job in (("convergence-fixture.yml", "fixture:"), ("pr-tests.yml", "postgres-conv:")):
+        body = _read(".github", "workflows", workflow)
+        assert "fetch-depth: 0" in body.split(job, 1)[1].split("\n      - uses: actions/setup-python", 1)[0], workflow
