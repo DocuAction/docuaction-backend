@@ -749,7 +749,7 @@ def find_composed_statements(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, str]],
                 continue
             # The method name alone: comments, brackets and line breaks may stand
             # between it and the call.
-            if not re.search(r"(join|replace)", source):
+            if not re.search(r"\b(join|replace)\b", source):
                 continue
             try:
                 sites, issues = composed_sites(source)
