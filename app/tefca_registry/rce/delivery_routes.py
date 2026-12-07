@@ -88,6 +88,7 @@ from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query,
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core import request_context
 from app.core.database import get_db
@@ -1571,6 +1572,8 @@ async def review_records_csv_route(
             select(func.count()).select_from(reg.ReviewRecord).where(predicate))).scalar() or 0)
         reviews = (await snap.execute(
             select(reg.ReviewRecord).where(predicate)
+            # The CSV has no snapshot column.
+            .options(defer(reg.ReviewRecord.verification_results, raiseload=True))
             .order_by(reg.ReviewRecord.created_at))).scalars().all()
     finally:
         await _close_consistent_snapshot(conn, snap)
