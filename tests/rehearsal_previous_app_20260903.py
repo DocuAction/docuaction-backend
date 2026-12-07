@@ -13,6 +13,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -84,7 +85,20 @@ def seed_every_table(engine):
             labels = {udt: c.execute(text(
                 "select enumlabel from pg_enum e join pg_type y on y.oid=e.enumtypid where y.typname=:u "
                 "order by enumsortorder"), {"u": udt}).scalars().all() for udt in {col[1] for col in columns}}
-            for wanted in (columns, [col for col in columns if col[3] == "NO" and col[4] is None]):
+            checks = c.execute(text(
+                "select conname, pg_get_constraintdef(oid) from pg_constraint where contype='c' "
+                "and conrelid = to_regclass('public.' || :t)"), {"t": table}).all()
+            allowed = {}
+            for col in columns:
+                for _name, definition in checks:
+                    found = re.search(rf"{col[0]}[^']*?(?:= ANY \(\(?ARRAY\[|= |IN \()\(?'([^']*)'", definition)
+                    if found:
+                        allowed.setdefault(col[0], found.group(1))
+                if "sha256" in col[0]:
+                    allowed[col[0]] = "a" * 64
+            minimal = [col for col in columns if col[3] == "NO" and col[4] is None]
+            named = [col for col in columns if col in minimal or col[0] in allowed]
+            for wanted in (columns, named, minimal):
                 try:
                     with c.begin_nested():
                         for n in (1, 2):
@@ -92,12 +106,13 @@ def seed_every_table(engine):
                             binds = ", ".join(f"cast(:p{i} as {col[1] if not col[1].startswith('_') else col[1][1:] + '[]'})"
                                               for i, col in enumerate(wanted))
                             c.execute(text(f'insert into public."{table}" ({names}) values ({binds})'),
-                                      {f"p{i}": _value(col[1], col[2], labels[col[1]], n)
+                                      {f"p{i}": allowed.get(col[0], _value(col[1], col[2], labels[col[1]], n))
                                        for i, col in enumerate(wanted)})
                     seeded.add(table)
                     break
                 except Exception as exc:  # noqa: BLE001 - reported below
-                    skipped[table] = str(exc).splitlines()[0][:160]
+                    skipped[table] = str(exc).splitlines()[0][-70:] + " " + " ;; ".join(
+                        d for nm, d in checks if nm in str(exc).splitlines()[0])[:300]
     skipped = {t: why for t, why in skipped.items() if t not in seeded}
     print(f"seeded {len(seeded)} of {len(tables)} tables; not seeded: {skipped}")
     return seeded
