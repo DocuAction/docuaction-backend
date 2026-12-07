@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import time
 import uuid
 
 import pytest
@@ -332,11 +333,12 @@ def test_gate_refuses_each_deviation(fixture_db, old_tree):
               "update pg_index set indisvalid=true where indexrelid='public.alembic_version_pkc'::regclass")
     deviation("owned by neither", f"alter table documents owner to {LEGACY_OWNER}",
               "alter table documents owner to docuaction_app")
-    deviation("no PREPARE record", "comment on table alembic_version is null", "select 1")
-    _prepare(fixture_db)
-    deviation("not a PREPARE record", "comment on table alembic_version is 'something else'",
-              "comment on table alembic_version is null")
-    _prepare(fixture_db)
+    ledger = _comment(su)
+    _set_comment(su, None)
+    refused("found: none")
+    _set_comment(su, "something else")
+    refused("not an intact PREPARE record")
+    _set_comment(su, ledger)
     deviation("default table privileges", "alter default privileges for role docuaction_owner grant update on tables to docuaction_app",
               "alter default privileges for role docuaction_owner revoke update on tables from docuaction_app")
     # a different start revision cannot be talked into this profile
@@ -397,7 +399,11 @@ def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
     assert "nothing was changed" in out and "DELETE on protected table rce_delivery_jobs" in out, out[-900:]
     with su.connect() as c:
         assert _tables(c) == owned_at_head
-    assert _grants_to_owner_role(su) == grants_at_head and _record(su) == record_at_head
+    assert _grants_to_owner_role(su) == grants_at_head
+    failed = _record(su)
+    assert failed["state"] == "VERIFICATION_FAILED" and "DELETE" in failed["failure"][0], failed
+    for key in ("operation_id", "restore_point", "added", "ownership"):
+        assert failed[key] == record_at_head[key], key
     _sql(su, "revoke delete on rce_delivery_jobs from docuaction_app")
 
     # a table the chain failed to create is an error, never silently created
@@ -435,7 +441,9 @@ def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
         assert _privileges(su, t) == want, (t, _privileges(su, t))
     assert not _sql(su, "select has_table_privilege('docuaction_owner','tefca_reg_audit_log','INSERT')")[0][0]
     assert _grants_to_owner_role(su) == grants_before, "exactly what PREPARE added is removed"
-    assert _record(su) is None
+    done = _record(su)
+    assert done["state"] == "FINALIZED" and done["restore_point"] == restore_point, done
+    assert done["operation_id"] == first["operation_id"]
 
     # data: every pre-existing row and value is intact; the backfill did exactly its one row
     assert _checksums(su, unchanged) == before
@@ -508,7 +516,10 @@ def test_abort_and_finalize_guard_before_head(fixture_db, old_tree):
     assert "ABORT COMPLETE" in _abort(fixture_db), "ABORT is idempotent"
     with su.connect() as c:
         assert _tables(c) == start and _version(c) == [START]
-    assert _grants_to_owner_role(su) == grants_before and _record(su) is None
+    assert _grants_to_owner_role(su) == grants_before and _record(su)["state"] == "ABORTED"
+    earlier = _record(su)["operation_id"]
+    _prepare(fixture_db)
+    assert _record(su)["state"] == "PREPARED" and _record(su)["operation_id"] != earlier
 
 
 def _plant_index(fixture_db, name):
@@ -535,6 +546,8 @@ def _assert_stopped(fixture_db, su, revision):
     assert "ABORT only while" in _abort(fixture_db, ok=False)
     other = [r for r in ("20261008_record_check_results", "20261030_default_routing_prov") if r != revision][0]
     assert "but --expected-current is" in _resume(fixture_db, other, ok=False)
+    record = _record(su)
+    assert record["state"] == "STOPPED" and record["stopped_at"] == revision, record
 
 
 def _resume_and_finish(fixture_db, su, revision):
@@ -613,3 +626,181 @@ def test_only_one_writing_step_at_a_time(fixture_db, old_tree):
         assert _owner(c, "review_records") == "docuaction_owner"
     _sql(su, "alter table public.report_export_jobs rename column report_type_x to report_type")
     assert "FINALIZE COMPLETE" in _finalize(fixture_db)
+
+
+def _comment(su):
+    return _sql(su, "select obj_description(to_regclass('public.alembic_version'), 'pg_class')")[0][0]
+
+
+def _set_comment(su, value):
+    literal = "null" if value is None else "'" + value.replace("'", "''") + "'"
+    with su.connect() as c:
+        c.exec_driver_sql(f"comment on table public.alembic_version is {literal}".replace("%", "%%"))
+        c.commit()
+
+
+def _state_of_world(su):
+    with su.connect() as c:
+        return _tables(c), _version(c), _grants_to_owner_role(su), _comment(su)
+
+
+def test_resume_never_infers_the_revision(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    before = _state_of_world(su)
+    migration = _url_as(fixture_db, MIGRATION_ID)
+    for extra in ([], ["--expected-current", START], ["--expected-current", HEAD]):
+        out = _run(migration, "--managed-resume", "--i-understand-migration-writes", *extra, ok=False)
+        assert "--expected-current" in out, out[-800:]
+    out = _run(migration, "--managed-migrate", "--i-understand-migration-writes",
+               "--expected-current", "20261008_record_check_results", ok=False)
+    assert "only applies to --managed-resume" in out
+    assert "but --expected-current is" in _resume(fixture_db, "20261008_record_check_results", ok=False)
+    assert _state_of_world(su) == before
+
+
+def test_restore_point_in_the_future_or_not_utc_is_refused(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    before = _state_of_world(su)
+    ahead = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=4)
+    for bad in (ahead.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-01-01T00:00:00+02:00", "2026-01-01T00:00:00"):
+        out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                   "--restore-point", bad, "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+        assert "restore point" in out or "--restore-point" in out, out[-800:]
+    assert _state_of_world(su) == before
+
+
+def test_a_damaged_ledger_is_never_rebuilt(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    ledger = json.loads(_comment(su))
+    partial = {k: v for k, v in ledger.items() if k != "ownership"}
+    edited = dict(ledger, restore_point="2026-01-01T00:00:00Z")      # digest no longer matches
+    for damaged, needle in ((None, "no active PREPARE record"), (json.dumps(partial), "not an intact PREPARE"),
+                            (json.dumps(edited), "not an intact PREPARE"), ("{}", "not an intact PREPARE"),
+                            ("a note", "not an intact PREPARE")):
+        _set_comment(su, damaged)
+        before = _state_of_world(su)
+        for out in (_run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                         "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False),
+                    _abort(fixture_db, ok=False)):
+            assert needle in out, (damaged, out[-800:])
+        _migrate(fixture_db, ok=False)
+        assert _state_of_world(su) == before, damaged
+    _set_comment(su, json.dumps(ledger, sort_keys=True))
+    assert "ABORT COMPLETE" in _abort(fixture_db)
+
+
+def test_abort_refuses_when_ownership_drifted(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _sql(su, "alter table public.rce_issues owner to docuaction_app")
+    before = _state_of_world(su)
+    assert "is not what PREPARE left" in _abort(fixture_db, ok=False)
+    assert _state_of_world(su) == before
+    _sql(su, "alter table public.rce_issues owner to docuaction_owner")
+    assert "ABORT COMPLETE" in _abort(fixture_db)
+
+
+def test_a_table_already_moved_without_a_ledger_is_left_alone(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _sql(su, "alter table public.rce_issues owner to docuaction_owner")
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "no active PREPARE record" in out, out[-800:]
+    assert "ownership is not guessed" in _abort(fixture_db, ok=False)
+    assert _state_of_world(su) == before
+
+
+def _start_blocked_prepare(fixture_db, su, restore_point):
+    """A PREPARE in its own process, held mid-transaction by a reader of one table it must re-own."""
+    from sqlalchemy import text
+    holder = _eng(fixture_db).connect()
+    holder.execute(text("select count(*) from public.report_export_jobs"))     # ACCESS SHARE until closed
+    env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, ENTRA_ADMIN), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*")
+    first = subprocess.Popen([sys.executable, PROFILE, "--managed-prepare", "--i-understand-prepare-writes",
+                              "--restore-point", restore_point, "--bootstrap-as-role", LEGACY_OWNER],
+                             cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(200):
+        time.sleep(0.2)
+        pid = _sql(su, "select max(pid) from pg_stat_activity where datname = current_database() "
+                       "and wait_event_type = 'Lock' and query ilike 'ALTER TABLE%'")[0][0]
+        if pid:
+            return first, holder, pid
+        assert first.poll() is None, first.stdout.read()[-1500:]
+    raise AssertionError("PREPARE never reached the blocked statement")
+
+
+def test_two_sessions_cannot_prepare_at_once(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    stated = _now()
+    first, holder, _pid = _start_blocked_prepare(fixture_db, su, stated)
+    try:
+        later = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1))
+        out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                   "--restore-point", later.strftime("%Y-%m-%dT%H:%M:%SZ"), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+        assert "holds the lock" in out, out[-800:]
+    finally:
+        holder.close()
+        holder.engine.dispose()
+    assert first.wait(timeout=90) == 0, first.stdout.read()[-1500:]
+    record = _record(su)
+    assert record["restore_point"] == stated and record["state"] == "PREPARED", record
+
+
+def test_interrupted_prepare_changes_nothing(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    before = _state_of_world(su)
+    first, holder, pid = _start_blocked_prepare(fixture_db, su, _now())
+    try:
+        assert _sql(su, "select pg_terminate_backend(:p)", p=pid)[0][0]
+        assert first.wait(timeout=90) != 0
+    finally:
+        holder.close()
+        holder.engine.dispose()
+    assert _state_of_world(su) == before
+
+
+def test_finalize_refuses_missing_or_excess_application_rights(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    assert "MANAGED MIGRATE COMPLETE" in _migrate(fixture_db)
+    assert _record(su)["state"] == "MIGRATED"
+    for broken, repair, needle in (
+            ("revoke insert on rce_delivery_jobs from docuaction_app",
+             "grant insert on rce_delivery_jobs to docuaction_app", "lacks INSERT on rce_delivery_jobs"),
+            ("revoke update (promotion_status) on rce_source_records from docuaction_app",
+             "grant update (promotion_status) on rce_source_records to docuaction_app",
+             "column updates on rce_source_records"),
+            ("grant update on rce_disposition_events to docuaction_app",
+             "revoke update on rce_disposition_events from docuaction_app",
+             "holds UPDATE on protected table rce_disposition_events"),
+            ("alter table usps_call_quota rename column updated_at to updated_at_x; "
+             "drop index public.ix_iqvia_hcp_snapshot_npi",
+             "alter table usps_call_quota rename column updated_at_x to updated_at; "
+             "create index ix_iqvia_hcp_snapshot_npi on public.iqvia_hcp_observation (npi)", "indexes missing")):
+        _sql(su, broken)
+        with su.connect() as c:
+            owners = _tables(c)
+        out = _finalize(fixture_db, ok=False)
+        assert needle in out, (needle, out[-900:])
+        with su.connect() as c:
+            assert _tables(c) == owners, "a refused FINALIZE moves nothing"
+        assert _record(su)["state"] == "VERIFICATION_FAILED"
+        assert "ABORT only while" in _abort(fixture_db, ok=False)
+        _sql(su, repair)
+    assert "FINALIZE COMPLETE" in _finalize(fixture_db)
+    assert _record(su)["state"] == "FINALIZED"
+
+
+def test_gate_refuses_extra_rights_before_anything_runs(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _sql(su, "grant delete on rce_source_records to docuaction_app")
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "differ from the recorded model" in out, out[-800:]
+    assert _state_of_world(su) == before

@@ -5,6 +5,8 @@ import importlib.util
 import io
 import os
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -128,7 +130,9 @@ def test_restore_point_must_be_a_recent_utc_time():
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert parse(stamp) == stamp
     for bad in (None, "", "yesterday", stamp[:-1], (now - datetime.timedelta(days=2)).isoformat(),
-                (now + datetime.timedelta(hours=1)).isoformat()):
+                (now + datetime.timedelta(hours=1)).isoformat(),
+                (now + datetime.timedelta(minutes=4)).isoformat(),
+                now.astimezone(datetime.timezone(datetime.timedelta(hours=2))).isoformat()):
         with pytest.raises(SystemExit):
             parse(bad)
 
@@ -166,3 +170,54 @@ def test_one_migration_at_a_time():
     assert lines[at + 1:at + 3] == ["group: prod-database-migration", "cancel-in-progress: false"]
     source = _read("scripts", "prod_managed_profile_20260903.py")
     assert source.count("with step_lock(sync_url):") == 5, "every writing step holds the lock"
+
+
+def _isolation():
+    spec = importlib.util.spec_from_file_location("rehearsal_isolation_under_test",
+                                                  os.path.join(REPO, "tests", "rehearsal_isolation.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_rehearsal_application_cannot_be_pointed_at_a_deployed_system(tmp_path):
+    iso = _isolation()
+    env = iso.application_env("postgresql://app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
+    assert env["QA_BASE_URL"] == env["API_PUBLIC_URL"] == "http://127.0.0.1:8765"
+    for bad in ("https://api-prod.docuaction.io", "postgresql://a:b@x.postgres.database.azure.com/postgres",
+                "https://example.org"):
+        with pytest.raises(SystemExit, match="rehearsal isolation"):
+            iso.assert_isolated(dict(env, QA_BASE_URL=bad))
+
+
+def test_rehearsal_guard_refuses_and_records_outbound_connections(tmp_path):
+    iso = _isolation()
+    env = iso.application_env("postgresql://app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
+    probe = ("import socket\n"
+             "for host in ('example.org', 'api-prod.docuaction.io'):\n"
+             "    try:\n"
+             "        socket.create_connection((host, 443), timeout=2)\n"
+             "    except OSError as error:\n"
+             "        print(error)\n")
+    done = subprocess.run([sys.executable, "-c", probe], env=dict(env, SYSTEMROOT=os.environ.get("SYSTEMROOT", "")),
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.count("outbound connection refused") == 2, done.stdout + done.stderr
+    with pytest.raises(SystemExit, match="deployed system"):
+        iso.check_egress(env["REHEARSAL_EGRESS_LOG"])
+
+
+def test_rehearsal_compares_diagnostics_by_identity_and_count():
+    iso = _isolation()
+    base = iso.diagnostics('relation "migration_projects" does not exist')
+    swapped = iso.diagnostics("permission denied for table users")
+    assert sum(base.values()) == sum(swapped.values()) and iso.new_diagnostics(base, swapped)
+    assert iso.new_diagnostics(base, base + base) and not iso.new_diagnostics(base, base)
+    assert not iso.new_diagnostics(base, {})
+
+
+def test_rehearsal_write_probe_must_succeed():
+    iso = _isolation()
+    iso.require_write(200, 1, "ok")
+    for status, rows in ((500, 0), (200, 0), (403, 0), ("timeout", 0), (None, 1)):
+        with pytest.raises(SystemExit, match="write probe failed"):
+            iso.require_write(status, rows, "x")

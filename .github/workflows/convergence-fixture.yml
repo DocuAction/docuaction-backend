@@ -17,6 +17,7 @@ on:
       - 'scripts/prod_managed_profile_20260903.py'
       - 'tests/test_prod_managed_20260903_integration.py'
       - 'tests/rehearsal_previous_app_20260903.py'
+      - 'tests/rehearsal_isolation.py'
       - 'tests/test_prod_convergence_integration.py'
       - 'tests/test_prod_managed_migration_integration.py'
       - '.github/workflows/convergence-fixture.yml'

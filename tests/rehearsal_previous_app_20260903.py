@@ -18,12 +18,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rehearsal_isolation as isolation  # noqa: E402
 import test_prod_managed_20260903_integration as base  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
@@ -41,6 +43,7 @@ MUST_SEED = ["users", "audit_logs", "review_records", "tefca_reg_audit_log", "te
              "report_export_jobs"] + base.BULLETIN
 findings = []
 lazy_creators = {}      # {request path: tables the previous application created while serving it}
+GUARD_DIR = os.path.join(tempfile.gettempdir(), "rehearsal-guard")
 
 
 def step(message):
@@ -170,11 +173,7 @@ def compare_privileges(before, after, label, objects=None):
 
 # ---------------------------------------------------------------- the previous application
 def old_env(database_url, app_dir):
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG")}
-    env.update(DATABASE_URL=database_url.replace("postgresql://", "postgresql+asyncpg://"),
-               SECRET_KEY="rehearsal-only-" + "k7Qz" * 16, ALLOWED_HOSTS="*", ENVIRONMENT="production",
-               STARTUP_SCHEMA_MUTATION_ENABLED="false", PYTHONPATH=app_dir)
-    return env
+    return isolation.application_env(database_url, app_dir, GUARD_DIR, PORT)
 
 
 def request(method, path, body=None, token=None):
@@ -196,23 +195,45 @@ def request(method, path, body=None, token=None):
     return 429, b""
 
 
+class ExclusiveLockSampler(threading.Thread):
+    """First and last moment an ACCESS EXCLUSIVE lock is seen on a table the chain alters (20 ms sampling)."""
+
+    def __init__(self, url):
+        super().__init__(daemon=True)
+        self.url, self.stop, self.first, self.last = url, threading.Event(), None, None
+
+    def run(self):
+        statement = text("select count(*) from pg_locks l join pg_class c on c.oid = l.relation "
+                         "where l.mode = 'AccessExclusiveLock' and l.granted and c.relname = any(:t)")
+        with base._eng(self.url).connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+            while not self.stop.is_set():
+                if c.execute(statement, {"t": list(base.CHAIN_ALTERS)}).scalar():
+                    now = time.monotonic()
+                    self.first, self.last = self.first or now, now
+                time.sleep(0.02)
+
+    def seconds(self):
+        return round(self.last - self.first, 2) if self.first else 0.0
+
+
 def tables_of(superuser):
     with superuser.connect() as c:
         return set(base._tables(c))
 
 
-def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None):
-    """Start the previous commit as the application role; sign in, read, write. Returns {request: status}."""
+def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None, python=None):
+    """Start the application as the application role; sign in, read, write. Returns (statuses, diagnostics)."""
+    python = python or OLD_PYTHON
     app_url = base._url_as(database_url, "docuaction_app", pw=base.APP_PW)
     log_path = os.path.join(tempfile.gettempdir(), f"old-app-{label}.log")
     env = old_env(app_url, app_dir)
     paths = subprocess.run(
-        [OLD_PYTHON, "-c", "import json\nfrom app.main import app\n"
+        [python, "-c", "import json\nfrom app.main import app\n"
          "s=app.openapi()\nprint('@@'+json.dumps(sorted(p for p,o in s['paths'].items() if 'get' in o and '{' not in p)))"],
         cwd=app_dir, env=env, capture_output=True, text=True, check=True).stdout.split("@@")[-1]
     results = {}
     with open(log_path, "w") as log:
-        server = subprocess.Popen([OLD_PYTHON, "-m", "uvicorn", "app.main:app", "--port", str(PORT)],
+        server = subprocess.Popen([python, "-m", "uvicorn", "app.main:app", "--port", str(PORT), "--loop", "asyncio"],
                                   cwd=app_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(90):
@@ -232,8 +253,12 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None
             assert status == 200, (label, status, body[:300], open(log_path).read()[-3000:])
             token = json.loads(body)["access_token"]
             results["GET me"] = request("GET", "/api/auth/me", token=token)[0]
+            probe = f"recipient.{label}@synthetic-agency.gov"
             results["POST bulletin recipient"] = request("POST", "/api/v1/bulletin/recipients", {
-                "email": f"recipient.{label}@synthetic-agency.gov", "name": label}, token=token)[0]
+                "email": probe, "name": label}, token=token)[0]
+            with superuser.begin() as c:      # the write must have landed; then it is removed
+                rows = c.execute(text("delete from bulletin_recipients where email = :e"), {"e": probe}).rowcount
+            isolation.require_write(results["POST bulletin recipient"], rows, label)
             skip = {"/".join(p.split("/")[:3]) for p in lazy_creators}
             existing = tables_of(superuser)
             for path in only or json.loads(paths):
@@ -249,17 +274,14 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None
         finally:
             server.terminate()
             server.wait(timeout=30)
-    log_text = open(log_path, errors="replace").read()
-    errors = sorted({line.strip()[:220] for line in log_text.splitlines()
-                     if any(m in line for m in ("permission denied", "must be owner", "UndefinedColumn",
-                                                "UndefinedTable", "does not exist", "NotNullViolation"))})
+    errors = isolation.diagnostics(open(log_path, errors="replace").read())
+    blocked = isolation.check_egress(env["REHEARSAL_EGRESS_LOG"])
     tally = collections.Counter(str(v) for v in results.values())
-    print(f"previous application [{label}]: {len(results)} requests, statuses {dict(tally)}")
-    print(f"  sign-in={results['POST login']} me={results['GET me']} "
-          f"recipient write={results['POST bulletin recipient']}; schema/permission log lines={len(errors)}")
-    for line in errors[:12]:
-        print("   log:", line)
-    return results, set(errors)
+    print(f"application [{label}]: {len(results)} requests, statuses {dict(tally)}")
+    print(f"  sign-in={results['POST login']} me={results['GET me']} recipient write="
+          f"{results['POST bulletin recipient']}; schema/permission diagnostics={dict(errors)}")
+    print(f"  outbound destinations refused by the guard: {blocked}")
+    return results, errors
 
 
 def compare_runs(reference, run, label):
@@ -270,8 +292,9 @@ def compare_runs(reference, run, label):
     broken = {k: v for k, v in differences.items() if v[1] == "timeout" or (isinstance(v[1], int) and v[1] >= 400)}
     if broken:
         findings.append(f"{label}: previous application requests that now fail: {broken}")
-    if got_errors - ref_errors and len(got_errors) > len(ref_errors):
-        findings.append(f"{label}: new schema/permission errors in the log: {sorted(got_errors - ref_errors)[:5]}")
+    appeared = isolation.new_diagnostics(ref_errors, got_errors)
+    if appeared:
+        findings.append(f"{label}: new schema/permission diagnostics: {appeared}")
 
 
 # ---------------------------------------------------------------- the rehearsal
@@ -329,6 +352,9 @@ def main():
     holder = base._eng(URL).connect().execution_options(isolation_level="REPEATABLE READ")
     holder.execute(text("select count(*) from users"))
     log = open(work / "interrupted.log", "w")
+    sampler = ExclusiveLockSampler(URL)
+    sampler.start()
+    started = time.monotonic()
     migration = subprocess.Popen([sys.executable, base.PROFILE, "--managed-migrate",
                                   "--i-understand-migration-writes"], cwd=base.REPO, env=env, stdout=log, stderr=log)
     killed = False
@@ -344,6 +370,10 @@ def main():
                 break
     migration.wait(timeout=120)
     holder.close()
+    sampler.stop.set()
+    sampler.join(timeout=10)
+    print(f"DURATION migrate until interrupted: {time.monotonic() - started:.1f}s; "
+          f"exclusive locks on altered tables seen for {sampler.seconds()}s")
     assert killed and migration.returncode != 0, (work / "interrupted.log").read_text()[-3000:]
     with su.connect() as c:
         stopped_at = base._version(c)
@@ -351,8 +381,12 @@ def main():
     assert stopped_at == ["20261008_record_check_results"]
 
     step("resume, FINALIZE twice")
+    started = time.monotonic()
     print(base._resume(URL, stopped_at[0])[-600:])
+    print(f"DURATION resume to head: {time.monotonic() - started:.1f}s")
+    started = time.monotonic()
     base._finalize(URL)
+    print(f"DURATION finalize: {time.monotonic() - started:.1f}s")
     base._finalize(URL)
     with su.connect() as c:
         assert base._version(c) == [base.HEAD]
@@ -364,6 +398,12 @@ def main():
     total = sum(sum(v.values()) for v in data_before.values())
     print(f"{len(columns)} tables, {total} rows hashed: changed or lost={lost} added={gained}")
     assert not lost and gained == {"tefca_reg_audit_log": 1}
+    for category, prefixes in (("deliveries and RCE records", ("rce_",)), ("classification, reviews and holds",
+                               ("review_",)), ("IQVIA advisory", ("iqvia_",)), ("audit and history",
+                               ("audit_", "tefca_reg_audit", "area1_", "tefca_entity_versions")),
+                               ("Bulletin", ("bulletin_",)), ("TEFCA", ("tefca_",))):
+        names = [t for t in columns if t.startswith(prefixes)]
+        print(f"  unchanged [{category}]: {len(names)} tables, {sum(sum(data_before[t].values()) for t in names)} rows")
     with su.connect() as c:
         marked = c.execute(text("select review_id from review_records where classification_rule='DEFAULT-UNMATCHED'")).all()
     assert [tuple(r) for r in marked] == [("REV-DEFAULT",)], marked
@@ -377,8 +417,20 @@ def main():
     assert added == {"grants": [("alembic_version", "docuaction_app", "SELECT", False)],
                      "columns": [("rce_ingestion_runs", "assessment_metadata", "docuaction_app", "UPDATE")]}, added
 
+    with su.begin() as c:
+        c.execute(text("insert into bulletin_recipients (id,agency_id,email,active) values "
+                       "('after-restore-point','a','later@synthetic.invalid',true)"))
     step("previous application on the migrated schema")
     compare_runs(baseline, run_old_app("head", URL, su, str(app_dir)), "migrated schema")
+
+    step("current application on the migrated schema")
+    before_current = tables_of(su)
+    _results, current_errors = run_old_app("current", URL, su, base.REPO, signup=False, python=sys.executable)
+    assert tables_of(su) == before_current, "the current application must create no table"
+    unexpected = [d for d in isolation.new_diagnostics(baseline[1], current_errors) if "migration_" not in d
+                  and "UndefinedTable" not in d]
+    if unexpected:
+        findings.append(f"current application: schema/permission diagnostics: {unexpected}")
 
     step("rollback drill: restore the restore-point dump into a new database")
     admin(f'create database "{DRILL}"')
@@ -399,7 +451,7 @@ def main():
     if removed or added:
         findings.append(f"restore drill: privileges differ: removed={removed} added={added}")
     with drill.connect() as c:
-        written_later = c.execute(text("select count(*) from bulletin_recipients where email like 'recipient.head@%'")).scalar()
+        written_later = c.execute(text("select count(*) from bulletin_recipients where id = 'after-restore-point'")).scalar()
     assert written_later == 0, "a write made after the restore point cannot be in the restored copy"
     print("writes made after the restore point are absent from the restored database (expected data loss)")
     compare_runs(baseline, run_old_app("restored", DRILL_URL, drill, str(app_dir)), "restored database")

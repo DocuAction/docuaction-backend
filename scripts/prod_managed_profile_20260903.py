@@ -17,18 +17,29 @@ Steps, in order:
      restore to if the run cannot be completed. Temporary ownership of the six
      tables the chain alters or backfills (the application keeps
      SELECT/INSERT/UPDATE/DELETE), REFERENCES for the new foreign keys, schema
-     privileges and one temporary INSERT used by the provenance backfill. What was
-     not already granted is recorded in the database, with the restore point.
+     privileges and one temporary INSERT used by the provenance backfill.
   2. --managed-migrate   (migration identity)  Gate, identity proof, chain to
-     head, every model table created by the chain itself, second upgrade no-op.
+     head, post-chain verification, second upgrade no-op.
      --managed-resume    (migration identity)  Only from the two revisions where
      the chain commits before a concurrent index build; --expected-current must
      name the one the database is at.
-  3. --finalize          (owner-run)  Refuses unless the database is at head.
-     Returns ownership, removes exactly what step 1 added and verifies the runtime
-     privileges, in one transaction. Safe to run again.
+  3. --finalize          (owner-run)  Head only. In one transaction: verifies the
+     chain result, returns ownership, removes exactly what step 1 added and
+     verifies the application's effective privileges. Safe to run again.
      --abort-prepare     (owner-run)  Only while the database is still at the
-     start revision: undoes step 1.
+     start revision: undoes exactly what step 1 recorded.
+
+The ledger is a JSON comment on alembic_version: operation id, restore point,
+every ownership change, the grants added, and the state:
+
+  (none) -> PREPARED -> MIGRATING -> MIGRATED -> FINALIZED
+                |            |-> STOPPED (resume, or abort at the start revision)
+                |            '-> VERIFICATION_FAILED (repair, then finalize)
+                '-> ABORTED (a later PREPARE starts a new operation)
+
+A missing, partial, foreign or edited ledger is never rebuilt: the step is
+refused and the comment is left as evidence. The restore point is a time the
+operator states; this script cannot prove that a backup covers it.
 
 Without the matching --i-understand-* flag every step only reports. Each writing
 step holds one database-wide advisory lock, so two steps cannot run at once.
@@ -46,9 +57,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import sys
+import uuid
 
 import sqlalchemy as sa
 from sqlalchemy import text
@@ -90,7 +103,33 @@ PENDING_COLUMNS = {
 #: (20260828 covers two of the Area-1 tables only), so it is a precondition, checked before any write.
 RUNTIME_AT_START = {**{t: ("SELECT", "INSERT") for t in sorted(conv.MANAGED_AREA1_PRESENT)},
                     "rce_delivery_jobs": ("SELECT", "INSERT", "UPDATE")}
+START_COLUMN_UPDATES = {
+    "rce_ingestion_runs": frozenset({"completed_at", "issues_generated", "records_evaluated", "run_status"}),
+    "rce_source_records": frozenset({"canonical_entity_id", "promotion_status"}),
+}
 SOD_TABLE = "review_decision_events"
+TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+#: The application's exact rights after FINALIZE on the tables docuaction_owner keeps: append-only unless named.
+PROTECTED_TABLES = conv.AREA1_OWNER_TABLES | {SOD_TABLE, "alembic_version"}
+PROTECTED_READ_ONLY = frozenset({"alembic_version", "rce_source_policies"})
+PROTECTED_UPDATABLE = frozenset({"rce_delivery_stage_events", "rce_delivery_jobs", "rce_disposition_followups",
+                                 "iqvia_snapshot_reconciliation", "usps_call_quota"})
+HEAD_COLUMN_UPDATES = {
+    "rce_ingestion_runs": START_COLUMN_UPDATES["rce_ingestion_runs"] | {"assessment_metadata"},
+    "rce_source_records": START_COLUMN_UPDATES["rce_source_records"],
+    "rce_preflight_run": frozenset({"classification_gate", "completed_at", "error", "findings_count",
+                                    "normalizations_count", "records_evaluated", "status", "summary"}),
+    "source_snapshot": frozenset({"metadata", "record_count"}),
+}
+REQUIRED_INDEXES = ("ix_iqvia_affil_snapshot_org_npi", "ix_iqvia_affil_snapshot_org_ccn", "ix_iqvia_hcp_snapshot_npi")
+REQUIRED_TRIGGERS = (
+    "trg_area1_intake_mutation", "trg_area1_record_delete", "trg_area1_record_mutation",
+    "trg_review_event_sod", "trg_review_event_append_only_rows", "trg_review_event_append_only_trunc",
+    "trg_iqvia_assess_append_only", "trg_iqvia_adv_outcome_append_only", "trg_iqvia_flg07_append_only",
+    "trg_rce_preflight_run_guard", "trg_rce_record_comments_append_only", "trg_rce_record_comments_guard",
+    "trg_rce_record_sam_screening_append_only", "trg_rce_record_sam_screening_guard",
+    "trg_rce_npi_research_append_only", "trg_rce_npi_research_guard", "trg_source_snapshot_guard",
+)
 SOD_FUNCTION = "review_event_enforce_sod"
 #: Bounds every lock wait of the chain, so it fails instead of queueing behind the application. This also
 #: bounds the waits of a concurrent index build for older transactions; such a failure is resumable.
@@ -98,6 +137,8 @@ DEFAULT_LOCK_TIMEOUT = "60s"
 #: The revisions the chain can be left at after committing: the ones before each concurrent index build.
 RESUME_REVISIONS = ("20261008_record_check_results", "20261030_default_routing_prov")
 RECORD_PROFILE = "managed-20260903"
+RECORD_VERSION = 2
+STATES = ("PREPARED", "MIGRATING", "STOPPED", "VERIFICATION_FAILED", "MIGRATED", "FINALIZED", "ABORTED")
 #: Held by every writing step. Without it an ABORT started while the first chain segment is still uncommitted
 #: would still read the start revision and take ownership back underneath the migration.
 LOCK_KEY = "docuaction.managed_migration"
@@ -167,6 +208,10 @@ _TABLE_GRANT_HELD = text(
     "select exists(select 1 from pg_class c cross join lateral aclexplode(c.relacl) a "
     "where c.oid = to_regclass('public.' || :o) and a.grantee = to_regrole('docuaction_owner') "
     "and a.privilege_type = :p)")
+_OWNER_LOCK_TIMEOUT = text("set local lock_timeout = '60s'")
+_AS_OWNER_ROLE = text("set local role docuaction_owner")
+_SERVER_NOW = text("select now()")
+_DATABASE_NAME = text("select current_database()")
 #: The record of PREPARE lives in the comment of alembic_version, so it travels with the database.
 _READ_RECORD = text("select obj_description(to_regclass('public.alembic_version'), 'pg_class')")
 _STAGE_RECORD = text("select set_config('managed_profile.record', :record, true)")
@@ -232,6 +277,18 @@ def _owners(conn):
         "and relnamespace='public'::regnamespace")).all())
 
 
+def _app_table_privileges(conn, table):
+    return {p for p in TABLE_PRIVILEGES if _has_privilege(conn, APP_ROLE, table, p)}
+
+
+def _app_column_updates(conn, table):
+    """Columns updatable only through column grants."""
+    return set(conn.execute(text(
+        "select attname from pg_attribute where attrelid = to_regclass(:t) and attnum > 0 and not attisdropped "
+        "and has_column_privilege(:r, attrelid, attnum, 'UPDATE') and not has_table_privilege(:r, attrelid, 'UPDATE')"),
+        {"r": APP_ROLE, "t": f"public.{table}"}).scalars())
+
+
 def _check_sod_prerequisite(conn, owners):
     runbook = "apply docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql (DBA step) first"
     if owners.get(SOD_TABLE) != OWNER_ROLE:
@@ -247,38 +304,71 @@ def _check_sod_prerequisite(conn, owners):
         _refuse(f"{APP_ROLE} holds {held} on {SOD_TABLE}, expected exactly SELECT and INSERT - {runbook}.")
 
 
+def _digest(record):
+    body = {k: v for k, v in record.items() if k != "digest"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _intact(record, database):
+    ownership = record["ownership"]
+    return (record["profile"] == RECORD_PROFILE and record["version"] == RECORD_VERSION
+            and record["digest"] == _digest(record) and record["database"] == database
+            and record["state"] in STATES and bool(record["operation_id"]) and bool(record["restore_point"])
+            and set(record["added"]) <= set(_TEMPORARY_GRANTS)
+            and sorted(e["object"] for e in ownership) == sorted(CHAIN_ALTERS)
+            and all(e["type"] == "table" and e["original_owner"] == APP_ROLE
+                    and e["temporary_owner"] == OWNER_ROLE and isinstance(e["changed"], bool) for e in ownership))
+
+
 def read_record(conn):
-    """The PREPARE record, or None. Any other comment there is refused rather than overwritten."""
+    """The ledger, or None when there is no comment. Anything that is not an intact ledger is refused."""
     raw = conn.execute(_READ_RECORD).scalar()
     if not raw:
         return None
     try:
         record = json.loads(raw)
-        valid = (record["profile"] == RECORD_PROFILE and set(record["added"]) <= set(_TEMPORARY_GRANTS)
-                 and bool(record["restore_point"]))
+        valid = _intact(record, conn.execute(_DATABASE_NAME).scalar())
     except (ValueError, KeyError, TypeError):
         valid = False
     if not valid:
-        _refuse("alembic_version carries a comment that is not a PREPARE record of this profile.")
+        _refuse("alembic_version carries a comment that is not an intact PREPARE record of this profile for this "
+                "database (foreign, partial or edited). Nothing was changed and the comment is left as evidence: "
+                "recover the original record, or restore to the recorded restore point.")
     return record
 
 
 def _write_record(conn, record):
-    conn.execute(_STAGE_RECORD, {"record": json.dumps(record, sort_keys=True) if record else ""})
+    record["digest"] = _digest(record)
+    conn.execute(_STAGE_RECORD, {"record": json.dumps(record, sort_keys=True)})
     conn.execute(_STORE_RECORD)
 
 
+def _set_state(engine, state, become_role=None, **extra):
+    """Record an outcome in its own transaction. A failure to record never hides the original error."""
+    try:
+        with engine.begin() as conn:
+            if become_role:
+                conv._become(conn, become_role)
+            else:
+                conn.execute(_AS_OWNER_ROLE)
+            record = read_record(conn)
+            record.update(state=state, **extra)
+            _write_record(conn, record)
+    except (sa.exc.SQLAlchemyError, SystemExit) as error:
+        print(f"WARNING: could not record state {state}: {type(error).__name__}")
+
+
 def parse_restore_point(value):
-    """A UTC time in the last 24 hours, e.g. 2026-01-31T02:00:00Z."""
+    """A past UTC time within the last 24 hours, e.g. 2026-01-31T02:00:00Z."""
     try:
         moment = datetime.datetime.fromisoformat((value or "").strip().replace("Z", "+00:00"))
     except ValueError:
         moment = None
-    if moment is None or moment.tzinfo is None:
+    if moment is None or moment.utcoffset() != datetime.timedelta(0):
         _refuse("--restore-point must be an ISO 8601 UTC time such as 2026-01-31T02:00:00Z.")
     age = datetime.datetime.now(datetime.timezone.utc) - moment
-    if not datetime.timedelta(minutes=-5) <= age <= datetime.timedelta(hours=24):
-        _refuse(f"--restore-point {value} is not within the last 24 hours.")
+    if not datetime.timedelta(0) <= age <= datetime.timedelta(hours=24):
+        _refuse(f"restore point {value} is in the future or older than 24 hours.")
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -308,8 +398,8 @@ def _check_ownership_and_defaults(conn):
     return owners
 
 
-def _check_prepared(conn, owners):
-    """What PREPARE must have put in place, including its record."""
+def _check_prepared(conn, owners, states=("PREPARED", "MIGRATING", "STOPPED")):
+    """What PREPARE must have put in place, including its record. Returns the record."""
     not_moved = sorted(t for t in CHAIN_ALTERS if owners.get(t) != OWNER_ROLE)
     if not_moved:
         _refuse(f"{not_moved} not yet owned by {OWNER_ROLE} - run --managed-prepare first.")
@@ -327,14 +417,17 @@ def _check_prepared(conn, owners):
             if not _has_privilege(conn, APP_ROLE, table, privilege):
                 _refuse(f"{APP_ROLE} lacks {privilege} on {table}; the application would break during "
                         "the window - run --managed-prepare first.")
-    if read_record(conn) is None:
-        _refuse("no PREPARE record with a restore point - run --managed-prepare first.")
+    record = read_record(conn)
+    if record is None or record["state"] not in states:
+        found = record["state"] if record else "none"
+        _refuse(f"no PREPARE record with a restore point in a state that allows this step (found: {found}).")
+    return record
 
 
 def resume_gate(conn, expected_current):
     """Fail-closed gate for continuing a chain that stopped after committing. Read-only."""
     if expected_current not in RESUME_REVISIONS:
-        _refuse(f"resume is only possible from {list(RESUME_REVISIONS)}, not {expected_current!r}.")
+        _refuse(f"resume needs --expected-current, one of {list(RESUME_REVISIONS)}; got {expected_current!r}.")
     rows = _versions(conn)
     if rows != [expected_current]:
         _refuse(f"alembic_version={rows} but --expected-current is {expected_current!r}.")
@@ -351,7 +444,9 @@ def resume_gate(conn, expected_current):
     if unexpected or not OWNER_OWNED_AT_START <= owner_owned:
         _refuse(f"{OWNER_ROLE} ownership differs from a stopped run: unexpected={unexpected}, "
                 f"missing={sorted(OWNER_OWNED_AT_START - owner_owned)}")
-    _check_prepared(conn, owners)
+    record = _check_prepared(conn, owners, states=("MIGRATING", "STOPPED"))
+    if record.get("stopped_at") not in (None, expected_current):
+        _refuse(f"the record says the chain stopped at {record['stopped_at']!r}, not {expected_current!r}.")
     return {"current": expected_current, "head": heads[0], "pending": pending}
 
 
@@ -386,9 +481,16 @@ def gate(conn, after_prepare=False):
         _refuse(f"{OWNER_ROLE} owns {sorted(owner_owned)}; expected exactly {sorted(OWNER_OWNED_AT_START)} "
                 f"(+ {sorted(CHAIN_ALTERS)} after PREPARE).")
     for table, privileges in RUNTIME_AT_START.items():
+        held = _app_table_privileges(conn, table)
         for privilege in privileges:
-            if not _has_privilege(conn, APP_ROLE, table, privilege):
+            if privilege not in held:
                 _refuse(f"{APP_ROLE} lacks {privilege} on {table}; the starting grants differ from the recorded model.")
+        # found now rather than by FINALIZE, after the chain has committed
+        excess = sorted(held - set(privileges))
+        columns = _app_column_updates(conn, table)
+        if excess or columns != set(START_COLUMN_UPDATES.get(table, ())):
+            _refuse(f"{APP_ROLE} rights on {table} differ from the recorded model: extra={excess}, "
+                    f"column updates={sorted(columns)}.")
     # 4. schema fingerprint.
     plan = conv.plan(conn)
     missing = sorted(set(plan["tables_the_chain_will_create"]) - CHAIN_CREATES)
@@ -444,12 +546,27 @@ def prepare(engine, restore_point, become_role=None):
     restore_point = parse_restore_point(restore_point)
     with engine.begin() as conn:
         conv._become(conn, become_role)
+        conn.execute(_OWNER_LOCK_TIMEOUT)
         state = gate(conn)
-        earlier = read_record(conn)      # a repeat keeps the first restore point and what it added
+        earlier = read_record(conn)
+        active = earlier if earlier and earlier["state"] != "ABORTED" else None
+        if active is None:
+            moved = sorted(set(CHAIN_ALTERS) - set(state["to_reown"]))
+            if moved:
+                _refuse(f"{moved} already owned by {OWNER_ROLE} but there is no active PREPARE record. The record "
+                        "is not recreated: recover it, return ownership by hand, or restore.")
+            asked = datetime.datetime.fromisoformat(restore_point.replace("Z", "+00:00"))
+            if asked > conn.execute(_SERVER_NOW).scalar():
+                _refuse(f"restore point {restore_point} is later than the database's own clock.")
+        elif state["to_reown"]:
+            _refuse(f"{state['to_reown']} no longer owned by {OWNER_ROLE} although a PREPARE record exists.")
         added = [key for key in _TEMPORARY_GRANTS if not _grant_held(conn, key)]
-        record = {"profile": RECORD_PROFILE,
-                  "restore_point": earlier["restore_point"] if earlier else restore_point,
-                  "added": sorted(set(added) | set(earlier["added"] if earlier else ()))}
+        record = dict(active) if active else {
+            "profile": RECORD_PROFILE, "version": RECORD_VERSION, "operation_id": uuid.uuid4().hex,
+            "database": conn.execute(_DATABASE_NAME).scalar(), "restore_point": restore_point, "added": [],
+            "ownership": [{"object": t, "type": "table", "original_owner": APP_ROLE, "temporary_owner": OWNER_ROLE,
+                           "changed": t in state["to_reown"]} for t in CHAIN_ALTERS]}
+        record.update(state="PREPARED", added=sorted(set(added) | set(record["added"])), stopped_at=None, failure=[])
         for key in added:
             conn.execute(_TEMPORARY_GRANTS[key][3])
         for table in CHAIN_ALTERS:
@@ -459,32 +576,41 @@ def prepare(engine, restore_point, become_role=None):
         _write_record(conn, record)
         gate(conn, after_prepare=True)      # proven inside the same transaction
         print(f"MANAGED PREPARE applied: temporarily re-owned for the chain={state['to_reown']}; "
-              f"added={record['added']}; restore point={record['restore_point']}. No Alembic, no row change.")
-
-
-def _remove_added(conn):
-    """Revoke exactly what PREPARE recorded as added, then clear the record."""
-    record = read_record(conn)
-    added = record["added"] if record else []
-    for key in added:
-        conn.execute(_TEMPORARY_GRANTS[key][4])
-    _write_record(conn, None)
-    return added
+              f"added={record['added']}; restore point={record['restore_point']}; operation={record['operation_id']}. "
+              "No Alembic, no row change.")
 
 
 def abort_prepare(engine, become_role=None):
-    """Undo PREPARE while nothing has been migrated."""
+    """Undo exactly what PREPARE recorded, only while nothing has been migrated."""
     with engine.begin() as conn:
         conv._become(conn, become_role)
+        conn.execute(_OWNER_LOCK_TIMEOUT)
         rows = _versions(conn)
         if rows != [START_REVISION]:
-            _refuse(f"ABORT only while the database is still at {START_REVISION}; it is at {rows}.")
+            _refuse(f"ABORT only while the database is still at {START_REVISION}; it is at {rows}. A revision has "
+                    "been committed: resume, or restore to the recorded restore point.")
+        record = read_record(conn)
         owners = _owners(conn)
-        returned = [t for t in CHAIN_ALTERS if owners.get(t) == OWNER_ROLE]
-        for table in returned:
-            conn.execute(_TO_APP[table])
-        removed = _remove_added(conn)
-        print(f"ABORT applied: returned to {APP_ROLE}={returned}; revoked={removed}.")
+        if record is None or record["state"] == "ABORTED":
+            moved = sorted(t for t in CHAIN_ALTERS if owners.get(t) == OWNER_ROLE)
+            if moved:
+                _refuse(f"{moved} owned by {OWNER_ROLE} but there is no active PREPARE record; ownership is not "
+                        "guessed. Recover the record, or return ownership by hand.")
+            print("ABORT: nothing is prepared; nothing changed.")
+            return
+        changed = [e for e in record["ownership"] if e["changed"]]
+        drift = sorted(e["object"] for e in changed if owners.get(e["object"]) != e["temporary_owner"])
+        if drift:
+            _refuse(f"owner of {drift} is not what PREPARE left; nothing was changed.")
+        for entry in changed:
+            conn.execute(_TO_APP[entry["object"]])
+        for key in record["added"]:
+            conn.execute(_TEMPORARY_GRANTS[key][4])
+        if _versions(conn) != [START_REVISION]:
+            _refuse("a revision was committed while ABORT was running; nothing was changed.")
+        record.update(state="ABORTED")
+        _write_record(conn, record)
+        print(f"ABORT applied: returned to {APP_ROLE}={[e['object'] for e in changed]}; revoked={record['added']}.")
 
 
 def verify_chain_result(conn):
@@ -505,6 +631,16 @@ def verify_chain_result(conn):
     invalid = conn.execute(text("select indexrelid::regclass::text from pg_index where not indisvalid")).scalars().all()
     if invalid:
         problems.append(f"invalid indexes: {invalid}")
+    for kind, wanted, statement in (
+            ("views", CHAIN_CREATES_VIEWS, text("select relname from pg_class where relkind='v' "
+                                                 "and relnamespace='public'::regnamespace")),
+            ("indexes", REQUIRED_INDEXES, text("select relname from pg_class where relkind='i' "
+                                               "and relnamespace='public'::regnamespace")),
+            ("enabled triggers", REQUIRED_TRIGGERS, text("select tgname from pg_trigger where not tgisinternal "
+                                                          "and tgenabled <> 'D'"))):
+        absent = sorted(set(wanted) - set(conn.execute(statement).scalars()))
+        if absent:
+            problems.append(f"{kind} missing: {absent}")
     if problems:
         raise SystemExit("FAILED (post-chain verification): " + "; ".join(problems))
 
@@ -515,49 +651,85 @@ def managed_migrate(sync_url, admin_role, resume_from=None):
     engine = sa.create_engine(sync_url)
     with engine.begin() as conn:
         state = resume_gate(conn, resume_from) if resume_from else gate(conn, after_prepare=True)
-        restore_point = read_record(conn)["restore_point"]
+        record = read_record(conn)
+        if not resume_from:
+            parse_restore_point(record["restore_point"])    # a stale preparation is aborted and repeated
         conv._prove_managed_migration_identity(conn, admin_role)
     os.environ.setdefault("DB_MIGRATION_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT)
     os.environ["DB_MIGRATION_ROLE"] = OWNER_ROLE
     os.environ["DB_APP_ROLE"] = APP_ROLE
-    print(f"recorded restore point: {restore_point}")
+    print(f"operation: {record['operation_id']}")
+    print(f"recorded restore point: {record['restore_point']}")
     print(f"chain: {state['current']} -> {state['head']} ({len(state['pending'])} pending: {state['pending']})")
     print(f"lock_timeout for the chain: {os.environ['DB_MIGRATION_LOCK_TIMEOUT']}")
     config = Config("alembic.ini")
     config.set_main_option("sqlalchemy.url", conv._alembic_url(sync_url).replace("%", "%%"))
+    _set_state(engine, "MIGRATING", stopped_at=None, failure=[])
     with conv._alembic_environment(sync_url):
-        command.upgrade(config, "head")
-        with engine.connect() as conn:
-            verify_chain_result(conn)
-        command.upgrade(config, "head")
-    with engine.connect() as conn:
-        verify_chain_result(conn)
+        try:
+            command.upgrade(config, "head")
+        except BaseException as error:
+            with engine.connect() as conn:
+                stopped = _versions(conn)
+            _set_state(engine, "STOPPED", stopped_at=stopped[0] if stopped[0] != START_REVISION else None,
+                       failure=[type(error).__name__])
+            raise
+        try:
+            with engine.connect() as conn:
+                verify_chain_result(conn)
+            command.upgrade(config, "head")
+            with engine.connect() as conn:
+                verify_chain_result(conn)
+        except BaseException as error:
+            _set_state(engine, "VERIFICATION_FAILED", failure=[str(error)[:500]])
+            raise
+    _set_state(engine, "MIGRATED")
     print(f"second upgrade head: NO-OP (version={state['head']}, heads=1, pending=0)")
 
 
 def verify_runtime_privileges(conn, removed=()):
-    """What the application needs after FINALIZE. Read-only; raises on any difference."""
+    """The application's effective rights after FINALIZE. Read-only; raises on any difference."""
+    _check_roles(conn)
     owners = _owners(conn)
     problems = []
     owner_owned = {t for t, o in owners.items() if o == OWNER_ROLE}
-    expected = (conv.AREA1_OWNER_TABLES & set(owners)) | {"alembic_version", SOD_TABLE}
+    expected = PROTECTED_TABLES & set(owners)
     if owner_owned != expected:
         problems.append(f"{OWNER_ROLE} ownership differs: {sorted(owner_owned ^ expected)}")
-    unreadable = conn.execute(text(
-        "select relname from pg_class where relnamespace='public'::regnamespace and relkind in ('r','v') "
-        "and not has_table_privilege(:a, oid, 'SELECT') order by 1"), {"a": APP_ROLE}).scalars().all()
-    if unreadable:
-        problems.append(f"{APP_ROLE} cannot SELECT: {unreadable}")
-    for table in sorted(owner_owned):
-        if _has_privilege(conn, APP_ROLE, table, "DELETE"):
-            problems.append(f"{APP_ROLE} holds DELETE on protected table {table}")
+    if not conn.execute(text("select has_schema_privilege(:a,'public','USAGE')"), {"a": APP_ROLE}).scalar():
+        problems.append(f"{APP_ROLE} lacks USAGE on schema public")
+    for table in sorted(owners):
+        held = _app_table_privileges(conn, table)
+        if table in PROTECTED_TABLES:
+            wanted = {"SELECT"} if table in PROTECTED_READ_ONLY else {"SELECT", "INSERT"}
+            if table in PROTECTED_UPDATABLE:
+                wanted = wanted | {"UPDATE"}
+            problems += [f"{APP_ROLE} holds {p} on protected table {table}" for p in sorted(held - wanted)]
+            columns = _app_column_updates(conn, table)
+            if columns != set(HEAD_COLUMN_UPDATES.get(table, ())):
+                problems.append(f"column updates on {table} are {sorted(columns)}")
+        else:
+            wanted = {"SELECT", "INSERT", "UPDATE", "DELETE"}
+        problems += [f"{APP_ROLE} lacks {p} on {table}" for p in sorted(wanted - held)]
+    for kind, statement in (
+            ("SELECT on view", text("select relname from pg_class where relkind='v' and relnamespace="
+                                    "'public'::regnamespace and not has_table_privilege(:a, oid, 'SELECT')")),
+            ("USAGE on sequence", text("select relname from pg_class where relkind='S' and relnamespace="
+                                       "'public'::regnamespace and not has_sequence_privilege(:a, oid, 'USAGE')")),
+            ("EXECUTE on function", text(
+                "select proname from pg_proc p where pronamespace='public'::regnamespace "
+                "and prorettype <> 'trigger'::regtype and not has_function_privilege(:a, p.oid, 'EXECUTE') "
+                "and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')"))):
+        lacking = conn.execute(statement, {"a": APP_ROLE}).scalars().all()
+        if lacking:
+            problems.append(f"{APP_ROLE} lacks {kind}: {sorted(lacking)}")
     still = [key for key in removed if _grant_held(conn, key)]
     if still:
         problems.append(f"temporary grant(s) still held by {OWNER_ROLE}: {still}")
     if problems:
         raise SystemExit("REFUSED (post-finalize verification, nothing was changed): " + "; ".join(problems))
-    print(f"post-finalize verification: {len(owners)} tables, {APP_ROLE} can read all, no DELETE on "
-          f"{len(owner_owned)} protected tables, temporary grants removed={list(removed)}.")
+    print(f"post-finalize verification: {len(owners)} tables checked, exact rights on {len(owner_owned)} protected "
+          f"tables, temporary grants removed={list(removed)}.")
 
 
 class _SameTransaction:
@@ -571,17 +743,30 @@ class _SameTransaction:
 
 
 def finalize(engine, become_role=None):
-    """One transaction: a failed verification leaves ownership, grants and the record as they were."""
-    with engine.begin() as conn:
-        conv._become(conn, become_role)
-        rows = _versions(conn)
-        heads = list(_script_directory().get_heads())
-        if rows != heads:
-            _refuse(f"FINALIZE requires the database at head {heads}; it is at {rows}. Ownership is left as it is "
-                    "(abort at the start revision; otherwise resume or restore).")
-        verify_chain_result(conn)       # a run that reached head but failed verification is not finalized
-        conv.finalize_ownership(_SameTransaction(conn))
-        verify_runtime_privileges(conn, _remove_added(conn))
+    """One transaction: a failed verification leaves ownership and grants as they were and is recorded."""
+    try:
+        with engine.begin() as conn:
+            conv._become(conn, become_role)
+            conn.execute(_OWNER_LOCK_TIMEOUT)
+            rows = _versions(conn)
+            heads = list(_script_directory().get_heads())
+            if rows != heads:
+                _refuse(f"FINALIZE requires the database at head {heads}; it is at {rows}. Ownership is left as it is "
+                        "(abort at the start revision; otherwise resume or restore).")
+            record = read_record(conn)
+            if record is None or record["state"] == "ABORTED":
+                _refuse("FINALIZE needs the PREPARE record of this run; there is none. Nothing was changed.")
+            verify_chain_result(conn)       # fresh, inside this transaction, before any change
+            conv.finalize_ownership(_SameTransaction(conn))
+            for key in record["added"] if record["state"] != "FINALIZED" else ():
+                conn.execute(_TEMPORARY_GRANTS[key][4])
+            verify_runtime_privileges(conn, record["added"])
+            record.update(state="FINALIZED", failure=[], stopped_at=None)
+            _write_record(conn, record)
+    except SystemExit as failure:
+        if str(failure).startswith(("FAILED (post-chain", "REFUSED (post-finalize", "REFUSED (finalize ownership")):
+            _set_state(engine, "VERIFICATION_FAILED", become_role=become_role, failure=[str(failure)[:500]])
+        raise
 
 
 def main():
@@ -612,6 +797,11 @@ def main():
         raise SystemExit("DATABASE_URL required")
     sync_url = args.database_url.replace("postgresql+asyncpg://", "postgresql://").replace("postgres://", "postgresql://")
     engine = sa.create_engine(sync_url)
+    # never inferred, and checked before anything else: a missing revision must not select the start gate
+    if args.managed_resume and args.expected_current not in RESUME_REVISIONS:
+        _refuse(f"--managed-resume needs --expected-current, one of {list(RESUME_REVISIONS)}.")
+    if args.expected_current and not args.managed_resume:
+        _refuse("--expected-current only applies to --managed-resume.")
 
     if args.managed_prepare:
         if not args.i_understand_prepare_writes:
