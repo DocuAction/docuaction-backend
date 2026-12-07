@@ -60,8 +60,9 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import Integer, String, func, or_, select
+from sqlalchemy import Integer, String, func, literal, or_, select
 from sqlalchemy import cast as sa_cast
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.tefca_registry import models as reg
 
@@ -453,6 +454,51 @@ async def _work_items(db, records: List[reg.ReviewRecord], *, now: datetime,
     return items
 
 
+# ── bounded reads over many cases ────────────────────────────────────────────
+
+#: Cases derived per round of queries. Keeps every id list well under the
+#: driver's 32767 bind-parameter limit and gives the event loop a turn between
+#: rounds.
+DERIVE_CHUNK = 2000
+
+#: The only snapshot keys the derivation reads. A key read by `_work_items`,
+#: `_provenance` or `_limitations` must be listed here.
+_PAYLOAD_KEYS = (
+    "queue_source", "selection_reason", "target_resolution",
+    "government_verification_pending", "priority_case_id", "source_intake_id",
+    "sample_id", "prior_risk_not_cleared", "submitted_values_basis",
+    "pending_exclusion_candidate")
+
+
+async def _slim_records(db, stmt) -> List[Any]:
+    """The rows of a `ReviewRecord` select without their evidence snapshots.
+
+    `verification_results` holds the full evidence of a review. Loading it for
+    every case in order to count them costs memory in proportion to the whole
+    table and blocks the event loop while it is decoded. Only the keys the
+    derivation reads are returned, with their JSON types unchanged.
+    """
+    record = reg.ReviewRecord
+    pairs: List[Any] = []
+    for key in _PAYLOAD_KEYS:
+        pairs.append(literal(key, String, literal_execute=True))
+        pairs.append(record.verification_results[key])
+    return (await db.execute(stmt.with_only_columns(
+        record.review_id, record.entity_id, record.source_record_id,
+        record.assigned_to_user_id, record.assigned_at, record.created_at,
+        record.reportable_at,
+        func.jsonb_build_object(*pairs, type_=JSONB)
+        .label("verification_results")))).all()
+
+
+async def _derived(db, records: Sequence[Any], **options):
+    """`_work_items` over any number of records, one chunk at a time."""
+    for start in range(0, len(records), DERIVE_CHUNK):
+        for item in await _work_items(
+                db, list(records[start:start + DERIVE_CHUNK]), **options):
+            yield item
+
+
 # ── the queue ────────────────────────────────────────────────────────────────
 
 _SORT_COLUMNS = {
@@ -622,7 +668,7 @@ async def work_queue(db, *, queue_source: Optional[str] = None,
     # bound is stated in the payload rather than hidden: a truncated queue that
     # looks complete is worse than one that says it was truncated.
     ceiling = 2000
-    records = (await db.execute(stmt.limit(ceiling))).scalars().all()
+    records = await _slim_records(db, stmt.limit(ceiling))
     items = await _work_items(db, list(records), now=now,
                               due_soon_within_hours=due_soon_within_hours,
                               stale_after_days=stale_after_days)
@@ -735,12 +781,10 @@ async def dashboard(db, *, queue_source: Optional[str] = None,
                                                     RETURNED, SUBMITTED_FOR_QA)
 
     now = now or datetime.utcnow()
-    records = (await db.execute(
-        _scoped(select(reg.ReviewRecord), queue_source))).scalars().all()
-    items = await _work_items(db, list(records), now=now,
-                              due_soon_within_hours=due_soon_within_hours,
-                              stale_after_days=stale_after_days)
+    records = await _slim_records(
+        db, _scoped(select(reg.ReviewRecord), queue_source))
 
+    total = reportable = 0
     by_state = {s: 0 for s in (AVAILABLE, CLAIMED, SUBMITTED_FOR_QA, RETURNED,
                                ESCALATED, APPROVED)}
     by_reason: Dict[str, int] = {}
@@ -748,7 +792,11 @@ async def dashboard(db, *, queue_source: Optional[str] = None,
     by_deadline: Dict[str, int] = {}
     by_attention: Dict[str, int] = {}
     limitations: Dict[str, int] = {}
-    for item in items:
+    async for item in _derived(db, records, now=now,
+                               due_soon_within_hours=due_soon_within_hours,
+                               stale_after_days=stale_after_days):
+        total += 1
+        reportable += 1 if item["reportable"] else 0
         by_state[item["state"]] = by_state.get(item["state"], 0) + 1
         by_queue[item["queue_source"] or "(none)"] = \
             by_queue.get(item["queue_source"] or "(none)", 0) + 1
@@ -764,13 +812,13 @@ async def dashboard(db, *, queue_source: Optional[str] = None,
         "generated_at": now,
         "service_version": SERVICE_VERSION,
         "queue_source": queue_source,
-        "total_cases": len(items),
+        "total_cases": total,
         "unassigned": by_state[AVAILABLE],
         "in_progress": by_state[CLAIMED],
         "awaiting_qa": by_state[SUBMITTED_FOR_QA],
         "returned": by_state[RETURNED],
         "escalated": by_state[ESCALATED],
-        "reportable": sum(1 for i in items if i["reportable"]),
+        "reportable": reportable,
         "by_state": by_state,
         "by_work_reason": by_reason,
         "by_queue_source": by_queue,
@@ -804,16 +852,14 @@ async def analyst_workload(db, *, queue_source: Optional[str] = None,
     from app.tefca_registry.case_assignment import APPROVED
 
     now = now or datetime.utcnow()
-    records = (await db.execute(_scoped(
+    records = await _slim_records(db, _scoped(
         select(reg.ReviewRecord)
         .where(reg.ReviewRecord.assigned_to_user_id.isnot(None)),
-        queue_source))).scalars().all()
-    items = await _work_items(db, list(records), now=now,
-                              due_soon_within_hours=None,
-                              stale_after_days=stale_after_days)
+        queue_source))
 
     per: Dict[str, Dict[str, Any]] = {}
-    for item in items:
+    async for item in _derived(db, records, now=now, due_soon_within_hours=None,
+                               stale_after_days=stale_after_days):
         holder = item["assigned_to_user_id"]
         bucket = per.setdefault(holder, {"assigned_to_user_id": holder,
                                          # Resolved identity beside the id (QA-040).
@@ -859,12 +905,15 @@ async def qa_workload(db, *, queue_source: Optional[str] = None,
     from app.tefca_registry.qa_gate import _latest_determination
 
     now = now or datetime.utcnow()
-    records = (await db.execute(
-        _scoped(select(reg.ReviewRecord), queue_source))).scalars().all()
-    events = await _events_for(db, [r.review_id for r in records])
+    records = await _slim_records(
+        db, _scoped(select(reg.ReviewRecord), queue_source))
 
     awaiting, returned, escalated, approved = [], [], [], []
-    for record in records:
+    events: Dict[str, List[reg.ReviewDecisionEvent]] = {}
+    for index, record in enumerate(records):
+        if index % DERIVE_CHUNK == 0:
+            events = await _events_for(
+                db, [r.review_id for r in records[index:index + DERIVE_CHUNK]])
         case_events = events.get(record.review_id, [])
         state = _state_of(record, case_events)
         determination = _latest_determination(case_events)
