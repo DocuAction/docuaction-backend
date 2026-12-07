@@ -80,6 +80,8 @@ def test_every_write_statement_is_a_literal_and_exactly_the_pinned_set():
 def test_pinned_sets():
     m = _module()
     assert m.START_REVISION == "20260903_delivery_grants"
+    assert m.TARGET_REVISION == "20261205_usps_call_quota"
+    assert 'command.upgrade(config, "head")' not in _func("managed_migrate"), "never an unpinned head"
     assert set(m.CHAIN_ALTERS) == {"rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts",
                                    "rce_issues", "report_export_jobs", "review_records"}
     assert set(m.CHAIN_REFERENCES) == {"audit_logs", "tefca_entity_versions", "tefca_entity_relationships"}
