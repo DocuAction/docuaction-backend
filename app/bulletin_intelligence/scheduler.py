@@ -149,7 +149,8 @@ async def _scheduled_delivery_done(agency_id: str, day, *, include_briefings: bo
 
 
 async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
-                         lookback_hours: int, catch_up: bool = False) -> dict:
+                         lookback_hours: int, catch_up: bool = False,
+                         day=None) -> dict:
     """Run one scheduled cycle, at most once across every process.
 
     Two layers, both in the database:
@@ -167,7 +168,9 @@ async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
         the database it cannot know whether one was missed.
     """
     kind = "delivery" if auto_deliver else "preview"
-    today = et_date(datetime.now(ET))
+    # `day` is the Eastern date the caller planned for (the catch-up passes the
+    # date its label and lookback were chosen for); otherwise it is read now.
+    today = day if day is not None else et_date(datetime.now(ET))
     key = single_run_key(kind, agency_id, today)
     conn = None
     try:
@@ -595,15 +598,18 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
         logger.warning(f"Catch-up ({source}) skipped — engine unavailable: {e}")
         return
 
-    now_et = datetime.now(ET)
-    plan = _todays_delivery_plan(now_et)
-    if plan is None:
-        return  # Sunday — nothing to deliver in the morning
-    if (now_et.hour, now_et.minute) < (RUN_HOUR, RUN_MINUTE):
-        return  # too early — the scheduled job hasn't been due yet
-
-    label, lookback = plan
     for agency in list_agencies():
+        # The plan is read per agency: an earlier agency's cycle can run past
+        # midnight, and the next agency must then be judged on the new Eastern
+        # date (too early, Sunday, or its own label and lookback), never run
+        # under the previous day's plan and claim the new day's slot.
+        now_et = datetime.now(ET)
+        plan = _todays_delivery_plan(now_et)
+        if plan is None:
+            return  # Sunday — nothing to deliver in the morning
+        if (now_et.hour, now_et.minute) < (RUN_HOUR, RUN_MINUTE):
+            return  # too early — the scheduled job hasn't been due yet
+        label, lookback = plan
         if _has_briefing_for_today(agency.agency_id):
             # Already generated today — nothing to heal. But "generated" is not
             # "e-mailed": say so, once, if the e-mail was never confirmed.
@@ -615,7 +621,7 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
         )
         await _run_scheduled(
             agency.agency_id, label=label, auto_deliver=True, lookback_hours=lookback,
-            catch_up=True,
+            catch_up=True, day=et_date(now_et),
         )
 
 
