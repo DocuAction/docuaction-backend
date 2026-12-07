@@ -69,7 +69,7 @@ def test_a_job_with_no_readable_text_is_failed_not_completed(monkeypatch):
 def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
     walked = []
 
-    def rows(values_only=True, max_col=None):
+    def rows(values_only=True):
         yield ("first", None)
         for n in range(1_000_000):
             walked.append(n)
@@ -80,7 +80,7 @@ def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
         sheetnames = ["s"]
 
         def __getitem__(self, name):
-            return types.SimpleNamespace(iter_rows=rows, max_column=2)
+            return types.SimpleNamespace(iter_rows=rows)
 
         def close(self):
             pass
@@ -95,21 +95,31 @@ def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
     assert len(walked) <= document_processor.EXCEL_MAX_ROWS_SCANNED_PER_SHEET
 
 
-def test_a_stray_cell_in_the_last_column_does_not_pad_every_row(tmp_path):
+def _workbook(tmp_path, cells):
     from openpyxl import Workbook
 
-    from app.services.document_processor import _extract_excel
-
     wb = Workbook()
-    ws = wb.active
-    for i in range(1, 21):
-        ws.cell(row=i, column=1, value=f"row {i}")
-    ws.cell(row=1, column=16384, value="far")
+    for row, column, value in cells:
+        wb.active.cell(row=row, column=column, value=value)
     path = tmp_path / "wide.xlsx"
     wb.save(path)
+    return str(path)
 
-    out = _extract_excel(str(path))
-    assert out["truncated"] is True
-    assert "row 20" in out["text"]
+
+def test_a_stray_cell_in_the_last_column_is_kept_without_padding_the_sheet(tmp_path):
+    cells = [(i, 1, f"row {i}") for i in range(1, 21)] + [(1, 16384, "far")]
+    out = document_processor._extract_excel(_workbook(tmp_path, cells))
+    assert out["truncated"] is False
+    assert "row 20" in out["text"] and "row 1 | far" in out["text"]
     assert len(out["text"]) < 1000
 
+
+def test_content_far_to_the_right_is_not_lost(tmp_path):
+    out = document_processor._extract_excel(_workbook(tmp_path, [(1, 513, "only value")]))
+    assert out["truncated"] is False and "only value" in out["text"]
+
+
+def test_a_sheet_that_is_wide_on_every_row_stops_at_the_cell_limit(tmp_path):
+    cells = [(i, 16384, "x") for i in range(1, 201)]
+    out = document_processor._extract_excel(_workbook(tmp_path, cells))
+    assert out["truncated"] is True and len(out["text"]) < 2000
