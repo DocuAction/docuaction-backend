@@ -445,11 +445,11 @@ async def _received_metadata(db, case_id) -> Dict[str, Any]:
     return {}
 
 
-async def _received_by_case(db) -> Dict[str, Dict[str, Any]]:
-    """`_received_metadata` for every request, from one read."""
+async def _audit_by_case(db, action: str) -> Dict[str, Dict[str, Any]]:
+    """The first `action` audit entry of every request, from one read."""
     rows = (await db.execute(
         select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == ACT_RECEIVED))).scalars().all()
+        .where(reg.TefcaRegAuditLog.action == action))).scalars().all()
     out: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         metadata = row.metadata_ or {}
@@ -771,11 +771,13 @@ async def get_request(db, case_id) -> Dict[str, Any]:
     case = await _case_or_refuse(db, case_id)
     record = await _review_for(db, case.case_id)
     received = await _received_metadata(db, case.case_id)
-    return await _request_item(db, case, record, received)
+    return await _request_item(db, case, record, received,
+                               await _withdrawn_at(db, case.case_id))
 
 
-async def _request_item(db, case, record, received) -> Dict[str, Any]:
+async def _request_item(db, case, record, received, withdrawn_at) -> Dict[str, Any]:
     """`get_request` for rows already in hand."""
+    from app.tefca_registry import case_assignment as assignment
     from app.tefca_registry.qa_gate import _events, is_reportable
 
     payload = (record.verification_results or {}) if record is not None else received
@@ -803,8 +805,11 @@ async def _request_item(db, case, record, received) -> Dict[str, Any]:
         "assigned_to_user_id": (str(record.assigned_to_user_id)
                                 if record is not None and record.assigned_to_user_id
                                 else None),
-        "state": await request_state(db, case.case_id),
-        "withdrawn_at": await _withdrawn_at(db, case.case_id),
+        # `request_state`, without finding the review case again.
+        "state": (WITHDRAWN if withdrawn_at is not None
+                  else NEEDS_TARGET_RESOLUTION if record is None
+                  else await assignment.case_state(db, record.review_id)),
+        "withdrawn_at": withdrawn_at,
         "deadline": (case.deadline_date.isoformat() if case.deadline_date else None),
         "deadline_at_receipt": payload.get("deadline_at_receipt"),
         "severity": case.severity.value if case.severity else None,
@@ -997,7 +1002,8 @@ async def open_requests(db, *, limit: int = 100,
     if not cases:
         return out
     reviews = await _reviews_by_case(db, [c.case_id for c in cases])
-    arrivals = await _received_by_case(db)
+    arrivals = await _audit_by_case(db, ACT_RECEIVED)
+    withdrawals = await _audit_by_case(db, ACT_WITHDRAWN)
     for case in cases:
         record = reviews.get(str(case.case_id))
         received = arrivals.get(str(case.case_id), {})
@@ -1006,7 +1012,9 @@ async def open_requests(db, *, limit: int = 100,
             # alone rather than reinterpreted through a workflow it never
             # entered.
             continue
-        item = await _request_item(db, case, record, received)
+        item = await _request_item(
+            db, case, record, received,
+            withdrawals.get(str(case.case_id), {}).get("withdrawn_at"))
         if item["state"] == WITHDRAWN and not include_withdrawn:
             continue
         out.append(item)

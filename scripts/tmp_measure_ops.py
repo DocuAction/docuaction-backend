@@ -19,12 +19,12 @@ SEED = [
  "INSERT INTO tefca_entity_relationships (id,parent_entity_id,child_entity_id,relationship_type,effective_date) SELECT gen_random_uuid(),p.id,c.id,'managed_by_qhin',current_date FROM e c JOIN e p ON p.g=1+(c.g%11) WHERE c.g>11",
  "INSERT INTO tefca_verifications (id,entity_id,source,verification_status) SELECT gen_random_uuid(),id,s, CASE WHEN s='sam' THEN 'unavailable' ELSE 'verified' END FROM e, unnest(array['nppes','pecos','leie','sam']) s",
  """INSERT INTO review_records (id,review_id,entity_id,source_record_id,created_at,verification_results)
-    SELECT gen_random_uuid(),'REV-M-'||g, e.id, gen_random_uuid(), now(),
-      jsonb_build_object('queue_source', CASE WHEN g%3=0 THEN 'RCE_DQ_HUMAN_REQUIRED' ELSE 'RCE_SAMPLE_REVIEW' END,
-        'sample_id','s'||(g%11), 'dimensions',
+    SELECT gen_random_uuid(),'REV-M-'||k, e.id, gen_random_uuid(), now(),
+      jsonb_build_object('queue_source', CASE WHEN k%3=0 THEN 'RCE_DQ_HUMAN_REQUIRED' ELSE 'RCE_SAMPLE_REVIEW' END,
+        'sample_id','s'||(k%11), 'dimensions',
         (SELECT jsonb_agg(jsonb_build_object('source','S'||i,'ref',md5(random()::text)||md5(random()::text),
-            'detail',repeat('checked against the source record; ',18))) FROM generate_series(1,34) i WHERE g>0))
-    FROM generate_series(1,35700) g JOIN e ON e.g=1+(g%24563)""",
+            'detail',repeat('checked against the source record; ',18))) FROM generate_series(1,34) i WHERE k>0))
+    FROM generate_series(1,35700) k JOIN e ON e.g=1+(k%24563)""",
  "UPDATE review_records SET verification_results = verification_results || jsonb_build_object('priority_case_id', gen_random_uuid()::text) WHERE review_id IN ('REV-M-1','REV-M-2','REV-M-3','REV-M-4','REV-M-5')",
  """INSERT INTO tefca_priority_cases (case_id,cor_reference,assigned_by,assigned_date,issue_description)
     SELECT (verification_results->>'priority_case_id')::uuid,'SYN','cor@synthetic.test',now(),'synthetic' FROM review_records WHERE verification_results ? 'priority_case_id'""",

@@ -138,6 +138,10 @@ async def _requests(db, count):
 async def test_the_batched_priority_list_equals_one_lookup_per_request(rolled_back_db):
     db = rolled_back_db
     cases = await _requests(db, 6)
+    for case in cases[:2]:      # one withdrawn with a case, one received only
+        reg_audit.record(db, pr.ACT_WITHDRAWN, metadata={
+            "priority_case_id": str(case.case_id), "withdrawn_at": "2026-12-01T00:00:00"})
+    await db.flush()
     mine = {str(c.case_id) for c in cases}
 
     reads = []
