@@ -569,7 +569,7 @@ def test_failure_before_the_first_commit_returns_to_the_start(fixture_db, old_tr
     _migrate(fixture_db, ok=False)
     with su.connect() as c:
         assert _version(c) == [START]
-    assert "resume is only possible from" in _resume(fixture_db, START, ok=False)
+    assert "--managed-resume needs --expected-current" in _resume(fixture_db, START, ok=False)
     assert "FINALIZE requires the database at head" in _finalize(fixture_db, ok=False)
     assert "ABORT COMPLETE" in _abort(fixture_db)
 
@@ -610,7 +610,7 @@ def test_only_one_writing_step_at_a_time(fixture_db, old_tree):
     try:
         assert holder.execute(text("select pg_try_advisory_lock(hashtext('docuaction.managed_migration'))")).scalar()
         for refused in (_migrate(fixture_db, ok=False), _abort(fixture_db, ok=False),
-                        _finalize(fixture_db, ok=False), _resume(fixture_db, HEAD, ok=False)):
+                        _finalize(fixture_db, ok=False), _resume(fixture_db, "20261008_record_check_results", ok=False)):
             assert "holds the lock" in refused, refused[-800:]
         with su.connect() as c:
             assert _version(c) == [START]
