@@ -5,7 +5,7 @@ import re
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 #: A name that must never be a destination of a rehearsal, whatever else is allowed.
-FORBIDDEN_HOST = re.compile(r"docuaction|azurewebsites|\.azure\.com|\.azure-api\.|windows\.net", re.I)
+FORBIDDEN_HOST = re.compile(r"docuaction[\w-]*\.|azurewebsites|\.azure\.com|\.azure-api\.|windows\.net", re.I)
 
 #: Imported automatically by the application process (it is first on PYTHONPATH): nothing but loopback is
 #: reachable, and every other attempt is written down.

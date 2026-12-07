@@ -182,7 +182,7 @@ def _isolation():
 
 def test_rehearsal_application_cannot_be_pointed_at_a_deployed_system(tmp_path):
     iso = _isolation()
-    env = iso.application_env("postgresql://app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
+    env = iso.application_env("postgresql://docuaction_app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
     assert env["QA_BASE_URL"] == env["API_PUBLIC_URL"] == "http://127.0.0.1:8765"
     for bad in ("https://api-prod.docuaction.io", "postgresql://a:b@x.postgres.database.azure.com/postgres",
                 "https://example.org"):
@@ -192,7 +192,7 @@ def test_rehearsal_application_cannot_be_pointed_at_a_deployed_system(tmp_path):
 
 def test_rehearsal_guard_refuses_and_records_outbound_connections(tmp_path):
     iso = _isolation()
-    env = iso.application_env("postgresql://app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
+    env = iso.application_env("postgresql://docuaction_app:x@127.0.0.1:5432/r", str(tmp_path), str(tmp_path / "guard"), 8765)
     probe = ("import socket\n"
              "for host in ('example.org', 'api-prod.docuaction.io'):\n"
              "    try:\n"
