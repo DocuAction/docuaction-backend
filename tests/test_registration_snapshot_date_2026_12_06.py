@@ -74,7 +74,7 @@ class _Db:
         self.intake, self.added, self.commits, self.rollbacks = intake, [], 0, 0
         self.fail_commit = fail_commit
 
-    async def get(self, model, key):
+    async def get(self, model, key, **_options):
         return self.intake
 
     def add(self, obj):
@@ -299,7 +299,7 @@ class _Session:
     def __init__(self, intake, records):
         self.intake, self.records, self.issue_rows, self.added = intake, records, [], []
 
-    async def get(self, model, key):
+    async def get(self, model, key, **_options):
         return self.intake
 
     def add(self, obj):

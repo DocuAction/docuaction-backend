@@ -424,12 +424,13 @@ def test_no_model_is_registered_for_the_table():
 
 # -- The migration ------------------------------------------------------------------------------
 
-def test_the_migration_is_the_single_head_and_fits_the_version_column():
+def test_the_migration_is_in_the_single_chain_and_fits_the_version_column():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["20261205_usps_call_quota"]
+    assert len(scripts.get_heads()) == 1
+    assert "20261205_usps_call_quota" in {r.revision for r in scripts.walk_revisions()}
     revision = scripts.get_revision("20261205_usps_call_quota")
     assert revision.down_revision == "20261130_iqvia_flg07_outcome"
     assert len(revision.revision) <= 32

@@ -263,7 +263,10 @@ async def _apply_registration_snapshot(db, carrier: Dict[str, Any], *, job_id, i
     from app.tefca_registry.rce import snapshot_date as sd
 
     try:
-        intake = await db.get(m.RceSourceIntake, intake_id)
+        # Locked and reloaded: an operator recording a date through the route at
+        # the same moment either finishes first (and this skips) or waits for
+        # this commit (and its audit row then names this value as previous).
+        intake = await sd.lock_intake(db, intake_id)
         if intake is None:
             return {"applied": False, "reason": "intake_not_found"}
         if (intake.source_metadata or {}).get(sd.SNAPSHOT_DATE_KEY):

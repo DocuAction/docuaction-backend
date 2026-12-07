@@ -3423,6 +3423,9 @@ async def delivery_snapshot_date_route(
     except ValueError:
         raise HTTPException(422, f"snapshot_date {snapshot_date!r} is not an ISO date (YYYY-MM-DD)")
     intake = await _intake_or_404(db, intake_id)
+    # Lock and reload before reading the current value: serializes with the
+    # delivery worker's registration-time write (see snapshot_date.lock_intake).
+    intake = await sd.lock_intake(db, intake.id)
     try:
         result = sd.record_snapshot_date(db, intake, snapshot_date=value, basis=basis, user=user,
                                          ip_address=request.client.host if request.client else None)
