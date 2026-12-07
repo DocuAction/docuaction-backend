@@ -62,6 +62,10 @@ async def _as_runtime(db):
     # Model DEV's baseline read access inside this rolled-back transaction, as the
     # other runtime-privilege suites do; only the UPDATE path is under test.
     await db.execute(text(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{APP_ROLE}"'))
+    # The audit row the writer adds: the runtime role's INSERT on the registry audit
+    # log comes from the environment baseline, not from this chain (none of its
+    # migrations grants it), so it is modelled here the same way.
+    await db.execute(text(f'GRANT INSERT ON tefca_reg_audit_log TO "{APP_ROLE}"'))
     await db.execute(text(f'SET ROLE "{APP_ROLE}"'))
 
 
