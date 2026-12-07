@@ -69,7 +69,7 @@ def test_a_job_with_no_readable_text_is_failed_not_completed(monkeypatch):
 def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
     walked = []
 
-    def rows(values_only=True):
+    def rows(values_only=True, max_col=None):
         yield ("first", None)
         for n in range(1_000_000):
             walked.append(n)
@@ -80,7 +80,7 @@ def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
         sheetnames = ["s"]
 
         def __getitem__(self, name):
-            return types.SimpleNamespace(iter_rows=rows)
+            return types.SimpleNamespace(iter_rows=rows, max_column=2)
 
         def close(self):
             pass
@@ -93,3 +93,23 @@ def test_blank_rows_are_skipped_but_the_walk_is_bounded(monkeypatch):
     assert result["truncated"] is True and "far below" not in result["text"]
     assert result["text"].splitlines() == ["--- Sheet: s ---", "first | ", "... (truncated)"]
     assert len(walked) <= document_processor.EXCEL_MAX_ROWS_SCANNED_PER_SHEET
+
+
+def test_a_stray_cell_in_the_last_column_does_not_pad_every_row(tmp_path):
+    from openpyxl import Workbook
+
+    from app.services.document_processor import _extract_excel
+
+    wb = Workbook()
+    ws = wb.active
+    for i in range(1, 21):
+        ws.cell(row=i, column=1, value=f"row {i}")
+    ws.cell(row=1, column=16384, value="far")
+    path = tmp_path / "wide.xlsx"
+    wb.save(path)
+
+    out = _extract_excel(str(path))
+    assert out["truncated"] is True
+    assert "row 20" in out["text"]
+    assert len(out["text"]) < 1000
+
