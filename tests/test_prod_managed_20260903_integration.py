@@ -13,6 +13,7 @@ A shallow checkout cannot build the fixture and fails (it does not skip).
 import datetime
 import io
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -839,4 +840,133 @@ def test_finalize_refuses_replica_only_guards_and_column_insert_grants(fixture_d
         assert needle in out, out[-900:]
         with su.begin() as c:
             c.execute(text(repair))
+    _finalize(fixture_db)
+
+
+def _forge(su, **changes):
+    """A rewritten record with a matching digest, which anyone able to write the comment can produce."""
+    record = dict(_record(su), **changes)
+    body = {k: v for k, v in record.items() if k != "digest"}
+    record["digest"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    _set_comment(su, json.dumps(record, sort_keys=True))
+
+
+def test_abort_is_blocked_while_the_chain_writes_even_if_the_step_lock_is_lost(fixture_db, old_tree):
+    from sqlalchemy import text
+    su = _ready(fixture_db, old_tree)
+    holder = _eng(fixture_db).connect()
+    holder.execute(text("select version_num from alembic_version for update"))   # stops the first version update
+    env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, MIGRATION_ID), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*",
+               CONV_ADMIN_ROLE=LEGACY_OWNER, DB_MIGRATION_LOCK_TIMEOUT="5min")
+    migration = subprocess.Popen([sys.executable, PROFILE, "--managed-migrate", "--i-understand-migration-writes"],
+                                 cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(600):
+            time.sleep(0.2)
+            if _sql(su, "select count(*) from pg_stat_activity where datname = current_database() "
+                        "and wait_event_type = 'Lock' and query ilike 'UPDATE alembic_version%'")[0][0]:
+                break
+            assert migration.poll() is None, migration.stdout.read()[-2000:]
+        else:
+            raise AssertionError("the chain never reached its first version update")
+        killed = _sql(su, "select pg_terminate_backend(a.pid) from pg_stat_activity a join pg_locks l on l.pid = a.pid "
+                          "where l.locktype = 'advisory' and a.datname = current_database() and a.state = 'idle' "
+                          "and a.query ilike '%pg_try_advisory_lock%'")
+        assert [tuple(r) for r in killed] == [(True,)], killed
+        before = _state_of_world(su)
+        for out in (_abort(fixture_db, ok=False), _finalize(fixture_db, ok=False)):
+            assert "still writing to this database" in out, out[-800:]
+        assert _state_of_world(su) == before
+    finally:
+        holder.rollback()
+        holder.close()
+        output = migration.communicate(timeout=300)[0]
+    assert migration.returncode != 0 and "lock session was lost" in output, output[-2000:]
+    _finalize(fixture_db)
+
+
+def test_a_forged_record_cannot_make_abort_leave_the_window_open(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    grants_before = _grants_to_owner_role(su)
+    _prepare(fixture_db)
+    genuine = _record(su)
+    _forge(su, added=[], ownership=[dict(e, changed=False) for e in genuine["ownership"]])
+    assert "not an intact PREPARE" in _abort(fixture_db, ok=False)
+    _forge(su, **dict(genuine, added=[]))
+    out = _abort(fixture_db)
+    assert "Still held by docuaction_owner" in out, out[-900:]
+    owners = dict(_sql(su, "select relname, relowner::regrole::text from pg_class where relkind = 'r' "
+                           "and relnamespace = 'public'::regnamespace"))
+    assert {owners[t] for t in CHAIN_ALTERS} == {"docuaction_app"}
+    # what the model never has outside the window is gone; only a grant it may have had beforehand can stay
+    assert {row[0] for row in set(_grants_to_owner_role(su)) - set(grants_before)} <= {"audit_logs", "schema"}
+
+
+def test_prepare_repeat_refuses_an_expired_restore_point(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _forge(su, restore_point="2026-01-01T00:00:00Z")
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "older than 24 hours" in out, out[-800:]
+    assert _state_of_world(su) == before
+
+
+def test_rights_reached_through_another_role_are_refused(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    helper = "rehearsal_helper_" + uuid.uuid4().hex[:8]
+    _sql(su, f"create role {helper} nologin")
+    try:
+        _sql(su, f"grant insert (version_num) on alembic_version to {helper}")
+        _sql(su, f"grant {helper} to docuaction_app")
+        out = _finalize(fixture_db, ok=False)
+        assert "is a member of" in out and helper in out, out[-900:]
+    finally:
+        _sql(su, f"revoke {helper} from docuaction_app")
+        _sql(su, f"revoke insert (version_num) on alembic_version from {helper}")
+        _sql(su, f"drop role {helper}")
+    _finalize(fixture_db)
+
+
+def test_a_guard_trigger_on_another_table_does_not_count(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    definition = _sql(su, "select pg_get_triggerdef(oid) from pg_trigger where tgname = 'trg_review_event_sod'")[0][0]
+    _sql(su, "drop trigger trg_review_event_sod on review_decision_events")
+    _sql(su, "create table public.test_decoy (id int)")
+    _sql(su, "alter table public.test_decoy owner to docuaction_app")
+    _sql(su, "create function public.test_noop() returns trigger language plpgsql as $$ begin return new; end $$")
+    _sql(su, "create trigger trg_review_event_sod before insert on public.test_decoy "
+             "for each row execute function public.test_noop()")
+    out = _finalize(fixture_db, ok=False)
+    assert "trg_review_event_sod on review_decision_events" in out, out[-900:]
+    _sql(su, "drop table public.test_decoy")
+    _sql(su, "drop function public.test_noop()")
+    _sql(su, definition)
+    _finalize(fixture_db)
+
+
+def test_a_later_revision_in_the_repository_is_never_run(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    _prepare(fixture_db)
+    later = os.path.join(REPO, "alembic", "versions", "zz_test_later_revision.py")
+    with open(later, "w", encoding="utf-8") as revision:
+        revision.write('from alembic import op\n'
+                       'revision = "zz_test_later"\ndown_revision = "20261205_usps_call_quota"\n'
+                       'branch_labels = depends_on = None\n\n\n'
+                       'def upgrade():\n    op.execute("create table public.test_must_not_exist (id int)")\n\n\n'
+                       'def downgrade():\n    pass\n')
+    try:
+        before = _state_of_world(su)
+        for out in (_migrate(fixture_db, ok=False), _finalize(fixture_db, ok=False)):
+            assert "runs only to 20261205_usps_call_quota" in out, out[-900:]
+        assert _state_of_world(su) == before
+    finally:
+        os.remove(later)
+    _migrate(fixture_db)
     _finalize(fixture_db)

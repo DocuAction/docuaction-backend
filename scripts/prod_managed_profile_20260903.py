@@ -72,6 +72,7 @@ import prod_legacy_convergence as conv  # noqa: E402
 OWNER_ROLE = conv.OWNER_ROLE
 APP_ROLE = conv.APP_ROLE
 START_REVISION = "20260903_delivery_grants"
+TARGET_REVISION = "20261205_usps_call_quota"
 
 #: Application-owned tables a pending revision ALTERs, declares a foreign key to
 #: with a backfill, or updates. Owned by docuaction_owner only between PREPARE
@@ -122,14 +123,26 @@ HEAD_COLUMN_UPDATES = {
     "source_snapshot": frozenset({"metadata", "record_count"}),
 }
 REQUIRED_INDEXES = ("ix_iqvia_affil_snapshot_org_npi", "ix_iqvia_affil_snapshot_org_ccn", "ix_iqvia_hcp_snapshot_npi")
-REQUIRED_TRIGGERS = (
-    "trg_area1_intake_mutation", "trg_area1_record_delete", "trg_area1_record_mutation",
-    "trg_review_event_sod", "trg_review_event_append_only_rows", "trg_review_event_append_only_trunc",
-    "trg_iqvia_assess_append_only", "trg_iqvia_adv_outcome_append_only", "trg_iqvia_flg07_append_only",
-    "trg_rce_preflight_run_guard", "trg_rce_record_comments_append_only", "trg_rce_record_comments_guard",
-    "trg_rce_record_sam_screening_append_only", "trg_rce_record_sam_screening_guard",
-    "trg_rce_npi_research_append_only", "trg_rce_npi_research_guard", "trg_source_snapshot_guard",
-)
+#: trigger -> the table it must be on. A trigger of the same name anywhere else does not count.
+REQUIRED_TRIGGERS = {
+    "trg_area1_intake_mutation": "rce_source_intakes",
+    "trg_area1_record_delete": "rce_source_records",
+    "trg_area1_record_mutation": "rce_source_records",
+    "trg_review_event_sod": "review_decision_events",
+    "trg_review_event_append_only_rows": "review_decision_events",
+    "trg_review_event_append_only_trunc": "review_decision_events",
+    "trg_iqvia_assess_append_only": "iqvia_advisory_assessment",
+    "trg_iqvia_adv_outcome_append_only": "iqvia_advisory_comparison_outcome",
+    "trg_iqvia_flg07_append_only": "iqvia_flg07_record_outcome",
+    "trg_rce_preflight_run_guard": "rce_preflight_run",
+    "trg_rce_record_comments_append_only": "rce_record_comments",
+    "trg_rce_record_comments_guard": "rce_record_comments",
+    "trg_rce_record_sam_screening_append_only": "rce_record_sam_screenings",
+    "trg_rce_record_sam_screening_guard": "rce_record_sam_screenings",
+    "trg_rce_npi_research_append_only": "rce_supplemental_npi_research",
+    "trg_rce_npi_research_guard": "rce_supplemental_npi_research",
+    "trg_source_snapshot_guard": "source_snapshot",
+}
 SOD_FUNCTION = "review_event_enforce_sod"
 #: Bounds every lock wait of the chain, so it fails instead of queueing behind the application. This also
 #: bounds the waits of a concurrent index build for older transactions; such a failure is resumable.
@@ -143,6 +156,10 @@ STATES = ("PREPARED", "MIGRATING", "STOPPED", "VERIFICATION_FAILED", "MIGRATED",
 #: would still read the start revision and take ownership back underneath the migration.
 LOCK_KEY = "docuaction.managed_migration"
 _TRY_LOCK = text("select pg_try_advisory_lock(hashtext(:key))")
+#: Held on the session that writes, so it cannot be lost while the write goes on: by alembic/env.py on the
+#: connection that runs the chain, and for one transaction by every other step that writes.
+CHAIN_KEY = "docuaction.managed_chain"
+_TRY_CHAIN_XACT = text("select pg_try_advisory_xact_lock(hashtext(:key))")
 _LOCK_HELD = text("select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid() and granted")
 
 assert not set(CHAIN_ALTERS) & conv.AREA1_OWNER_TABLES, "Area-1 tables are never re-owned or re-granted here"
@@ -201,6 +218,9 @@ _TEMPORARY_GRANTS = {
         text("GRANT INSERT ON public.tefca_reg_audit_log TO docuaction_owner"),
         text("REVOKE INSERT ON public.tefca_reg_audit_log FROM docuaction_owner")),
 }
+#: The recorded model never gives the owner role these outside the migration window.
+NEVER_BEFORE_PREPARE = ("references:tefca_entity_versions", "references:tefca_entity_relationships",
+                        "insert:tefca_reg_audit_log")
 _SCHEMA_GRANT_HELD = text(
     "select exists(select 1 from pg_namespace n cross join lateral aclexplode(n.nspacl) a "
     "where n.nspname = :o and a.grantee = to_regrole('docuaction_owner') and a.privilege_type = :p)")
@@ -247,6 +267,21 @@ def step_lock(sync_url):
         engine.dispose()
 
 
+def _hold_for_write(conn):
+    if not conn.execute(_TRY_CHAIN_XACT, {"key": CHAIN_KEY}).scalar():
+        _refuse("the chain or another step is still writing to this database; nothing was done.")
+
+
+def _pinned_target(script=None):
+    """The one revision this profile was rehearsed to. A repository whose head is anything else is refused, so a
+    later revision cannot ride along on a run that never rehearsed it."""
+    heads = list((script or _script_directory()).get_heads())
+    if heads != [TARGET_REVISION]:
+        _refuse(f"repository heads are {heads}; this profile runs only to {TARGET_REVISION}. Use the rehearsed "
+                "release, or review and rehearse the newer revision first.")
+    return TARGET_REVISION
+
+
 def _script_directory():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
@@ -290,14 +325,15 @@ def _app_column_updates(conn, table):
 
 
 def _stray_column_grants(conn):
-    """Column-only INSERT or REFERENCES grants to the application (or PUBLIC) on protected tables. A table-level
-    privilege check does not report them, and no step of this profile creates or removes one."""
+    """Column-level INSERT or REFERENCES the application can effectively use on protected tables, however it was
+    granted (itself, PUBLIC, another role). A table-level check does not report these, and no step creates one."""
     return [f"{t}.{c} {p}" for t, c, p in conn.execute(text(
-        "select c.relname, a.attname, x.privilege_type from pg_class c "
+        "select c.relname, a.attname, p.name from pg_class c "
         "join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped "
-        "cross join lateral aclexplode(a.attacl) x "
-        "where c.relnamespace='public'::regnamespace and c.relname = any(:t) "
-        "and x.grantee in (0, to_regrole(:r)) and x.privilege_type in ('INSERT','REFERENCES') order by 1, 2, 3"),
+        "cross join (values ('INSERT'), ('REFERENCES')) as p(name) "
+        "where c.relnamespace='public'::regnamespace and c.relkind = 'r' and c.relname = any(:t) "
+        "and has_column_privilege(:r, c.oid, a.attnum, p.name) and not has_table_privilege(:r, c.oid, p.name) "
+        "order by 1, 2, 3"),
         {"r": APP_ROLE, "t": sorted(PROTECTED_TABLES)}).all()]
 
 
@@ -329,7 +365,7 @@ def _intact(record, database):
             and set(record["added"]) <= set(_TEMPORARY_GRANTS)
             and sorted(e["object"] for e in ownership) == sorted(CHAIN_ALTERS)
             and all(e["type"] == "table" and e["original_owner"] == APP_ROLE
-                    and e["temporary_owner"] == OWNER_ROLE and isinstance(e["changed"], bool) for e in ownership))
+                    and e["temporary_owner"] == OWNER_ROLE and e["changed"] is True for e in ownership))
 
 
 def read_record(conn):
@@ -364,7 +400,10 @@ def _set_state(engine, state, become_role=None, required=False, **extra):
                 conv._become(conn, become_role)
             else:
                 conn.execute(_AS_OWNER_ROLE)
+            _hold_for_write(conn)
             record = read_record(conn)
+            if record is None or record["state"] == "ABORTED":
+                _refuse(f"the PREPARE record is gone or aborted; {state} is not written over it.")
             record.update(state=state, **extra)
             _write_record(conn, record)
     except (sa.exc.SQLAlchemyError, SystemExit) as error:
@@ -398,6 +437,10 @@ def _check_roles(conn):
     if conn.execute(text("select pg_has_role(:a,:o,'MEMBER') or pg_has_role(:o,:a,'MEMBER')"),
                     {"a": APP_ROLE, "o": OWNER_ROLE}).scalar():
         _refuse(f"prohibited cross-membership between {APP_ROLE} and {OWNER_ROLE}.")
+    member_of = conn.execute(text("select roleid::regrole::text from pg_auth_members "
+                                  "where member = to_regrole(:a) order by 1"), {"a": APP_ROLE}).scalars().all()
+    if member_of:      # rights reached through another role are outside every check below
+        _refuse(f"{APP_ROLE} is a member of {member_of}; the recorded model gives it no role.")
 
 
 def _check_ownership_and_defaults(conn):
@@ -448,9 +491,7 @@ def resume_gate(conn, expected_current):
     if rows != [expected_current]:
         _refuse(f"alembic_version={rows} but --expected-current is {expected_current!r}.")
     script = _script_directory()
-    heads = script.get_heads()
-    if len(heads) != 1:
-        _refuse(f"repository has {len(heads)} heads: {heads}")
+    heads = [_pinned_target(script)]
     lineage = [r.revision for r in script.iterate_revisions(heads[0], None)]
     pending = list(reversed(lineage[:lineage.index(expected_current)]))
     _check_roles(conn)
@@ -473,9 +514,7 @@ def gate(conn, after_prepare=False):
     if len(rows) != 1:
         _refuse(f"alembic_version holds {len(rows)} rows; expected exactly one.")
     script = _script_directory()
-    heads = script.get_heads()
-    if len(heads) != 1:
-        _refuse(f"repository has {len(heads)} heads: {heads}")
+    heads = [_pinned_target(script)]
     lineage = [r.revision for r in script.iterate_revisions(heads[0], None)]
     current = rows[0]
     if current == heads[0]:
@@ -561,15 +600,28 @@ def _grant_held(conn, key):
     return conn.execute(statement, {"o": name, "p": privilege}).scalar()
 
 
+def _grants_to_remove(conn, recorded):
+    """What the record says PREPARE added, plus every grant the model never has outside the window that is
+    actually held, whatever the record says."""
+    return sorted(set(recorded) | {k for k in NEVER_BEFORE_PREPARE if _grant_held(conn, k)})
+
+
 def prepare(engine, restore_point, become_role=None):
     restore_point = parse_restore_point(restore_point)
     with engine.begin() as conn:
         conv._become(conn, become_role)
         conn.execute(_OWNER_LOCK_TIMEOUT)
+        _hold_for_write(conn)
         state = gate(conn)
         earlier = read_record(conn)
         active = earlier if earlier and earlier["state"] != "ABORTED" else None
+        if active is not None:
+            parse_restore_point(active["restore_point"])    # the recorded one is kept, so it must still be usable
         if active is None:
+            standing = [k for k in NEVER_BEFORE_PREPARE if _grant_held(conn, k)]
+            if standing:
+                _refuse(f"{OWNER_ROLE} already holds {standing}, which PREPARE adds and FINALIZE or ABORT remove. "
+                        "A DBA must account for it and revoke it first.")
             moved = sorted(set(CHAIN_ALTERS) - set(state["to_reown"]))
             if moved:
                 _refuse(f"{moved} already owned by {OWNER_ROLE} but there is no active PREPARE record. The record "
@@ -604,6 +656,7 @@ def abort_prepare(engine, become_role=None):
     with engine.begin() as conn:
         conv._become(conn, become_role)
         conn.execute(_OWNER_LOCK_TIMEOUT)
+        _hold_for_write(conn)
         rows = _versions(conn)
         if rows != [START_REVISION]:
             _refuse(f"ABORT only while the database is still at {START_REVISION}; it is at {rows}. A revision has "
@@ -615,27 +668,38 @@ def abort_prepare(engine, become_role=None):
             if moved:
                 _refuse(f"{moved} owned by {OWNER_ROLE} but there is no active PREPARE record; ownership is not "
                         "guessed. Recover the record, or return ownership by hand.")
+            standing = [k for k in NEVER_BEFORE_PREPARE if _grant_held(conn, k)]
+            if standing:
+                _refuse(f"{OWNER_ROLE} holds {standing} but there is no active PREPARE record.")
             print("ABORT: nothing is prepared; nothing changed.")
             return
-        changed = [e for e in record["ownership"] if e["changed"]]
-        drift = sorted(e["object"] for e in changed if owners.get(e["object"]) != e["temporary_owner"])
+        # decided from the database as it is now; the record only adds to what is removed
+        drift = sorted(t for t in CHAIN_ALTERS if owners.get(t) != OWNER_ROLE)
         if drift:
             _refuse(f"owner of {drift} is not what PREPARE left; nothing was changed.")
-        for entry in changed:
-            conn.execute(_TO_APP[entry["object"]])
-        for key in record["added"]:
+        for table in CHAIN_ALTERS:
+            conn.execute(_TO_APP[table])
+        revoked = _grants_to_remove(conn, record["added"])
+        for key in revoked:
             conn.execute(_TEMPORARY_GRANTS[key][4])
+        owners = _owners(conn)
+        left = ([t for t in CHAIN_ALTERS if owners.get(t) != APP_ROLE]
+                + [k for k in revoked if _grant_held(conn, k)])
+        if left:
+            _refuse(f"ABORT could not restore {left}; nothing was changed.")
         if _versions(conn) != [START_REVISION]:
             _refuse("a revision was committed while ABORT was running; nothing was changed.")
         record.update(state="ABORTED")
         _write_record(conn, record)
-        print(f"ABORT applied: returned to {APP_ROLE}={[e['object'] for e in changed]}; revoked={record['added']}.")
+        kept = [k for k in _TEMPORARY_GRANTS if _grant_held(conn, k)]
+        print(f"ABORT applied: returned to {APP_ROLE}={list(CHAIN_ALTERS)}; revoked={revoked}.")
+        print(f"Still held by {OWNER_ROLE} and not recorded as added by PREPARE (confirm they existed before): {kept}")
 
 
 def verify_chain_result(conn):
     """Head reached and the chain itself created everything. Read-only; nothing is repaired here."""
     current = _versions(conn)
-    heads = list(_script_directory().get_heads())
+    heads = [_pinned_target()]
     problems = []
     if current != heads:
         problems.append(f"version {current} != single head {heads}")
@@ -655,8 +719,10 @@ def verify_chain_result(conn):
                                                  "and relnamespace='public'::regnamespace")),
             ("indexes", REQUIRED_INDEXES, text("select relname from pg_class where relkind='i' "
                                                "and relnamespace='public'::regnamespace")),
-            ("enabled triggers", REQUIRED_TRIGGERS, text("select tgname from pg_trigger where not tgisinternal "
-                                                          "and tgenabled in ('O','A')"))):   # fires for normal sessions
+            ("enabled triggers", [f"{n} on {t}" for n, t in REQUIRED_TRIGGERS.items()], text(
+                "select g.tgname || ' on ' || c.relname from pg_trigger g join pg_class c on c.oid = g.tgrelid "
+                "where c.relnamespace='public'::regnamespace and not g.tgisinternal "
+                "and g.tgenabled in ('O','A')"))):   # fires for normal sessions
         absent = sorted(set(wanted) - set(conn.execute(statement).scalars()))
         if absent:
             problems.append(f"{kind} missing: {absent}")
@@ -677,6 +743,8 @@ def managed_migrate(sync_url, admin_role, resume_from=None):
     os.environ.setdefault("DB_MIGRATION_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT)
     os.environ["DB_MIGRATION_ROLE"] = OWNER_ROLE
     os.environ["DB_APP_ROLE"] = APP_ROLE
+    os.environ["DB_MIGRATION_ADVISORY_KEY"] = CHAIN_KEY
+    os.environ["DB_MIGRATION_OPERATION_ID"] = record["operation_id"]
     print(f"operation: {record['operation_id']}")
     print(f"recorded restore point: {record['restore_point']}")
     print(f"chain: {state['current']} -> {state['head']} ({len(state['pending'])} pending: {state['pending']})")
@@ -687,7 +755,7 @@ def managed_migrate(sync_url, admin_role, resume_from=None):
     _set_state(engine, "MIGRATING", required=True, stopped_at=None, failure=[])
     with conv._alembic_environment(sync_url):
         try:
-            command.upgrade(config, "head")
+            command.upgrade(config, TARGET_REVISION)
         except BaseException as error:
             with engine.connect() as conn:
                 stopped = _versions(conn)
@@ -697,7 +765,7 @@ def managed_migrate(sync_url, admin_role, resume_from=None):
         try:
             with engine.connect() as conn:
                 verify_chain_result(conn)
-            command.upgrade(config, "head")
+            command.upgrade(config, TARGET_REVISION)
             with engine.connect() as conn:
                 verify_chain_result(conn)
         except BaseException as error:
@@ -772,8 +840,9 @@ def finalize(engine, become_role=None):
         with engine.begin() as conn:
             conv._become(conn, become_role)
             conn.execute(_OWNER_LOCK_TIMEOUT)
+            _hold_for_write(conn)
             rows = _versions(conn)
-            heads = list(_script_directory().get_heads())
+            heads = [_pinned_target()]
             if rows != heads:
                 _refuse(f"FINALIZE requires the database at head {heads}; it is at {rows}. Ownership is left as it is "
                         "(abort at the start revision; otherwise resume or restore).")
@@ -782,9 +851,9 @@ def finalize(engine, become_role=None):
                 _refuse("FINALIZE needs the PREPARE record of this run; there is none. Nothing was changed.")
             verify_chain_result(conn)       # fresh, inside this transaction, before any change
             conv.finalize_ownership(_SameTransaction(conn))
-            for key in record["added"] if record["state"] != "FINALIZED" else ():
+            for key in _grants_to_remove(conn, record["added"] if record["state"] != "FINALIZED" else ()):
                 conn.execute(_TEMPORARY_GRANTS[key][4])
-            verify_runtime_privileges(conn, record["added"])
+            verify_runtime_privileges(conn, sorted(set(record["added"]) | set(NEVER_BEFORE_PREPARE)))
             record.update(state="FINALIZED", failure=[], stopped_at=None)
             _write_record(conn, record)
     except SystemExit as failure:
