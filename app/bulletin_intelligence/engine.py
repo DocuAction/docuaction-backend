@@ -347,7 +347,11 @@ _agencies:  Dict[str, AgencyConfig] = {}
 # in-progress while a recent timestamp is present. Auto-expires after the TTL so
 # a crashed cycle can never permanently block future runs.
 _running_cycles: Dict[str, float] = {}
+# The scheduler waits this out (scheduler.MAX_GUARD_WAITS * RETRY_BACKOFF_S);
+# raise those with it.
 CYCLE_LOCK_TTL = 180  # seconds (covers a typical 1-2 min cycle)
+# Whether the cycle holding the guard was asked to e-mail its briefing.
+_delivering_cycles: Dict[str, bool] = {}
 
 
 def _hash(url: str, title: str) -> str:
@@ -3831,9 +3835,11 @@ async def run_daily_cycle(
         return {
             "agency_id": agency_id,
             "status": "already_running",
+            "delivering": _delivering_cycles.get(agency_id, False),
             "message": "A collection cycle is already in progress for this agency. Please wait for it to finish.",
         }
     _running_cycles[agency_id] = now_ts
+    _delivering_cycles[agency_id] = auto_deliver
     # Released in `finally`. It used to be released only on the success path, so
     # a cycle that raised left the guard set for CYCLE_LOCK_TTL; the scheduler's
     # retry 90 s later was then answered "already_running", which it reads as
@@ -3842,7 +3848,11 @@ async def run_daily_cycle(
         return await _run_daily_cycle(agency, agency_id, auto_deliver, lookback_hours,
                                       now_ts, scheduled_slot, send_if_claim_unavailable)
     finally:
-        _running_cycles.pop(agency_id, None)
+        # Only the current holder releases: a cycle that outlived the TTL must
+        # not clear the guard of the one that started after it.
+        if _running_cycles.get(agency_id) == now_ts:
+            _running_cycles.pop(agency_id, None)
+            _delivering_cycles.pop(agency_id, None)
 
 
 async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_hours: int,
