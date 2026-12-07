@@ -22,6 +22,8 @@ logger = logging.getLogger("docuaction.document_processor")
 _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
 # Non-empty rows read from one sheet; the same bound as document_extractor.
 EXCEL_MAX_ROWS_PER_SHEET = 500
+# Blank rows are not counted above, so the walk itself needs its own bound.
+EXCEL_MAX_ROWS_SCANNED_PER_SHEET = 5000
 
 
 def _refused(error: DocumentExtractionError) -> dict:
@@ -138,10 +140,14 @@ def _extract_excel(file_path: str) -> dict:
                 ws = wb[sheet]
                 text_parts.append(f"--- Sheet: {sheet} ---")
                 rows = 0
-                for row in ws.iter_rows(values_only=True):
+                for scanned, row in enumerate(ws.iter_rows(values_only=True)):
+                    if scanned >= EXCEL_MAX_ROWS_SCANNED_PER_SHEET:
+                        text_parts.append("... (truncated)")
+                        truncated = True
+                        break
                     row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
-                    if not row_text.strip():
-                        continue
+                    if not any(cell is not None and str(cell).strip() for cell in row):
+                        continue            # separators alone are not content
                     if rows >= EXCEL_MAX_ROWS_PER_SHEET:
                         text_parts.append("... (truncated)")
                         truncated = True
