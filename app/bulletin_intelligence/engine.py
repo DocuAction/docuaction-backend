@@ -2348,21 +2348,37 @@ async def build_briefing_outputs(agency: AgencyConfig, articles: List[Article], 
     .docx from them (so summaries aren't generated twice). Returns
     (html, docx_bytes, sections). `sections` is what actually rendered, so the caller
     can report a story count that matches the document instead of the pre-render
-    candidate count; it is [] when the AGT render failed and the simple fallback was
-    used. docx_bytes is b'' if the Word render fails — HTML is always returned. Never
+    candidate count; it is [] when no story rendered, and None when the AGT render
+    failed and the simple fallback was used. docx_bytes is b'' if the Word render fails — HTML is always returned. Never
     raises: any failure falls back to a simple HTML so the cycle can't crash."""
     try:
         sections = await _prepare_briefing_sections(agency, articles)
         html = _render_agt_html(agency, briefing_date, sections)
     except Exception as e:
         logger.error(f"AGT briefing build failed; using simple HTML: {e}")
-        return _simple_html(agency, articles, briefing_date), b"", []
+        return _simple_html(agency, articles, briefing_date), b"", None
     try:
         docx_bytes = _render_agt_docx(agency, briefing_date, sections)
     except Exception as e:
         logger.warning(f"DOCX render failed: {e}")
         docx_bytes = b""
     return html, docx_bytes, sections
+
+
+def _visible_counts(sections, candidates) -> tuple:
+    """(story count, count by topic) of what the reader sees.
+
+    Empty sections are not emitted, so a render with no story at all is [] and
+    counts 0. None means the render failed: _simple_html then lists every
+    candidate, so the candidates are the visible set."""
+    if sections is None:
+        topics = [art.topic for art in candidates]
+    else:
+        topics = [story.get("_topic") or "other" for _name, stories in sections for story in stories]
+    counts: dict = {}
+    for topic in topics:
+        counts[topic] = counts.get(topic, 0) + 1
+    return len(topics), counts
 
 
 # ── Boolean section matching (the client's Appendix A spec) ────────────────────
@@ -4211,24 +4227,7 @@ async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_
     # document containing 41. Count the rendered stories instead. One rendered story =
     # one cluster primary; its RELATED links are additional coverage of that same
     # story, so they are deliberately not counted again here.
-    rendered = [s for _sec_name, _stories in sections for s in _stories]
-    # Test `sections`, not `rendered`: _collect_sections always returns all nine
-    # section tuples (empty headers included), so a truthy `sections` means the AGT
-    # render ran. Only the fallback returns []. A successful render with zero stories
-    # must therefore report 0, not fall back to the candidate count.
-    if sections:
-        article_count = len(rendered)
-        topic_counts = {}
-        for s in rendered:
-            _t = s.get("_topic") or "other"
-            topic_counts[_t] = topic_counts.get(_t, 0) + 1
-    else:
-        # AGT render failed -> _simple_html, which lists every briefing article, so
-        # briefing_arts IS the visible set on that path.
-        article_count = len(briefing_arts)
-        topic_counts = {}
-        for art in briefing_arts:
-            topic_counts[art.topic] = topic_counts.get(art.topic, 0) + 1
+    article_count, topic_counts = _visible_counts(sections, briefing_arts)
     logger.info(
         f"Briefing counts: {article_count} rendered stories "
         f"(from {len(briefing_arts)} briefing candidates)"

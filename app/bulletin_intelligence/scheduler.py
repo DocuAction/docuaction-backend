@@ -327,12 +327,13 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
     a persistent failure would email every hour. Pass a stable reason_key to
     collapse repeats; pass "" to always send.
     """
+    stamp = None
     if reason_key:
         stamp = (datetime.now(ET).strftime("%Y-%m-%d"), reason_key)
         if stamp in _alerted:
             logger.info(f"Alert suppressed (already sent today): {reason_key}")
             return
-        _alerted.add(stamp)
+        _alerted.add(stamp)       # reserved now; given back if the send fails
 
     key = os.getenv("SENDGRID_API_KEY", "")
     if not key:
@@ -353,6 +354,7 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
             resp.raise_for_status()
         logger.info(f"Alert emailed to {ALERT_EMAIL}: {subject}")
     except Exception as e:
+        _alerted.discard(stamp)   # not accepted: the next occurrence tries again
         logger.error(f"Failed to send alert email ({subject}): {e}")
 
 
@@ -423,6 +425,11 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
                     reason_key=f"send-failed:{agency_id}",
                 )
                 return result
+            elif auto_deliver and _delivery_status(result) == "skipped_empty":
+                # Nothing was sent and the day's claim is unused: try again, and
+                # tell a person if the attempts run out.
+                last_error = "the briefing rendered no stories; nothing was e-mailed"
+                logger.error(f"{label}: attempt {attempt} — {last_error}")
             elif auto_deliver and _delivery_status(result) == "skipped_claim_unavailable":
                 await _guard_alert(agency_id, label, et_date(datetime.now(ET)), catch_up=True,
                                    detail=f"delivery claim unavailable; briefing "
