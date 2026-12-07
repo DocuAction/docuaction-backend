@@ -106,3 +106,11 @@ def test_self_test_emits_service_fault_before_loading_the_parser(monkeypatch, ca
     worker.self_test({"max_memory_mb": 1024, "max_seconds": 5})
     out = _out(capsysbinary)
     assert out == {"status": "service_fault", "missing": ["max_memory_mb"]}
+
+
+def test_a_build_without_rlimit_as_emits_service_fault(monkeypatch, capsysbinary, no_parser):
+    fake = _fake_resource(set_fails=False, current_soft=INFINITY)
+    del fake.RLIMIT_AS
+    monkeypatch.setitem(sys.modules, "resource", fake)
+    worker.main(["pdf_text_worker.py", "synthetic-unused.pdf", _limits()])
+    assert _out(capsysbinary) == {"status": "service_fault", "missing": ["max_memory_mb"]}

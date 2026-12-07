@@ -62,6 +62,8 @@ def _apply_process_limits(megabytes, seconds):
     except ImportError:  # Windows: no rlimit; the parent's timeout still applies
         return
     if megabytes:
+        if not hasattr(resource, "RLIMIT_AS"):   # no way to set the ceiling here
+            raise MemoryCeilingUnavailable()
         limit = int(megabytes) * 1024 * 1024
         try:
             resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
