@@ -163,3 +163,35 @@ async def test_the_batched_priority_list_equals_one_lookup_per_request(rolled_ba
                 if cases.index(c) % 3 != 2]
     assert [i for i in listed if i["priority_case_id"] in mine] == expected
     assert len(reads) == 1, f"snapshots searched {len(reads)} times for 6 requests"
+
+
+async def test_two_records_for_one_request_resolve_to_the_first_created_everywhere(rolled_back_db):
+    db = rolled_back_db
+    case = (await _requests(db, 1))[0]                  # already has one case
+    first = await pr._review_for(db, case.case_id)
+    # Inserted later but created earlier, so table order and creation order differ.
+    older = _record({"priority_case_id": str(case.case_id), "queue_source": so.QUEUE_PRIORITY})
+    older.created_at = first.created_at - timedelta(days=1)
+    db.add(older)
+    await db.flush()
+
+    listed = [i for i in await pr.open_requests(db, limit=1, include_withdrawn=True)
+              if i["priority_case_id"] == str(case.case_id)]
+    assert (await pr._review_for(db, case.case_id)).review_id == older.review_id
+    assert (await pr.get_request(db, case.case_id))["review_id"] == older.review_id
+    assert [i["review_id"] for i in listed] == [older.review_id]
+
+
+async def test_the_audit_read_is_limited_to_the_requested_cases_and_takes_the_earliest(rolled_back_db):
+    db = rolled_back_db
+    wanted, other = str(uuid.uuid4()), str(uuid.uuid4())
+    for case_id, stamp, days in ((wanted, "later", 1), (wanted, "earlier", 2), (other, "x", 1)):
+        db.add(reg.TefcaRegAuditLog(
+            action=pr.ACT_WITHDRAWN, created_at=datetime.utcnow() - timedelta(days=days),
+            metadata_={"priority_case_id": case_id, "withdrawn_at": stamp}))
+    await db.flush()
+
+    found = await pr._audit_by_case(db, pr.ACT_WITHDRAWN, [uuid.UUID(wanted)])
+    assert list(found) == [wanted]
+    assert found[wanted]["withdrawn_at"] == "earlier"
+    assert await pr._withdrawn_at(db, wanted) == "earlier"

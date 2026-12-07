@@ -436,20 +436,17 @@ async def resolve_target_manually(db, case_id, *, entity_id: uuid.UUID,
 
 async def _received_metadata(db, case_id) -> Dict[str, Any]:
     """What was recorded when the request arrived. The append-only original."""
-    rows = (await db.execute(
-        select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == ACT_RECEIVED))).scalars().all()
-    for row in rows:
-        if (row.metadata_ or {}).get("priority_case_id") == str(case_id):
-            return row.metadata_ or {}
-    return {}
+    return (await _audit_by_case(db, ACT_RECEIVED, [case_id])).get(str(case_id), {})
 
 
-async def _audit_by_case(db, action: str) -> Dict[str, Dict[str, Any]]:
-    """The first `action` audit entry of every request, from one read."""
+async def _audit_by_case(db, action: str, case_ids) -> Dict[str, Dict[str, Any]]:
+    """The earliest `action` audit entry of each of these requests."""
+    log = reg.TefcaRegAuditLog
     rows = (await db.execute(
-        select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == action))).scalars().all()
+        select(log)
+        .where(log.action == action,
+               log.metadata_["priority_case_id"].astext.in_([str(i) for i in case_ids]))
+        .order_by(log.created_at, log.id))).scalars().all()
     out: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         metadata = row.metadata_ or {}
@@ -607,13 +604,8 @@ async def withdraw_request(db, case_id, *, reason: str, actor: str,
 
 
 async def _withdrawn_at(db, case_id) -> Optional[str]:
-    rows = (await db.execute(
-        select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == ACT_WITHDRAWN))).scalars().all()
-    for row in rows:
-        if (row.metadata_ or {}).get("priority_case_id") == str(case_id):
-            return (row.metadata_ or {}).get("withdrawn_at")
-    return None
+    found = await _audit_by_case(db, ACT_WITHDRAWN, [case_id])
+    return found.get(str(case_id), {}).get("withdrawn_at")
 
 
 # ── the analyst's finding ────────────────────────────────────────────────────
@@ -718,12 +710,21 @@ async def _case_or_refuse(db, case_id):
     return case
 
 
+#: A request is meant to have one review case, but nothing in the schema
+#: enforces it. If there are ever two, every reader takes the FIRST created:
+#: a request that has a case is refused another (`resolve_target_manually`),
+#: so a later one is the duplicate.
+def _first_case_order():
+    return (reg.ReviewRecord.created_at, reg.ReviewRecord.review_id)
+
+
 async def _review_for(db, case_id) -> Optional[reg.ReviewRecord]:
     """The review case for a request, or None while its target is unresolved."""
     return (await db.execute(
         select(reg.ReviewRecord)
         .where(reg.ReviewRecord.verification_results["priority_case_id"].astext
-               == str(case_id)).limit(1))).scalars().first()
+               == str(case_id))
+        .order_by(*_first_case_order()).limit(1))).scalars().first()
 
 
 async def _reviews_by_case(db, case_ids) -> Dict[str, reg.ReviewRecord]:
@@ -736,7 +737,8 @@ async def _reviews_by_case(db, case_ids) -> Dict[str, reg.ReviewRecord]:
     key = reg.ReviewRecord.verification_results["priority_case_id"].astext
     rows = (await db.execute(
         select(reg.ReviewRecord)
-        .where(key.in_([str(i) for i in case_ids])))).scalars().all()
+        .where(key.in_([str(i) for i in case_ids]))
+        .order_by(*_first_case_order()))).scalars().all()
     out: Dict[str, reg.ReviewRecord] = {}
     for record in rows:
         out.setdefault((record.verification_results or {}).get("priority_case_id"), record)
@@ -1002,8 +1004,9 @@ async def open_requests(db, *, limit: int = 100,
     if not cases:
         return out
     reviews = await _reviews_by_case(db, [c.case_id for c in cases])
-    arrivals = await _audit_by_case(db, ACT_RECEIVED)
-    withdrawals = await _audit_by_case(db, ACT_WITHDRAWN)
+    case_ids = [c.case_id for c in cases]
+    arrivals = await _audit_by_case(db, ACT_RECEIVED, case_ids)
+    withdrawals = await _audit_by_case(db, ACT_WITHDRAWN, case_ids)
     for case in cases:
         record = reviews.get(str(case.case_id))
         received = arrivals.get(str(case.case_id), {})
