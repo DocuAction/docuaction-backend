@@ -102,9 +102,9 @@ jobs:
           "$RUNNER_TEMP/previous/bin/pip" install -q -r "$RUNNER_TEMP/previous-requirements.txt"
       - name: Rehearsal
         env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
           CONV_SUPERUSER_URL: postgresql://postgres:convtest@127.0.0.1:5432/postgres
           SECRET_KEY: convtestconvtestconvtestconvtestconvtestconvtestconvtestconvtest
           ALLOWED_HOSTS: '*'
         run: |
-          pg_dump --version
           OLD_APP_PYTHON="$RUNNER_TEMP/previous/bin/python" python tests/rehearsal_previous_app_20260903.py

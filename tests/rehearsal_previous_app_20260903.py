@@ -5,7 +5,7 @@
     build -> resume -> FINALIZE -> previous application on the new schema -> restore drill.
 
 Needs CONV_SUPERUSER_URL (disposable PostgreSQL), OLD_APP_PYTHON (an environment with the previous
-commit's requirements) and pg_dump / pg_restore of the server's major version.
+commit's requirements) and PG_CONTAINER, the server container, so pg_dump / pg_restore are the server's own version.
 """
 import collections
 import datetime
@@ -30,6 +30,7 @@ from sqlalchemy import text  # noqa: E402
 SU = os.environ["CONV_SUPERUSER_URL"]
 os.environ.setdefault("DATABASE_URL", SU)   # current-code imports require one; each step passes its own
 OLD_PYTHON = os.environ["OLD_APP_PYTHON"]
+IN_SERVER = ["docker", "exec", os.environ["PG_CONTAINER"]]
 DB, DRILL = "rehearsal_20260903", "rehearsal_restore"
 URL = SU.rsplit("/", 1)[0] + "/" + DB
 DRILL_URL = SU.rsplit("/", 1)[0] + "/" + DRILL
@@ -306,8 +307,8 @@ def main():
     columns = {t: c for t, c in base._columns_by_table(su).items() if t != "alembic_version"}
     at_restore_point = row_hashes(su, columns)
     before = privileges(su)
-    dump = str(work / "restore_point.dump")
-    subprocess.run(["pg_dump", "-Fc", "-f", dump, URL], check=True)
+    dump = "/tmp/restore_point.dump"       # inside the server container
+    subprocess.run([*IN_SERVER, "pg_dump", "-Fc", "-f", dump, URL], check=True)
 
     step("PREPARE then ABORT: privileges must be exactly as before")
     base._prepare(URL)
@@ -382,7 +383,7 @@ def main():
     step("rollback drill: restore the restore-point dump into a new database")
     admin(f'create database "{DRILL}"')
     admin(f'grant connect on database "{DRILL}" to docuaction_app')
-    subprocess.run(["pg_restore", "--exit-on-error", "-d", DRILL_URL, dump], check=True)
+    subprocess.run([*IN_SERVER, "pg_restore", "--exit-on-error", "-d", DRILL_URL, dump], check=True)
     drill = base._eng(DRILL_URL)
     with drill.connect() as c:
         assert base._version(c) == [base.START]
