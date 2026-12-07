@@ -205,6 +205,7 @@ jobs:
             tests/test_iqvia_import_runtime_privilege_2026_10_06.py \
             tests/test_source_snapshot_immutability_2026_10_06.py \
             tests/test_preflight_runtime_privilege_2026_10_07.py \
+            tests/test_registration_snapshot_runtime_grants_2026_12_07.py \
             tests/test_iqvia_affiliation_real_layout_2026_10_06.py \
             tests/test_iqvia_affiliation_org_lookup.py \
             tests/test_iqvia_advisory_comparison_2026_11_06.py \
