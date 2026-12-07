@@ -174,6 +174,8 @@ def _run(url, *args, ok=True, env_extra=None):
     env = dict(os.environ, DATABASE_URL=url, SECRET_KEY="t" * 64, ALLOWED_HOSTS="*", CONV_ADMIN_ROLE=LEGACY_OWNER)
     env.pop("DB_MIGRATION_LOCK_TIMEOUT", None)
     env.update(env_extra or {})
+    if "--target-revision" not in args:
+        args = (*args, "--target-revision", HEAD)
     r = subprocess.run([sys.executable, PROFILE, *args], cwd=REPO, env=env, capture_output=True, text=True)
     if ok:
         assert r.returncode == 0, f"profile step failed:\n{r.stdout[-2000:]}\n{r.stderr[-2500:]}"
@@ -352,6 +354,27 @@ def test_gate_refuses_each_deviation(fixture_db, old_tree):
         assert _version(c) == [START]
 
 
+def _check_snapshot_writer(su, app_url):
+    """The one thing the later target adds for the application; with the earlier target it must not have it."""
+    intake = str(uuid.uuid4())
+    _sql(su, "insert into rce_source_intakes (id, original_filename, storage_path, sha256, file_size_bytes, headers, "
+             "schema_fingerprint, source_metadata) values (:i, 'synthetic.txt', 'synthetic', :h, 1, "
+             "cast('[]' as jsonb), :h, jsonb_build_object('origin', 'synthetic'))", i=intake, h="a" * 64)
+    lock = f"SELECT id FROM rce_source_intakes WHERE id = '{intake}' FOR UPDATE"
+    write = ("UPDATE rce_source_intakes SET source_metadata = source_metadata || "
+             f"jsonb_build_object('snapshot_date', '2026-11-30') WHERE id = '{intake}'")
+    if HEAD == "20261205_usps_call_quota":
+        _expect_db_error(lambda: _run_sql_as(app_url, write), "permission denied")
+        _expect_db_error(lambda: _run_sql_as(app_url, lock), "permission denied")
+        return
+    _run_sql_as(app_url, lock)
+    _run_sql_as(app_url, write)
+    wipe = f"UPDATE rce_source_intakes SET source_metadata = jsonb_build_object() WHERE id = '{intake}'"
+    _expect_db_error(lambda: _run_sql_as(app_url, wipe), "only the snapshot-date keys")
+    _expect_db_error(lambda: _run_sql_as(app_url, "UPDATE rce_source_intakes SET delivery_label = 'x'"),
+                     "permission denied")
+
+
 def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
     from sqlalchemy import text
     su = _build(fixture_db, old_tree)
@@ -477,6 +500,8 @@ def test_prepare_migrate_finalize_end_to_end(fixture_db, old_tree):
                      "permission denied")
     _expect_db_error(lambda: _run_sql_as(app_url, "DELETE FROM rce_delivery_jobs"), "permission denied")
     _expect_db_error(lambda: _run_sql_as(app_url, "SET ROLE docuaction_owner"), "permission denied", "cannot")
+
+    _check_snapshot_writer(su, app_url)
 
     # the previous application's tables are all still readable with its column lists
     readable = r"""
@@ -722,7 +747,8 @@ def _start_blocked_prepare(fixture_db, su, restore_point):
     holder.execute(text("select count(*) from public.report_export_jobs"))     # ACCESS SHARE until closed
     env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, ENTRA_ADMIN), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*")
     first = subprocess.Popen([sys.executable, PROFILE, "--managed-prepare", "--i-understand-prepare-writes",
-                              "--restore-point", restore_point, "--bootstrap-as-role", LEGACY_OWNER],
+                              "--restore-point", restore_point, "--bootstrap-as-role", LEGACY_OWNER,
+                              "--target-revision", HEAD],
                              cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for _ in range(200):
         time.sleep(0.2)
@@ -860,7 +886,8 @@ def test_abort_is_blocked_while_the_chain_writes_even_if_the_step_lock_is_lost(f
     holder.execute(text("select version_num from alembic_version for update"))   # stops the first version update
     env = dict(os.environ, DATABASE_URL=_url_as(fixture_db, MIGRATION_ID), SECRET_KEY="t" * 64, ALLOWED_HOSTS="*",
                CONV_ADMIN_ROLE=LEGACY_OWNER, DB_MIGRATION_LOCK_TIMEOUT="5min")
-    migration = subprocess.Popen([sys.executable, PROFILE, "--managed-migrate", "--i-understand-migration-writes"],
+    migration = subprocess.Popen([sys.executable, PROFILE, "--managed-migrate", "--i-understand-migration-writes",
+                                  "--target-revision", HEAD],
                                  cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for _ in range(600):
@@ -959,7 +986,7 @@ def test_a_later_revision_in_the_repository_is_never_run(fixture_db, old_tree):
     later = os.path.join(REPO, "alembic", "versions", "zz_test_later_revision.py")
     with open(later, "w", encoding="utf-8") as revision:
         revision.write('from alembic import op\n'
-                       'revision = "zz_test_later"\ndown_revision = "20261205_usps_call_quota"\n'
+                       f'revision = "zz_test_later"\ndown_revision = "{HEAD}"\n'
                        'branch_labels = depends_on = None\n\n\n'
                        'def upgrade():\n    op.execute("create table public.test_must_not_exist (id int)")\n\n\n'
                        'def downgrade():\n    pass\n')
@@ -1096,7 +1123,7 @@ def test_the_writing_connection_rechecks_the_expected_revision(fixture_db, old_t
                DB_MIGRATION_OPERATION_ID=_record(su)["operation_id"],
                DB_MIGRATION_EXPECTED_CURRENT="20261008_record_check_results")   # what a stale RESUME expects
     before = _state_of_world(su)
-    done = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "20261205_usps_call_quota"], cwd=REPO, env=env,
+    done = subprocess.run([sys.executable, "-m", "alembic", "upgrade", HEAD], cwd=REPO, env=env,
                           capture_output=True, text=True)
     assert done.returncode != 0 and "not the expected '20261008_record_check_results'" in done.stderr, done.stderr[-1500:]
     assert _state_of_world(su) == before
@@ -1114,4 +1141,137 @@ def test_a_weakened_trigger_condition_does_not_count(fixture_db, old_tree):
     assert "does not have its expected WHEN condition" in out, out[-900:]
     _sql(su, f"drop trigger {name} on rce_source_records")
     _sql(su, definition)
+    _finalize(fixture_db)
+
+
+def _refused_prepare(fixture_db, su):
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert _state_of_world(su) == before
+    return out
+
+
+def _owner_holds(su, table, privilege):
+    return _sql(su, "select count(*) from pg_class c cross join lateral aclexplode(c.relacl) a "
+                    "where c.oid = to_regclass(:t) and a.grantee = to_regrole('docuaction_owner') "
+                    "and a.privilege_type = :p", t=f"public.{table}", p=privilege)[0][0]
+
+
+def test_prepare_refuses_grants_an_ownership_round_trip_would_not_keep(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    # why: the server itself drops a standing grant when a table goes to the grantee and comes back
+    _sql(su, "create table public.test_round_trip (id int)")
+    _sql(su, "alter table public.test_round_trip owner to docuaction_app")
+    _sql(su, "grant references on public.test_round_trip to docuaction_owner")
+    assert _owner_holds(su, "test_round_trip", "REFERENCES") == 1
+    _sql(su, "alter table public.test_round_trip owner to docuaction_owner")
+    _sql(su, "grant select, insert, update, delete on public.test_round_trip to docuaction_app")
+    _sql(su, "alter table public.test_round_trip owner to docuaction_app")
+    assert _owner_holds(su, "test_round_trip", "REFERENCES") == 0
+    _sql(su, "drop table public.test_round_trip")
+    for grant, revoke, needle in (
+            ("grant references on review_records to docuaction_owner",
+             "revoke references on review_records from docuaction_owner", "REFERENCES on review_records"),
+            ("grant update (assigned_at) on review_records to docuaction_owner",
+             "revoke update (assigned_at) on review_records from docuaction_owner",
+             "UPDATE on review_records.assigned_at"),
+            ("revoke truncate on rce_issues from docuaction_app",
+             "grant truncate on rce_issues to docuaction_app", "revoked ['TRUNCATE'] from itself on rce_issues")):
+        _sql(su, grant)
+        out = _refused_prepare(fixture_db, su)
+        assert needle in out, (needle, out[-900:])
+        _sql(su, revoke)
+    _prepare(fixture_db)
+    _abort(fixture_db)
+
+
+def test_row_level_security_is_refused_before_and_after(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    _sql(su, "alter table public.review_records enable row level security")
+    out = _refused_prepare(fixture_db, su)
+    assert "row-level security is enabled on ['review_records']" in out, out[-900:]
+    _sql(su, "alter table public.review_records disable row level security")
+    _prepare(fixture_db)
+    _migrate(fixture_db)
+    _sql(su, "alter table public.rce_delivery_jobs enable row level security")
+    out = _finalize(fixture_db, ok=False)
+    assert "row-level security is enabled on ['rce_delivery_jobs']" in out, out[-900:]
+    _sql(su, "alter table public.rce_delivery_jobs disable row level security")
+    _finalize(fixture_db)
+
+
+def test_write_grants_to_other_logins_on_protected_tables_are_refused(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    other = "rehearsal_other_" + uuid.uuid4().hex[:8]
+    _sql(su, f"create role {other} login")
+    try:
+        _sql(su, f"grant delete on rce_source_records to {other}")
+        out = _refused_prepare(fixture_db, su)
+        assert f"{other}: DELETE on rce_source_records" in out, out[-900:]
+        _sql(su, f"revoke delete on rce_source_records from {other}")
+        _sql(su, f"grant select on rce_source_records to {other}")      # reading is not refused
+        _prepare(fixture_db)
+        _migrate(fixture_db)
+        for grant, revoke, needle in (
+                (f"grant delete on review_decision_events to {other}",
+                 f"revoke delete on review_decision_events from {other}", f"{other}: DELETE on review_decision_events"),
+                ("grant update (version_num) on alembic_version to public",
+                 "revoke update (version_num) on alembic_version from public",
+                 "PUBLIC: UPDATE on alembic_version.version_num")):
+            _sql(su, grant)
+            out = _finalize(fixture_db, ok=False)
+            assert needle in out, (needle, out[-900:])
+            _sql(su, revoke)
+        _finalize(fixture_db)
+    finally:
+        _sql(su, f"drop owned by {other}")
+        _sql(su, f"drop role {other}")
+
+
+def test_the_chain_refuses_a_revision_table_that_is_not_the_public_one(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    # the migration role's search_path is "$user", public: a schema of its own name shadows public
+    _sql(su, "create schema docuaction_owner authorization docuaction_owner")
+    _sql(su, "create table docuaction_owner.alembic_version (version_num varchar(32) primary key)")
+    _sql(su, "alter table docuaction_owner.alembic_version owner to docuaction_owner")
+    _sql(su, "insert into docuaction_owner.alembic_version values (:v)", v=START)
+    out = _migrate(fixture_db, ok=False)
+    assert "do not resolve to schema public" in out and "Running upgrade" not in out, out[-1500:]
+    with su.connect() as c:
+        assert _version(c) == [START]
+    _sql(su, "drop schema docuaction_owner cascade")
+    _migrate(fixture_db)
+    _finalize(fixture_db)
+
+
+def test_the_target_is_stated_and_held_for_the_whole_run(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    other = next(t for t in ("20261205_usps_call_quota", "20261207_intake_snapshot_writer") if t != HEAD)
+    before = _state_of_world(su)
+    for value, needle in (("none", "never inferred"), (other, "not the head of this checkout")):
+        out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                   "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, "--target-revision", value, ok=False)
+        assert needle in out, out[-800:]
+    assert _state_of_world(su) == before
+    _prepare(fixture_db)
+    assert _record(su)["target"] == HEAD
+    _forge(su, target=other)            # as left by a PREPARE from another release
+    before = _state_of_world(su)
+    assert "was prepared for target" in _migrate(fixture_db, ok=False)
+    assert _state_of_world(su) == before
+    _forge(su, target=HEAD)
+    _migrate(fixture_db)
+    _forge(su, target=other)
+    before = _state_of_world(su)
+    assert "was prepared for target" in _finalize(fixture_db, ok=False)
+    assert _state_of_world(su) == before
+    _forge(su, target=HEAD)
     _finalize(fixture_db)

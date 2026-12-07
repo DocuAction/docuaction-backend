@@ -80,7 +80,7 @@ def test_every_write_statement_is_a_literal_and_exactly_the_pinned_set():
 def test_pinned_sets():
     m = _module()
     assert m.START_REVISION == "20260903_delivery_grants"
-    assert m.TARGET_REVISION == "20261205_usps_call_quota"
+    assert m.TARGETS == ("20261205_usps_call_quota", "20261207_intake_snapshot_writer")
     assert 'command.upgrade(config, "head")' not in _func("managed_migrate"), "never an unpinned head"
     assert set(m.CHAIN_ALTERS) == {"rce_curated_records", "tefca_reg_entities", "tefca_entity_contacts",
                                    "rce_issues", "report_export_jobs", "review_records"}
@@ -105,6 +105,24 @@ def test_each_write_step_is_gated_and_dry_run_is_default():
     finalize = _func("finalize")
     assert finalize.index("if rows != heads") < finalize.index("finalize_ownership"), "head check before any change"
     assert finalize.count("engine.begin()") == 1 and "_SameTransaction(conn)" in finalize, "one transaction"
+
+
+def test_the_target_is_stated_never_defaulted():
+    m = _module()
+    for bad in (None, "", "head", "none", "20261130_iqvia_flg07_outcome"):
+        with pytest.raises(SystemExit, match="never inferred"):
+            m._require_stated_target(bad)
+    head = m._pinned_target()
+    m._require_stated_target(head)
+    other = next(t for t in m.TARGETS if t != head)
+    with pytest.raises(SystemExit, match="not the head of this checkout"):
+        m._require_stated_target(other)
+    with pytest.raises(SystemExit, match="was prepared for target"):
+        m._require_recorded_target({"target": other})
+    workflow = _read(".github", "workflows", "prod-migration.yml")
+    choice = workflow.split("      target_revision:", 1)[1].split("      resume_from:", 1)[0]
+    assert "default: none" in choice and all(f"- {t}" in choice for t in m.TARGETS)
+    assert workflow.count('--target-revision "$TARGET_REVISION"') == 3
 
 
 def test_the_chain_is_never_repaired_outside_alembic():

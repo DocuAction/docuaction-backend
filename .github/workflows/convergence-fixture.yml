@@ -66,7 +66,7 @@ jobs:
           OUTBOUND_REFUSE_NON_LOOPBACK: '1'
           OUTBOUND_RECORD_FILE: outbound-attempts-convergence-fixture.tsv
         run: |
-          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_prod_managed_20260903_integration.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
+          python -m pytest tests/test_prod_convergence_integration.py tests/test_prod_managed_migration_integration.py tests/test_prod_managed_20260903_integration.py tests/test_prod_managed_20260903_profile.py tests/test_sod_ownership_convergence_2026_10_12.py -v -s --tb=short
       - name: Report outbound network attempts (recorded; project hosts refused)
         if: always()
         run: python scripts/ci/outbound_report.py outbound-attempts-convergence-fixture.tsv

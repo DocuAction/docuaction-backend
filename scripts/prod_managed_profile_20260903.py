@@ -41,6 +41,13 @@ A missing, partial, foreign or edited ledger is never rebuilt: the step is
 refused and the comment is left as evidence. The restore point is a time the
 operator states; this script cannot prove that a backup covers it.
 
+Every step except ABORT names where it is going with --target-revision. There
+are two choices, there is no default, and the one stated must be the single head
+of the checked-out repository:
+  20261205_usps_call_quota          31 revisions
+  20261207_intake_snapshot_writer   32 revisions (a release that contains it)
+PREPARE records the choice; MIGRATE, RESUME and FINALIZE refuse another one.
+
 Without the matching --i-understand-* flag every step only reports. Each writing
 step holds one database-wide advisory lock, so two steps cannot run at once.
 
@@ -73,7 +80,10 @@ import prod_legacy_convergence as conv  # noqa: E402
 OWNER_ROLE = conv.OWNER_ROLE
 APP_ROLE = conv.APP_ROLE
 START_REVISION = "20260903_delivery_grants"
-TARGET_REVISION = "20261205_usps_call_quota"
+BASE_TARGET = "20261205_usps_call_quota"
+SNAPSHOT_WRITER_TARGET = "20261207_intake_snapshot_writer"
+#: The revisions this profile can run to. Never inferred: see _pinned_target and --target-revision.
+TARGETS = (BASE_TARGET, SNAPSHOT_WRITER_TARGET)
 
 #: Application-owned tables a pending revision ALTERs, declares a foreign key to
 #: with a backfill, or updates. Owned by docuaction_owner only between PREPARE
@@ -124,6 +134,12 @@ HEAD_COLUMN_UPDATES = {
     "source_snapshot": frozenset({"metadata", "record_count"}),
 }
 REQUIRED_INDEXES = ("ix_iqvia_affil_snapshot_org_npi", "ix_iqvia_affil_snapshot_org_ccn", "ix_iqvia_hcp_snapshot_npi")
+#: What a target adds to the lists above and below.
+TARGET_COLUMN_UPDATES = {SNAPSHOT_WRITER_TARGET: {"rce_source_intakes": frozenset({"source_metadata"})}}
+#: trigger -> (table, function, tgtype, the column of its UPDATE OF list)
+TARGET_TRIGGERS = {SNAPSHOT_WRITER_TARGET: {
+    "trg_rce_source_intakes_runtime_metadata_guard": (
+        "rce_source_intakes", "rce_source_intakes_runtime_metadata_guard", 19, "source_metadata")}}
 #: pg_trigger.tgtype: row=1, before=2, insert=4, delete=8, update=16, truncate=32.
 _ROW_INSERT, _ROW_DELETE, _ROW_UPDATE, _ROW_UPDATE_DELETE, _TRUNCATE = 7, 11, 19, 27, 34
 #: trigger -> (its table, the function it runs, when it fires). A name alone, or on another table, does not count.
@@ -163,7 +179,7 @@ REQUIRED_TRIGGERS = {
     "trg_source_snapshot_guard": (
         "source_snapshot", "source_snapshot_guard", _ROW_UPDATE_DELETE),
 }
-#: The only required trigger with a WHEN condition. None names UPDATE OF columns.
+#: The only required trigger with a WHEN condition. None of those above names UPDATE OF columns.
 CONDITIONAL_TRIGGERS = frozenset({"trg_area1_record_mutation"})
 #: Its condition: any evidence column changed. Compared without spacing, brackets and ::text casts.
 _EVIDENCE_COLUMNS = ("raw_line", "parsed", "record_sha256", "line_number", "field_count", "parse_status",
@@ -176,7 +192,7 @@ DEFAULT_LOCK_TIMEOUT = "60s"
 #: The revisions the chain can be left at after committing: the ones before each concurrent index build.
 RESUME_REVISIONS = ("20261008_record_check_results", "20261030_default_routing_prov")
 RECORD_PROFILE = "managed-20260903"
-RECORD_VERSION = 2
+RECORD_VERSION = 3
 STATES = ("PREPARED", "MIGRATING", "STOPPED", "VERIFICATION_FAILED", "MIGRATED", "FINALIZED", "ABORTED")
 #: Held by every writing step. Without it an ABORT started while the first chain segment is still uncommitted
 #: would still read the start revision and take ownership back underneath the migration.
@@ -299,13 +315,28 @@ def _hold_for_write(conn):
 
 
 def _pinned_target(script=None):
-    """The one revision this profile was rehearsed to. A repository whose head is anything else is refused, so a
-    later revision cannot ride along on a run that never rehearsed it."""
+    """The repository's single head, which must be one of the rehearsed targets, so a later revision cannot ride
+    along on a run that never rehearsed it."""
     heads = list((script or _script_directory()).get_heads())
-    if heads != [TARGET_REVISION]:
-        _refuse(f"repository heads are {heads}; this profile runs only to {TARGET_REVISION}. Use the rehearsed "
+    if len(heads) != 1 or heads[0] not in TARGETS:
+        _refuse(f"repository heads are {heads}; this profile runs only to {' or '.join(TARGETS)}. Use the rehearsed "
                 "release, or review and rehearse the newer revision first.")
-    return TARGET_REVISION
+    return heads[0]
+
+
+def _require_stated_target(stated):
+    if stated not in TARGETS:
+        _refuse(f"state --target-revision, one of {list(TARGETS)}; got {stated!r}. It is never inferred.")
+    head = _pinned_target()
+    if stated != head:
+        _refuse(f"--target-revision {stated} is not the head of this checkout ({head}).")
+
+
+def _require_recorded_target(record):
+    head = _pinned_target()
+    if record["target"] != head:
+        _refuse(f"this run was prepared for target {record['target']}; this checkout's head is {head}. Use the "
+                "release the run was prepared with.")
 
 
 def _script_directory():
@@ -317,7 +348,7 @@ def _script_directory():
 def _versions(conn):
     if "alembic_version" not in conv._existing_tables(conn):
         _refuse("alembic_version is ABSENT - this is not the already-managed database.")
-    return conn.execute(text("select version_num from alembic_version")).scalars().all()
+    return conn.execute(text("select version_num from public.alembic_version")).scalars().all()
 
 
 def _columns(conn, table):
@@ -363,6 +394,56 @@ def _stray_column_grants(conn):
         {"r": APP_ROLE, "t": sorted(PROTECTED_TABLES)}).all()]
 
 
+def _foreign_writers(conn):
+    """Direct grants of anything but SELECT on a protected table, or one of its columns, to a login other than the
+    two roles of the model (PUBLIC included). Rights reached through membership of a role are not listed here."""
+    return [f"{who}: {privilege} on {name}" for name, who, privilege in conn.execute(text(
+        "select g.name, case when g.grantee = 0 then 'PUBLIC' else g.grantee::regrole::text end, g.privilege_type "
+        "from (select c.relname::text as name, a.grantee, a.privilege_type from pg_class c "
+        "      cross join lateral aclexplode(c.relacl) a "
+        "      where c.relnamespace='public'::regnamespace and c.relname = any(:t) "
+        "      union select c.relname || '.' || t.attname, a.grantee, a.privilege_type from pg_class c "
+        "      join pg_attribute t on t.attrelid = c.oid and not t.attisdropped "
+        "      cross join lateral aclexplode(t.attacl) a "
+        "      where c.relnamespace='public'::regnamespace and c.relname = any(:t)) g "
+        "where g.privilege_type <> 'SELECT' and g.grantee <> all (array[to_regrole('docuaction_app')::oid, "
+        "to_regrole('docuaction_owner')::oid]) order by 1, 2, 3"), {"t": sorted(PROTECTED_TABLES)}).all()]
+
+
+def _row_security(conn):
+    """Tables with row-level security. The ownership moves would change who is exempt from their policies."""
+    return conn.execute(text(
+        "select relname from pg_class where relnamespace='public'::regnamespace and relkind in ('r', 'p') "
+        "and (relrowsecurity or relforcerowsecurity) order by 1")).scalars().all()
+
+
+def _check_ownership_round_trip(conn, tables):
+    """ALTER ... OWNER merges the new owner's own grants into the owner entry, so giving the table back would
+    silently drop a grant docuaction_owner already holds on it. Refuse before anything moves."""
+    held = conn.execute(text(
+        "with moving as (select c.oid from pg_class c where c.relnamespace='public'::regnamespace "
+        "                and c.relname = any(:t)), "
+        "rel as (select oid from moving union select d.objid from pg_depend d join moving m on m.oid = d.refobjid "
+        "        join pg_class s on s.oid = d.objid and s.relkind = 'S' "
+        "        where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass) "
+        "select g.name, g.privilege_type from ("
+        "  select c.relname::text as name, a.grantee, a.privilege_type from rel join pg_class c on c.oid = rel.oid "
+        "  cross join lateral aclexplode(c.relacl) a "
+        "  union select c.relname || '.' || t.attname, a.grantee, a.privilege_type from rel "
+        "  join pg_class c on c.oid = rel.oid join pg_attribute t on t.attrelid = c.oid and not t.attisdropped "
+        "  cross join lateral aclexplode(t.attacl) a) g "
+        "where g.grantee = to_regrole('docuaction_owner') order by 1, 2"), {"t": list(tables)}).all()
+    if held:
+        _refuse(f"{OWNER_ROLE} already holds {[f'{p} on {n}' for n, p in held]} on object(s) PREPARE would move; "
+                "returning ownership would erase it. A DBA must record it, REVOKE it, and GRANT it again after "
+                "FINALIZE if still wanted.")
+    for table in tables:
+        lacking = sorted(set(TABLE_PRIVILEGES) - _app_table_privileges(conn, table))
+        if lacking:
+            _refuse(f"{APP_ROLE} has revoked {lacking} from itself on {table}; the ownership round trip would give "
+                    "it back. This case needs a reviewed change.")
+
+
 def _check_sod_prerequisite(conn, owners):
     runbook = "apply docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql (DBA step) first"
     if owners.get(SOD_TABLE) != OWNER_ROLE:
@@ -388,6 +469,7 @@ def _intact(record, database):
     return (record["profile"] == RECORD_PROFILE and record["version"] == RECORD_VERSION
             and record["digest"] == _digest(record) and record["database"] == database
             and record["state"] in STATES and bool(record["operation_id"]) and bool(record["restore_point"])
+            and record["target"] in TARGETS
             and set(record["added"]) <= set(_TEMPORARY_GRANTS)
             and sorted(e["object"] for e in ownership) == sorted(CHAIN_ALTERS)
             and all(e["type"] == "table" and e["original_owner"] == APP_ROLE
@@ -480,6 +562,13 @@ def _check_ownership_and_defaults(conn):
     if foreign:
         _refuse(f"{len(foreign)} table(s) owned by neither {APP_ROLE} nor {OWNER_ROLE}: {foreign[:8]}")
     _check_sod_prerequisite(conn, owners)
+    secured = _row_security(conn)
+    if secured:
+        _refuse(f"row-level security is enabled on {secured}; the ownership moves would change which rows the "
+                "application sees. A DBA must review it first.")
+    writers = _foreign_writers(conn)
+    if writers:
+        _refuse(f"other login(s) hold write rights on protected tables: {writers}. A DBA must revoke them first.")
     if conn.execute(text(
             "select count(*) from pg_default_acl where defaclobjtype = 'r' "
             "and defaclrole = to_regrole(:o)"), {"o": OWNER_ROLE}).scalar():
@@ -521,6 +610,7 @@ def _check_prepared(conn, owners, states=("PREPARED", "MIGRATING", "STOPPED")):
     if record is None or record["state"] not in states:
         found = record["state"] if record else "none"
         _refuse(f"no PREPARE record with a restore point in a state that allows this step (found: {found}).")
+    _require_recorded_target(record)
     return record
 
 
@@ -618,6 +708,8 @@ def gate(conn, after_prepare=False):
     invalid = conn.execute(text("select indexrelid::regclass::text from pg_index where not indisvalid")).scalars().all()
     if invalid:
         _refuse(f"invalid index(es) exist before the chain: {invalid}")
+    # an ownership round trip must be able to leave the grants of the tables still to move exactly as they are
+    _check_ownership_round_trip(conn, [t for t in CHAIN_ALTERS if owners[t] != OWNER_ROLE])
     # 5. what PREPARE must have put in place.
     if after_prepare:
         _check_prepared(conn, owners)
@@ -664,6 +756,7 @@ def prepare(engine, restore_point, become_role=None):
         active = earlier if earlier and earlier["state"] != "ABORTED" else None
         if active is not None:
             parse_restore_point(active["restore_point"])    # the recorded one is kept, so it must still be usable
+            _require_recorded_target(active)
         if active is None:
             moved = sorted(set(CHAIN_ALTERS) - set(state["to_reown"]))
             if moved:
@@ -682,6 +775,7 @@ def prepare(engine, restore_point, become_role=None):
         record = dict(active) if active else {
             "profile": RECORD_PROFILE, "version": RECORD_VERSION, "operation_id": uuid.uuid4().hex,
             "database": conn.execute(_DATABASE_NAME).scalar(), "restore_point": restore_point, "added": [],
+            "target": state["head"],
             "ownership": [{"object": t, "type": "table", "original_owner": APP_ROLE, "temporary_owner": OWNER_ROLE,
                            "changed": t in state["to_reown"]} for t in CHAIN_ALTERS]}
         record.update(state="PREPARED", added=sorted(set(added) | set(record["added"])), stopped_at=None, failure=[])
@@ -694,7 +788,8 @@ def prepare(engine, restore_point, become_role=None):
         _write_record(conn, record)
         gate(conn, after_prepare=True)      # proven inside the same transaction
         print(f"MANAGED PREPARE applied: temporarily re-owned for the chain={state['to_reown']}; "
-              f"added={record['added']}; restore point={record['restore_point']}; operation={record['operation_id']}. "
+              f"added={record['added']}; restore point={record['restore_point']}; operation={record['operation_id']}; "
+              f"target={record['target']}. "
               "No Alembic, no row change.")
 
 
@@ -774,10 +869,13 @@ def verify_chain_result(conn):
                                                "and relnamespace='public'::regnamespace")),
             ("enabled triggers",
              [f"{n} on {t} runs {f} type {e} when={n in CONDITIONAL_TRIGGERS} cols="
-              for n, (t, f, e) in REQUIRED_TRIGGERS.items()], text(
+              for n, (t, f, e) in REQUIRED_TRIGGERS.items()]
+             + [f"{n} on {t} runs {f} type {e} when=False cols={column}"
+                for n, (t, f, e, column) in TARGET_TRIGGERS.get(heads[0], {}).items()], text(
                  "select g.tgname || ' on ' || c.relname || ' runs ' || p.proname || ' type ' || g.tgtype "
                  "|| ' when=' || case when g.tgqual is null then 'False' else 'True' end "
-                 "|| ' cols=' || g.tgattr::text "
+                 "|| ' cols=' || coalesce((select string_agg(a.attname, ',' order by a.attname) from pg_attribute a "
+                 "where a.attrelid = g.tgrelid and a.attnum = any(g.tgattr::int2[])), '') "
                  "from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_proc p on p.oid = g.tgfoid "
                  "where c.relnamespace='public'::regnamespace and p.pronamespace='public'::regnamespace "
                  "and not g.tgisinternal and g.tgenabled in ('O','A')"))):   # fires for normal sessions
@@ -829,7 +927,7 @@ def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=No
     os.environ["DB_MIGRATION_EXPECTED_CURRENT"] = state["current"]
     with conv._alembic_environment(sync_url):
         try:
-            command.upgrade(config, TARGET_REVISION)
+            command.upgrade(config, state["head"])
         except BaseException as error:
             with engine.connect() as conn:
                 stopped = _versions(conn)
@@ -839,8 +937,8 @@ def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=No
         try:
             with engine.connect() as conn:
                 verify_chain_result(conn)
-            os.environ["DB_MIGRATION_EXPECTED_CURRENT"] = TARGET_REVISION
-            command.upgrade(config, TARGET_REVISION)
+            os.environ["DB_MIGRATION_EXPECTED_CURRENT"] = state["head"]
+            command.upgrade(config, state["head"])
             with engine.connect() as conn:
                 verify_chain_result(conn)
         except BaseException as error:
@@ -862,6 +960,13 @@ def verify_runtime_privileges(conn, removed=()):
     stray = _stray_column_grants(conn)
     if stray:
         problems.append(f"{APP_ROLE} holds column grant(s) beyond the expected set: {stray}")
+    writers = _foreign_writers(conn)
+    if writers:
+        problems.append(f"other login(s) hold write rights on protected tables: {writers}")
+    secured = _row_security(conn)
+    if secured:
+        problems.append(f"row-level security is enabled on {secured}")
+    column_updates = {**HEAD_COLUMN_UPDATES, **TARGET_COLUMN_UPDATES.get(_pinned_target(), {})}
     if not conn.execute(text("select has_schema_privilege(:a,'public','USAGE')"), {"a": APP_ROLE}).scalar():
         problems.append(f"{APP_ROLE} lacks USAGE on schema public")
     for table in sorted(owners):
@@ -872,7 +977,7 @@ def verify_runtime_privileges(conn, removed=()):
                 wanted = wanted | {"UPDATE"}
             problems += [f"{APP_ROLE} holds {p} on protected table {table}" for p in sorted(held - wanted)]
             columns = _app_column_updates(conn, table)
-            if columns != set(HEAD_COLUMN_UPDATES.get(table, ())):
+            if columns != set(column_updates.get(table, ())):
                 problems.append(f"column updates on {table} are {sorted(columns)}")
         else:
             wanted = {"SELECT", "INSERT", "UPDATE", "DELETE"}
@@ -925,6 +1030,7 @@ def finalize(engine, become_role=None):
             record = read_record(conn)
             if record is None or record["state"] == "ABORTED":
                 _refuse("FINALIZE needs the PREPARE record of this run; there is none. Nothing was changed.")
+            _require_recorded_target(record)
             operation = record["operation_id"]
             verify_chain_result(conn)       # fresh, inside this transaction, before any change
             conv.finalize_ownership(_SameTransaction(conn))
@@ -956,6 +1062,7 @@ def main():
     ap.add_argument("--i-understand-abort-writes", action="store_true")
     ap.add_argument("--restore-point", help="PREPARE: UTC time to restore to, e.g. 2026-01-31T02:00:00Z")
     ap.add_argument("--expected-current", help="RESUME: the revision the database is at now")
+    ap.add_argument("--target-revision", help=f"every step but ABORT: where the chain goes, one of {list(TARGETS)}")
     ap.add_argument("--expected-revision", default=START_REVISION,
                     help="must be the start revision of this profile; stated so the caller names it")
     ap.add_argument("--bootstrap-as-role", default=os.getenv("CONV_BOOTSTRAP_ROLE"),
@@ -974,6 +1081,8 @@ def main():
         _refuse(f"--managed-resume needs --expected-current, one of {list(RESUME_REVISIONS)}.")
     if args.expected_current and not args.managed_resume:
         _refuse("--expected-current only applies to --managed-resume.")
+    if not args.abort_prepare:          # ABORT only returns a database that is still at the start revision
+        _require_stated_target(args.target_revision)
 
     if args.managed_prepare:
         if not args.i_understand_prepare_writes:

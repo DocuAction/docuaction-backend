@@ -38,6 +38,15 @@ on:
         options:
           - 20260903_delivery_grants
           - 20260829_report_artifacts
+      target_revision:
+        description: '20260903 profile only: where the chain goes. Must be the head of the ref. No default'
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - 20261205_usps_call_quota
+          - 20261207_intake_snapshot_writer
       resume_from:
         description: 'Only after a stopped 20260903 run: the revision the database is at now'
         required: true
@@ -112,6 +121,7 @@ jobs:
           ALLOWED_HOSTS: '*'
           START_REVISION: ${{ inputs.start_revision }}
           RESUME_FROM: ${{ inputs.resume_from }}
+          TARGET_REVISION: ${{ inputs.target_revision }}
           RESUME_RESTORE_POINT: ${{ inputs.resume_restore_point }}
         run: |
           set -euo pipefail
@@ -152,13 +162,13 @@ jobs:
           export DATABASE_URL="postgresql://${PGUSER}:${TOKEN}@${PGHOST}:5432/postgres?sslmode=require"
           case "$START_REVISION/$RESUME_FROM" in
             20260903_delivery_grants/none)
-              python scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes --expected-revision 20260903_delivery_grants --admin-role pgadmin
+              python scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes --expected-revision 20260903_delivery_grants --target-revision "$TARGET_REVISION" --admin-role pgadmin
               ;;
             20260903_delivery_grants/20261008_record_check_results)
-              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261008_record_check_results --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT"
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261008_record_check_results --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT" --target-revision "$TARGET_REVISION"
               ;;
             20260903_delivery_grants/20261030_default_routing_prov)
-              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261030_default_routing_prov --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT"
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261030_default_routing_prov --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT" --target-revision "$TARGET_REVISION"
               ;;
             20260829_report_artifacts/none)
               python scripts/prod_legacy_convergence.py --managed-migrate --i-understand-migration-writes --expected-revision 20260829_report_artifacts --admin-role pgadmin

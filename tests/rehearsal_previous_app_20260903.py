@@ -309,6 +309,7 @@ def main():
         admin(f'drop database if exists "{name}" with (force)')
     admin(f'create database "{DB}"')
 
+    print(f"target revision of this checkout: {base.HEAD}")
     step("start schema at 20260903_delivery_grants, DBA step, synthetic rows in every table")
     su = base._build(URL, str(build_tree))
     base._apply_sod_runbook_as_simulated_dba(URL)
@@ -356,7 +357,8 @@ def main():
     sampler.start()
     started = time.monotonic()
     migration = subprocess.Popen([sys.executable, base.PROFILE, "--managed-migrate",
-                                  "--i-understand-migration-writes"], cwd=base.REPO, env=env, stdout=log, stderr=log)
+                                  "--i-understand-migration-writes", "--target-revision", base.HEAD],
+                                 cwd=base.REPO, env=env, stdout=log, stderr=log)
     killed = False
     for _ in range(600):
         time.sleep(0.5)
@@ -415,8 +417,11 @@ def main():
     removed, added = compare_privileges(before, privileges(su), "after FINALIZE", objects)
     assert not removed, removed
     # the only changes revisions make to existing objects: the revision-table read, and the one new column's grant
+    new_columns = [("rce_ingestion_runs", "assessment_metadata", "docuaction_app", "UPDATE")]
+    if base.HEAD == "20261207_intake_snapshot_writer":
+        new_columns.append(("rce_source_intakes", "source_metadata", "docuaction_app", "UPDATE"))
     assert added == {"grants": [("alembic_version", "docuaction_app", "SELECT", False)],
-                     "columns": [("rce_ingestion_runs", "assessment_metadata", "docuaction_app", "UPDATE")]}, added
+                     "columns": sorted(new_columns)}, added
 
     with su.begin() as c:
         c.execute(text("insert into bulletin_recipients (id,agency_id,email,active) values "

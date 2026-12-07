@@ -232,7 +232,13 @@ def _hold_chain_lock(connection):
     if record.get("operation_id") != operation or record.get("state") != "MIGRATING":
         raise RuntimeError("the preparation changed before the chain could start; nothing was applied.")
     expected = os.getenv("DB_MIGRATION_EXPECTED_CURRENT", "").strip()
-    found = connection.execute(text("select version_num from alembic_version")).scalars().all()
+    # Alembic names its table and the revisions name theirs without a schema: both must resolve to public, or the
+    # revision read here and the one the chain writes could belong to different tables.
+    if not connection.execute(text(
+            "select current_schema() = 'public' and to_regclass('alembic_version') = "
+            "to_regclass('public.alembic_version')")).scalar():
+        raise RuntimeError("unqualified names do not resolve to schema public for this role; nothing was applied.")
+    found = connection.execute(text("select version_num from public.alembic_version")).scalars().all()
     if found != [expected]:
         raise RuntimeError(f"the database is at {found}, not the expected {expected!r}; nothing was applied.")
     connection.commit()     # the session lock stays; the chain gets its own transactions
