@@ -88,6 +88,7 @@ from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query,
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core import request_context
 from app.core.database import get_db
@@ -1571,6 +1572,8 @@ async def review_records_csv_route(
             select(func.count()).select_from(reg.ReviewRecord).where(predicate))).scalar() or 0)
         reviews = (await snap.execute(
             select(reg.ReviewRecord).where(predicate)
+            # The CSV has no snapshot column.
+            .options(defer(reg.ReviewRecord.verification_results, raiseload=True))
             .order_by(reg.ReviewRecord.created_at))).scalars().all()
     finally:
         await _close_consistent_snapshot(conn, snap)
@@ -3420,6 +3423,11 @@ async def delivery_snapshot_date_route(
     except ValueError:
         raise HTTPException(422, f"snapshot_date {snapshot_date!r} is not an ISO date (YYYY-MM-DD)")
     intake = await _intake_or_404(db, intake_id)
+    # Lock and reload before reading the current value: serializes with the
+    # delivery worker's registration-time write (see snapshot_date.lock_intake).
+    intake = await sd.lock_intake(db, intake.id, via="operator route")
+    if intake is None:  # deleted between the lookup and the lock
+        raise HTTPException(404, f"No delivery {intake_id}")
     try:
         result = sd.record_snapshot_date(db, intake, snapshot_date=value, basis=basis, user=user,
                                          ip_address=request.client.host if request.client else None)

@@ -183,6 +183,7 @@ jobs:
             tests/test_sam_manual_review_asymmetry.py \
             tests/test_npi_evidence_to_finding_workflow.py \
             tests/test_qhin_sampling_operational.py \
+            tests/test_review_read_memory_bounds_2026_12_07.py \
             tests/test_rce_rule_loader_canonical_2026_11_07.py \
             tests/test_sampling_eligibility_review_required.py \
             tests/test_proposed_rules_v5_inactive_2026_11_07.py \
@@ -204,6 +205,7 @@ jobs:
             tests/test_iqvia_import_runtime_privilege_2026_10_06.py \
             tests/test_source_snapshot_immutability_2026_10_06.py \
             tests/test_preflight_runtime_privilege_2026_10_07.py \
+            tests/test_registration_snapshot_runtime_grants_2026_12_07.py \
             tests/test_iqvia_affiliation_real_layout_2026_10_06.py \
             tests/test_iqvia_affiliation_org_lookup.py \
             tests/test_iqvia_advisory_comparison_2026_11_06.py \

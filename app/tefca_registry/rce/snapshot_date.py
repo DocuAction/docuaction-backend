@@ -53,8 +53,42 @@ APPLIED_KEY = "SNAPSHOT_DATE_AT_REGISTRATION"
 _ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
+#: Every key `record_snapshot_date` may write. Migration
+#: 20261207_intake_snapshot_writer lets the runtime role change exactly these keys
+#: of `source_metadata` and nothing else (pinned by a test).
+WRITABLE_KEYS = (SNAPSHOT_DATE_KEY, BASIS_KEY, RECORDED_BY_KEY, RECORDED_AT_KEY, RECORDED_VIA_KEY)
+
+
 class SnapshotDateRefused(ValueError):
     """The request does not establish an auditable snapshot date."""
+
+
+#: Written to `area1.justification` (transaction-local) before a snapshot-date
+#: write, so the row `trg_area1_intake_mutation` adds to area1_mutation_log says
+#: why an immutable-table row changed instead of carrying no justification.
+JUSTIFICATION = ("snapshot_date recorded via {via}: only the snapshot-date keys of "
+                 "source_metadata change; see the source_snapshot_date_recorded audit row")
+
+
+async def lock_intake(db, intake_id, *, via: str):
+    """The intake row, locked FOR UPDATE until the caller's transaction ends, and
+    reloaded from the database (not a stale identity-map copy).
+
+    Both writers (the operator route and the registration path in the worker)
+    take this lock before reading the existing snapshot date, so the
+    "already recorded?" check, the write and the audit row's previous value all
+    see the same, current row: two writers serialize instead of overwriting
+    each other."""
+    from sqlalchemy import text
+
+    from app.tefca_registry.rce import models as m
+
+    intake = await db.get(m.RceSourceIntake, intake_id, with_for_update=True,
+                          populate_existing=True)
+    if intake is not None:
+        await db.execute(text("SELECT set_config('area1.justification', :j, true)"),
+                         {"j": JUSTIFICATION.format(via=via)})
+    return intake
 
 
 def parse_strict_iso_date(raw: Any) -> date:

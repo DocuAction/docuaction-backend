@@ -431,9 +431,17 @@ async def workload_by_analyst(db, *, queue_source=None,
     contract or COR direction sets a due date for a review case, so it must
     never be presented as an SLA or a deadline.
     """
+    # `qhin_workload` imports this module, so it is imported here.
+    from app.tefca_registry.qhin_workload import case_states
+
     stmt, _, _ = await _queue(db, queue_source=queue_source,
                               intake_id=intake_id, limit=None)
-    records = (await db.execute(stmt)).scalars().all()
+    # Only the columns counted: not the evidence snapshots, and state is derived
+    # for the whole set at once instead of two queries per case.
+    records = (await db.execute(stmt.with_only_columns(
+        reg.ReviewRecord.review_id, reg.ReviewRecord.assigned_to_user_id,
+        reg.ReviewRecord.created_at))).all()
+    states = await case_states(db, [r.review_id for r in records])
 
     now = datetime.utcnow()
     by_analyst: Dict[str, int] = {}
@@ -443,7 +451,7 @@ async def workload_by_analyst(db, *, queue_source=None,
         holder = (str(record.assigned_to_user_id)
                   if record.assigned_to_user_id else "(unassigned)")
         by_analyst[holder] = by_analyst.get(holder, 0) + 1
-        state = await case_state(db, record.review_id)
+        state = states[record.review_id]
         by_state[state] = by_state.get(state, 0) + 1
         if record.created_at:
             ages.append((now - record.created_at).total_seconds() / 86400.0)
