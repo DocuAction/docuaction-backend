@@ -60,7 +60,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import Integer, String, func, literal, or_, select
+from sqlalchemy import Integer, String, func, literal, literal_column, or_, select, true
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -355,8 +355,13 @@ def _attention(limitations: List[Dict[str, str]], deadline_state: str,
 
 async def _work_items(db, records: List[reg.ReviewRecord], *, now: datetime,
                       due_soon_within_hours: Optional[float],
-                      stale_after_days: Optional[float]) -> List[Dict[str, Any]]:
-    """One page of records, fully derived, in a fixed number of queries."""
+                      stale_after_days: Optional[float],
+                      labels: bool = True) -> List[Dict[str, Any]]:
+    """One page of records, fully derived, in a fixed number of queries.
+
+    `labels=False` skips the display lookups (entity name, QHIN, holder,
+    delivery) for a caller that only counts; those fields are then empty.
+    """
     review_ids = [r.review_id for r in records]
     entity_ids = [r.entity_id for r in records if r.entity_id is not None]
     payloads = {r.review_id: (r.verification_results or {}) for r in records}
@@ -367,16 +372,18 @@ async def _work_items(db, records: List[reg.ReviewRecord], *, now: datetime,
     priority = await _priority_context(db, case_ids)
     sampled = await _sampled_entities(db, entity_ids)
     unavailable = await _unavailable_sources(db, entity_ids)
-    names = await _entity_names(db, entity_ids)
-    qhins = await _qhins_for(db, entity_ids)
+    names = await _entity_names(db, entity_ids) if labels else {}
+    qhins = await _qhins_for(db, entity_ids) if labels else {}
     # Provenance and identity (QA-052, QA-040): the delivery each case was
     # created against and the resolved holder, in two batched lookups.
     from app.tefca_registry.identity import principal, resolve_principals
 
     principals = await resolve_principals(
-        db, [r.assigned_to_user_id for r in records if r.assigned_to_user_id])
+        db, [r.assigned_to_user_id for r in records
+             if r.assigned_to_user_id and labels])
     deliveries = await _deliveries_for(
-        db, [p.get("source_intake_id") for p in payloads.values() if p.get("source_intake_id")])
+        db, [p.get("source_intake_id") for p in payloads.values()
+             if p.get("source_intake_id") and labels])
 
     items = []
     for record in records:
@@ -470,7 +477,7 @@ _PAYLOAD_KEYS = (
     "pending_exclusion_candidate")
 
 
-async def _slim_records(db, stmt) -> List[Any]:
+async def _slim_records(db, stmt, *, once: bool = True) -> List[Any]:
     """The rows of a `ReviewRecord` select without their evidence snapshots.
 
     `verification_results` holds the full evidence of a review. Loading it for
@@ -479,10 +486,23 @@ async def _slim_records(db, stmt) -> List[Any]:
     derivation reads are returned, with their JSON types unchanged.
     """
     record = reg.ReviewRecord
+    # A large snapshot is stored compressed, and every `->` on the stored column
+    # decompresses all of it again. Appending an empty object returns the whole
+    # document decompressed once; OFFSET keeps the planner from inlining the
+    # expression back into each key lookup.
+    # `once=False` for a sorted, limited statement: there the whole document
+    # would be carried through the sort for every matching row.
+    column = record.verification_results
+    if once:
+        document = (select(column.op("||", return_type=JSONB)(
+            literal_column("'{}'::jsonb", JSONB)).label("doc"))
+            .correlate(record).offset(0).lateral("snapshot"))
+        stmt = stmt.outerjoin(document, true())
+        column = document.c.doc
     pairs: List[Any] = []
     for key in _PAYLOAD_KEYS:
         pairs.append(literal(key, String, literal_execute=True))
-        pairs.append(record.verification_results[key])
+        pairs.append(column[key])
     return (await db.execute(stmt.with_only_columns(
         record.review_id, record.entity_id, record.source_record_id,
         record.assigned_to_user_id, record.assigned_at, record.created_at,
@@ -668,7 +688,7 @@ async def work_queue(db, *, queue_source: Optional[str] = None,
     # bound is stated in the payload rather than hidden: a truncated queue that
     # looks complete is worse than one that says it was truncated.
     ceiling = 2000
-    records = await _slim_records(db, stmt.limit(ceiling))
+    records = await _slim_records(db, stmt.limit(ceiling), once=False)
     items = await _work_items(db, list(records), now=now,
                               due_soon_within_hours=due_soon_within_hours,
                               stale_after_days=stale_after_days)
@@ -794,7 +814,7 @@ async def dashboard(db, *, queue_source: Optional[str] = None,
     limitations: Dict[str, int] = {}
     async for item in _derived(db, records, now=now,
                                due_soon_within_hours=due_soon_within_hours,
-                               stale_after_days=stale_after_days):
+                               stale_after_days=stale_after_days, labels=False):
         total += 1
         reportable += 1 if item["reportable"] else 0
         by_state[item["state"]] = by_state.get(item["state"], 0) + 1
@@ -905,8 +925,12 @@ async def qa_workload(db, *, queue_source: Optional[str] = None,
     from app.tefca_registry.qa_gate import _latest_determination
 
     now = now or datetime.utcnow()
-    records = await _slim_records(
-        db, _scoped(select(reg.ReviewRecord), queue_source))
+    # State and QA lists come from the events and these three columns; the
+    # evidence snapshot is not needed here at all.
+    records = (await db.execute(_scoped(
+        select(reg.ReviewRecord), queue_source).with_only_columns(
+            reg.ReviewRecord.review_id, reg.ReviewRecord.reportable_at,
+            reg.ReviewRecord.assigned_to_user_id))).all()
 
     awaiting, returned, escalated, approved = [], [], [], []
     events: Dict[str, List[reg.ReviewDecisionEvent]] = {}
