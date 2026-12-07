@@ -368,6 +368,19 @@ def _check_snapshot_writer(su, app_url):
         _expect_db_error(lambda: _run_sql_as(app_url, lock), "permission denied")
         return
     _run_sql_as(app_url, lock)
+    # OPEN ITEM, asserted as it stands (not fixed by this profile; owner/DBA decision). The older audit trigger on
+    # this table is SECURITY DEFINER as docuaction_owner, but in the recorded ownership model the application owns
+    # area1_mutation_log, so the owner role cannot write the audit row and the new write is refused.
+    assert _sql(su, "select proowner::regrole::text, (select relowner::regrole::text from pg_class "
+                    "where oid = 'public.area1_mutation_log'::regclass), "
+                    "has_table_privilege('docuaction_owner', 'public.area1_mutation_log', 'INSERT') "
+                    "from pg_proc where proname = 'area1_log_mutation'") == [
+        ("docuaction_owner", "docuaction_app", False)]
+    _expect_db_error(lambda: _run_sql_as(app_url, write), "permission denied for table area1_mutation_log")
+    print("OPEN: snapshot-date write refused by the audit-log ownership; confirmed")
+    # one change only, as a DBA would make it, to confirm the cause; undone nowhere: the database is disposable
+    _sql(su, "grant insert on public.area1_mutation_log to docuaction_owner")
+    _sql(su, "grant usage on sequence public.area1_mutation_log_id_seq to docuaction_owner")
     _run_sql_as(app_url, write)
     wipe = f"UPDATE rce_source_intakes SET source_metadata = jsonb_build_object() WHERE id = '{intake}'"
     _expect_db_error(lambda: _run_sql_as(app_url, wipe), "only the snapshot-date keys")
