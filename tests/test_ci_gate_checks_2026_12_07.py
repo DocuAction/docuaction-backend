@@ -61,9 +61,14 @@ def test_a_match_capture_counts_as_a_binding(pattern):
     assert len(se._module_bindings(tree)["X"]) == 2
 
 
-def test_composed_prefilter_sees_a_space_before_the_parenthesis(tmp_path):
+@pytest.mark.parametrize("source", [
+    'A_SQL = " ".join (["SELECT", "1"])\n',
+    'A_SQL = (" ".join  # assemble\n         (["SELECT", "1"]))\n',
+    'A_SQL = (" "\n         .join(["SELECT", "1"]))\n',
+])
+def test_composed_prefilter_does_not_depend_on_the_spelling_of_the_call(tmp_path, source):
     (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "q.py").write_text('A_SQL = " ".join (["SELECT", "1"])\n', encoding="utf-8")
+    (tmp_path / "app" / "q.py").write_text(source, encoding="utf-8")
     found, problems = se.find_composed_statements([tmp_path / "app"])
     assert found or problems
 
@@ -84,6 +89,13 @@ def _match(severity, state, namespace):
 def test_a_malformed_match_is_not_a_passing_scan(bad):
     with pytest.raises(chk.CheckError):
         chk.evaluate_gate(_report([bad]), [])
+
+
+def test_a_fixed_match_with_no_severity_is_not_a_passing_scan():
+    match = _match("High", "fixed", "debian")
+    del match["vulnerability"]["severity"]
+    with pytest.raises(chk.CheckError, match="no severity"):
+        chk.evaluate_gate(_report([match]), [])
 
 
 def test_a_fixed_high_is_not_dropped_behind_another_namespace():

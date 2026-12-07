@@ -747,7 +747,9 @@ def find_composed_statements(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, str]],
             except (OSError, UnicodeDecodeError):
                 problems.append(f"{rel}: unreadable; cannot check for composed SQL statements")
                 continue
-            if not re.search(r"\.\s*(join|replace)\s*\(", source):
+            # The method name alone: comments, brackets and line breaks may stand
+            # between it and the call.
+            if not re.search(r"(join|replace)", source):
                 continue
             try:
                 sites, issues = composed_sites(source)

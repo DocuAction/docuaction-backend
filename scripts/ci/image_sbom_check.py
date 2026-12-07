@@ -337,6 +337,9 @@ def evaluate_gate(report: Dict[str, Any], exceptions: List[Dict[str, Any]]) -> D
         if not f["id"] or not f["package"]:
             # It would be counted as "Unknown" and so never gate anything.
             raise CheckError(f"vulnerability report match {n} names no advisory or no package")
+        if not (m.get("vulnerability") or {}).get("severity"):
+            # "Unknown" stated by the scanner is a result; no severity at all is not.
+            raise CheckError(f"vulnerability report match {n} ({f['id']}) carries no severity")
         # Namespace, severity and fix state are part of the key: a second feed's
         # "fixed High" must not disappear behind an earlier unfixed entry.
         key = (f["id"], f["package"], f["version"], f["type"], f["namespace"], f["severity"], f["fix_state"])
