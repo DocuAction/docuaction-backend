@@ -158,3 +158,14 @@ def test_fixture_jobs_check_out_full_history():
     for workflow, job in (("convergence-fixture.yml", "fixture:"), ("pr-tests.yml", "postgres-conv:")):
         body = _read(".github", "workflows", workflow)
         assert "fetch-depth: 0" in body.split(job, 1)[1].split("\n      - uses: actions/setup-python", 1)[0], workflow
+
+
+def test_one_migration_at_a_time():
+    workflow = _read(".github", "workflows", "prod-migration.yml").replace("
+", "
+")
+    assert "concurrency:
+  group: prod-database-migration
+  cancel-in-progress: false" in workflow
+    source = _read("scripts", "prod_managed_profile_20260903.py")
+    assert source.count("with step_lock(sync_url):") == 5, "every writing step holds the lock"

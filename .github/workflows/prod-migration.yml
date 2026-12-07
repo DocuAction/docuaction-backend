@@ -52,6 +52,11 @@ on:
         required: true
         type: string
 
+# One run at a time; a queued run never cancels one in progress.
+concurrency:
+  group: prod-database-migration
+  cancel-in-progress: false
+
 permissions:
   id-token: write
   contents: read

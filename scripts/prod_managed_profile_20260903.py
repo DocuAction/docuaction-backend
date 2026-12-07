@@ -30,7 +30,8 @@ Steps, in order:
      --abort-prepare     (owner-run)  Only while the database is still at the
      start revision: undoes step 1.
 
-Without the matching --i-understand-* flag every step only reports.
+Without the matching --i-understand-* flag every step only reports. Each writing
+step holds one database-wide advisory lock, so two steps cannot run at once.
 
 Between steps 1 and 3 the application must not be restarted or redeployed. A
 start with startup schema mutation enabled would try to ALTER a table it does not
@@ -97,6 +98,11 @@ DEFAULT_LOCK_TIMEOUT = "60s"
 #: The revisions the chain can be left at after committing: the ones before each concurrent index build.
 RESUME_REVISIONS = ("20261008_record_check_results", "20261030_default_routing_prov")
 RECORD_PROFILE = "managed-20260903"
+#: Held by every writing step. Without it an ABORT started while the first chain segment is still uncommitted
+#: would still read the start revision and take ownership back underneath the migration.
+LOCK_KEY = "docuaction.managed_migration"
+_TRY_LOCK = text("select pg_try_advisory_lock(hashtext(:key))")
+_LOCK_HELD = text("select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid() and granted")
 
 assert not set(CHAIN_ALTERS) & conv.AREA1_OWNER_TABLES, "Area-1 tables are never re-owned or re-granted here"
 assert not set(CHAIN_REFERENCES) & (set(CHAIN_ALTERS) | conv.AREA1_OWNER_TABLES)
@@ -173,6 +179,27 @@ assert set(_TO_OWNER) == set(_APP_DML) == set(_TO_APP) == set(CHAIN_ALTERS)
 
 def _refuse(message):
     raise SystemExit("REFUSED (managed gate 20260903): " + message)
+
+
+@contextlib.contextmanager
+def step_lock(sync_url):
+    """One writing step at a time. A separate idle autocommit session: it blocks no concurrent index build."""
+    engine = sa.create_engine(sync_url, isolation_level="AUTOCOMMIT", connect_args={
+        "keepalives": 1, "keepalives_idle": 60, "keepalives_interval": 30, "keepalives_count": 5})
+    try:
+        with engine.connect() as conn:
+            if not conn.execute(_TRY_LOCK, {"key": LOCK_KEY}).scalar():
+                _refuse("another migration step holds the lock on this database; wait for it to end. Nothing was done.")
+            yield
+            try:
+                held = conn.execute(_LOCK_HELD).scalar()
+            except sa.exc.SQLAlchemyError:
+                held = 0
+            if not held:
+                raise SystemExit("FAILED: the step ran, but its lock session was lost before it ended. Confirm that "
+                                 "no other step ran, then check the revision before continuing.")
+    finally:
+        engine.dispose()
 
 
 def _script_directory():
@@ -548,6 +575,7 @@ def finalize(engine, become_role=None):
         if rows != heads:
             _refuse(f"FINALIZE requires the database at head {heads}; it is at {rows}. Ownership is left as it is "
                     "(abort at the start revision; otherwise resume or restore).")
+        verify_chain_result(conn)       # a run that reached head but failed verification is not finalized
         conv.finalize_ownership(_SameTransaction(conn))
         verify_runtime_privileges(conn, _remove_added(conn))
 
@@ -588,7 +616,8 @@ def main():
                 print_plan(gate(conn))
             print("\nMANAGED PREPARE DRY-RUN. Add --i-understand-prepare-writes to execute.")
             return
-        prepare(engine, args.restore_point, become_role=args.bootstrap_as_role)
+        with step_lock(sync_url):
+            prepare(engine, args.restore_point, become_role=args.bootstrap_as_role)
         print("MANAGED PREPARE COMPLETE")
     elif args.managed_migrate:
         if not args.i_understand_migration_writes:
@@ -596,7 +625,8 @@ def main():
                 print_plan(gate(conn, after_prepare=True))
             print("\nMANAGED MIGRATE DRY-RUN. Add --i-understand-migration-writes to execute.")
             return
-        managed_migrate(sync_url, args.admin_role)
+        with step_lock(sync_url):
+            managed_migrate(sync_url, args.admin_role)
         print("MANAGED MIGRATE COMPLETE")
     elif args.managed_resume:
         if not args.i_understand_migration_writes:
@@ -604,19 +634,22 @@ def main():
                 print(resume_gate(conn, args.expected_current))
             print("\nMANAGED RESUME DRY-RUN. Add --i-understand-migration-writes to execute.")
             return
-        managed_migrate(sync_url, args.admin_role, resume_from=args.expected_current)
+        with step_lock(sync_url):
+            managed_migrate(sync_url, args.admin_role, resume_from=args.expected_current)
         print("MANAGED RESUME COMPLETE")
     elif args.finalize:
         if not args.i_understand_finalize_writes:
             print("FINALIZE DRY-RUN. Add --i-understand-finalize-writes to execute.")
             return
-        finalize(engine, become_role=args.bootstrap_as_role)
+        with step_lock(sync_url):
+            finalize(engine, become_role=args.bootstrap_as_role)
         print("FINALIZE COMPLETE")
     else:
         if not args.i_understand_abort_writes:
             print("ABORT DRY-RUN. Add --i-understand-abort-writes to execute.")
             return
-        abort_prepare(engine, become_role=args.bootstrap_as_role)
+        with step_lock(sync_url):
+            abort_prepare(engine, become_role=args.bootstrap_as_role)
         print("ABORT COMPLETE")
 
 

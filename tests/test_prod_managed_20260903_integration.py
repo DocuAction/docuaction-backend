@@ -586,3 +586,27 @@ def test_failure_after_a_commit_is_resumable(fixture_db, old_tree, index, stops_
     _assert_stopped(fixture_db, su, stops_at)
     _sql(su, f"drop index public.{index}")
     _resume_and_finish(fixture_db, su, stops_at)
+
+
+def test_only_one_writing_step_at_a_time(fixture_db, old_tree):
+    from sqlalchemy import text
+    su = _ready(fixture_db, old_tree)
+    holder = _eng(fixture_db).connect().execution_options(isolation_level="AUTOCOMMIT")
+    try:
+        assert holder.execute(text("select pg_try_advisory_lock(hashtext('docuaction.managed_migration'))")).scalar()
+        for refused in (_migrate(fixture_db, ok=False), _abort(fixture_db, ok=False),
+                        _finalize(fixture_db, ok=False), _resume(fixture_db, HEAD, ok=False)):
+            assert "holds the lock" in refused, refused[-800:]
+        with su.connect() as c:
+            assert _version(c) == [START]
+            assert _owner(c, "review_records") == "docuaction_owner"
+    finally:
+        holder.close()
+    assert "MANAGED MIGRATE COMPLETE" in _migrate(fixture_db)
+    # head reached, but something the chain should have left is missing: FINALIZE refuses and changes nothing
+    _sql(su, "alter table public.report_export_jobs rename column report_type to report_type_x")
+    assert "post-chain verification" in _finalize(fixture_db, ok=False)
+    with su.connect() as c:
+        assert _owner(c, "review_records") == "docuaction_owner"
+    _sql(su, "alter table public.report_export_jobs rename column report_type_x to report_type")
+    assert "FINALIZE COMPLETE" in _finalize(fixture_db)
