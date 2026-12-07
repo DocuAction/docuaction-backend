@@ -111,7 +111,13 @@ def test_the_migration_chains_on_the_previous_head_and_the_chain_has_one_head():
         scripts.get_revision("20261205_usps_call_quota").down_revision
         == "20261130_iqvia_flg07_outcome"
     )
-    assert scripts.get_heads() == ["20261205_usps_call_quota"]
+    # 20261207_intake_snapshot_writer (runtime role may record the snapshot-date keys
+    # of rce_source_intakes.source_metadata, trigger-limited) follows 20261205_usps_call_quota.
+    assert (
+        scripts.get_revision("20261207_intake_snapshot_writer").down_revision
+        == "20261205_usps_call_quota"
+    )
+    assert scripts.get_heads() == ["20261207_intake_snapshot_writer"]
 
 
 async def _catalog():
