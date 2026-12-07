@@ -744,7 +744,7 @@ jobs:
             CODE=$(curl -s -m 20 -o health.json -w '%{http_code}' "https://${PROD_HOSTNAME}/health") || CODE=000
             LIVE=""
             if [ "$CODE" = "200" ]; then
-              LIVE=$(python3 -c "import json;print(json.load(open('health.json')).get('git_sha') or '')" 2>/dev/null) || LIVE=""
+              LIVE=$(python3 -c "import json,re;v=str(json.load(open('health.json')).get('git_sha') or '');print(v if re.fullmatch('[0-9A-Za-z._-]{0,64}',v) else 'malformed')" 2>/dev/null) || LIVE=""
             fi
             [ "$LIVE" = "$RELEASE_SHA" ] && break
             echo "read $i: HTTP $CODE, git_sha '${LIVE:-<none>}', waiting for ${RELEASE_SHA}"
