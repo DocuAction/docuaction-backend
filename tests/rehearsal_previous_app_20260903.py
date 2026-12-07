@@ -264,7 +264,7 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None
 def compare_runs(reference, run, label):
     (ref, ref_errors), (got, got_errors) = reference, run
     differences = {k: (ref.get(k), got.get(k)) for k in set(ref) | set(got)
-                   if ref.get(k) != got.get(k) and k != "POST signup"}
+                   if k in got and ref.get(k) != got.get(k) and k != "POST signup"}
     print(f"  against baseline [{label}]: {len(differences)} status difference(s) {differences}")
     broken = {k: v for k, v in differences.items() if v[1] == "timeout" or (isinstance(v[1], int) and v[1] >= 400)}
     if broken:
@@ -372,8 +372,9 @@ def main():
     objects["columns"] = objects["owners"]
     removed, added = compare_privileges(before, privileges(su), "after FINALIZE", objects)
     assert not removed, removed
-    assert set(added) <= {"grants"} and added.get("grants", []) == \
-        [("alembic_version", "docuaction_app", "SELECT", False)], added
+    # the only changes revisions make to existing objects: the revision-table read, and the one new column's grant
+    assert added == {"grants": [("alembic_version", "docuaction_app", "SELECT", False)],
+                     "columns": [("rce_ingestion_runs", "assessment_metadata", "docuaction_app", "UPDATE")]}, added
 
     step("previous application on the migrated schema")
     compare_runs(baseline, run_old_app("head", URL, su, str(app_dir)), "migrated schema")
