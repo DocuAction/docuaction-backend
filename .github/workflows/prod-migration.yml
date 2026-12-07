@@ -47,6 +47,11 @@ on:
           - none
           - 20261008_record_check_results
           - 20261030_default_routing_prov
+      resume_restore_point:
+        description: 'Resume only, when the recorded restore point is over 24 h old: a new UTC time, e.g. 2026-01-31T02:00:00Z'
+        required: false
+        default: ''
+        type: string
       handshake_issue:
         description: 'Issue number where this job posts its runner IPv4 for the operator temporary /32'
         required: true
@@ -107,6 +112,7 @@ jobs:
           ALLOWED_HOSTS: '*'
           START_REVISION: ${{ inputs.start_revision }}
           RESUME_FROM: ${{ inputs.resume_from }}
+          RESUME_RESTORE_POINT: ${{ inputs.resume_restore_point }}
         run: |
           set -euo pipefail
           # The convergence utility imports the application models (candidate metadata);
@@ -149,10 +155,10 @@ jobs:
               python scripts/prod_managed_profile_20260903.py --managed-migrate --i-understand-migration-writes --expected-revision 20260903_delivery_grants --admin-role pgadmin
               ;;
             20260903_delivery_grants/20261008_record_check_results)
-              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261008_record_check_results --admin-role pgadmin
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261008_record_check_results --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT"
               ;;
             20260903_delivery_grants/20261030_default_routing_prov)
-              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261030_default_routing_prov --admin-role pgadmin
+              python scripts/prod_managed_profile_20260903.py --managed-resume --i-understand-migration-writes --expected-current 20261030_default_routing_prov --admin-role pgadmin --restore-point "$RESUME_RESTORE_POINT"
               ;;
             20260829_report_artifacts/none)
               python scripts/prod_legacy_convergence.py --managed-migrate --i-understand-migration-writes --expected-revision 20260829_report_artifacts --admin-role pgadmin

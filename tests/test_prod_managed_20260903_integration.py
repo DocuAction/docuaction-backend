@@ -972,3 +972,93 @@ def test_a_later_revision_in_the_repository_is_never_run(fixture_db, old_tree):
         os.remove(later)
     _migrate(fixture_db)
     _finalize(fixture_db)
+
+
+def test_resume_needs_a_usable_restore_point(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _plant_index(fixture_db, "ix_iqvia_assess_snapshot")
+    _migrate(fixture_db, ok=False)
+    _sql(su, "drop index public.ix_iqvia_assess_snapshot")
+    _forge(su, restore_point="2026-01-01T00:00:00Z")
+    stopped = "20261008_record_check_results"
+    before = _state_of_world(su)
+    assert "older than 24 hours" in _resume(fixture_db, stopped, ok=False)
+    assert _state_of_world(su) == before
+    fresh = _now()
+    _run(_url_as(fixture_db, MIGRATION_ID), "--managed-resume", "--i-understand-migration-writes",
+         "--expected-current", stopped, "--restore-point", fresh)
+    record = _record(su)
+    assert record["restore_point"] == "2026-01-01T00:00:00Z" and record["resume_restore_point"] == fresh, record
+
+
+def test_a_late_state_write_cannot_overwrite_a_finalized_record(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    _finalize(fixture_db)
+    done = _record(su)
+    late = ("import sys, sqlalchemy as sa\n"
+            "sys.path.insert(0, 'scripts')\n"
+            "import prod_managed_profile_20260903 as p\n"
+            "engine = sa.create_engine(sys.argv[1])\n"
+            "p._set_state(engine, 'MIGRATED', sys.argv[2], ('MIGRATING',))\n"
+            "p._set_state(engine, 'MIGRATED', 'another-operation', ('FINALIZED',))\n")
+    env = dict(os.environ, DATABASE_URL=fixture_db, SECRET_KEY="t" * 64, ALLOWED_HOSTS="*")
+    out = subprocess.run([sys.executable, "-c", late, fixture_db, done["operation_id"]], cwd=REPO, env=env,
+                         capture_output=True, text=True, check=True).stdout
+    assert out.count("could not record state MIGRATED") == 2, out
+    assert _record(su) == done
+
+
+def test_owner_role_rights_reached_through_another_role_are_seen(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    helper = "rehearsal_helper_" + uuid.uuid4().hex[:8]
+    _sql(su, f"create role {helper} nologin")
+    try:
+        _sql(su, f"grant insert on tefca_reg_audit_log to {helper}")
+        _sql(su, f"grant {helper} to docuaction_owner")
+        out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                   "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+        assert "already holds ['insert:tefca_reg_audit_log']" in out, out[-900:]
+        _sql(su, f"revoke {helper} from docuaction_owner")
+        _prepare(fixture_db)
+        _sql(su, f"grant {helper} to docuaction_owner")
+        out = _abort(fixture_db, ok=False)
+        assert "ABORT could not restore ['insert:tefca_reg_audit_log']" in out, out[-900:]
+    finally:
+        _sql(su, f"revoke {helper} from docuaction_owner")
+        _sql(su, f"revoke insert on tefca_reg_audit_log from {helper}")
+        _sql(su, f"drop role {helper}")
+    _abort(fixture_db)
+
+
+def test_prepare_refuses_when_an_owned_sequence_would_become_unusable(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    _sql(su, "create sequence public.test_owned_seq")
+    _sql(su, "alter sequence public.test_owned_seq owner to docuaction_app")
+    _sql(su, "alter sequence public.test_owned_seq owned by public.rce_issues.id")
+    before = _state_of_world(su)
+    out = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+               "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "could not use sequence(s) ['test_owned_seq']" in out, out[-900:]
+    assert _state_of_world(su) == before
+    _sql(su, "drop sequence public.test_owned_seq")
+    _prepare(fixture_db)
+
+
+def test_a_guard_trigger_with_fewer_events_does_not_count(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    _migrate(fixture_db)
+    name = "trg_review_event_append_only_rows"
+    definition = _sql(su, f"select pg_get_triggerdef(oid) from pg_trigger where tgname = '{name}'")[0][0]
+    _sql(su, f"drop trigger {name} on review_decision_events")
+    _sql(su, f"create trigger {name} before update on review_decision_events for each row "
+             "execute function review_event_append_only_guard()")
+    out = _finalize(fixture_db, ok=False)
+    assert f"{name} on review_decision_events runs review_event_append_only_guard type 27" in out, out[-900:]
+    _sql(su, f"drop trigger {name} on review_decision_events")
+    _sql(su, definition)
+    _finalize(fixture_db)
