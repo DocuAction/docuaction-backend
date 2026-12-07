@@ -404,13 +404,6 @@ def main():
     print("writes made after the restore point are absent from the restored database (expected data loss)")
     compare_runs(baseline, run_old_app("restored", DRILL_URL, drill, str(app_dir)), "restored database")
 
-    if lazy_creators:
-        step("consequence of the lazy table creation for the gate (restored copy)")
-        run_old_app("lazy", DRILL_URL, drill, str(app_dir), only=list(lazy_creators)[:1])
-        out = base._run(base._url_as(DRILL_URL, base.ENTRA_ADMIN), "--managed-prepare",
-                        "--bootstrap-as-role", base.LEGACY_OWNER, ok=False)
-        print([line for line in out.splitlines() if "REFUSED" in line][:1])
-
     step("result")
     if findings:
         for f in findings:
