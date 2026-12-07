@@ -10,7 +10,7 @@
 # report if absent; the run continues and the reduced coverage is stated plainly.
 
 # --- reporting (optional; a built-in renderer is used when absent) -----------
-jinja2>=3.1.0
+jinja2>=3.1.6
 
 # --- SAST (Phase 1B) ---------------------------------------------------------
 semgrep>=1.60.0            # LGPL-2.1, free rulesets (p/python, p/owasp-top-ten, ...)
