@@ -768,8 +768,9 @@ jobs:
           /api/enterprise/queue /api/enterprise/jobs /api/decisions
           /api/documents /api/outputs /api/process-file /api/intelligence/outputs
           /api/export/x/pdf /api/templates /api/plan/usage /api/sla/status
+          /api/enterprise/audit /api/enterprise/tenant /api/enterprise/status
           """.split()
-          served = ["/api/auth/sso/status", "/api/enterprise/audit", "/api/admin/users"]
+          served = ["/api/auth/sso/status", "/api/tefca/audit-trail", "/api/admin/users"]
           for path in not_served:
               code = status(path)
               if code != 404:

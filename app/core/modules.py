@@ -82,7 +82,7 @@ MODULE_REGISTRY: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "case_management": ("CORE_OPTIONAL", ("/api/v1/case-management",)),
     "bulletin_intelligence": ("CORE_OPTIONAL", ("/api/v1/bulletin",)),
     # Action Center, Validation Queue and Decision Bank. Only these sub-prefixes of
-    # "/api/enterprise" are owned: its audit, tenant and status routes stay Core.
+    # "/api/enterprise" are owned: its audit, tenant and status routes are Core.
     "platform_operations": ("CORE_OPTIONAL", (
         "/api/enterprise/actions", "/api/enterprise/queue", "/api/enterprise/jobs",
         "/api/enterprise/decisions", "/api/decisions", "/api/validation",
@@ -112,8 +112,7 @@ PROGRAM_PROFILES: Dict[str, FrozenSet[str]] = {
 SCOPED_CORE_PREFIXES: Tuple[str, ...] = (
     "/health", "/api/config",
     "/api/auth",                      # sign-in, session, password reset, SSO
-    "/api/admin",                     # users, access, operational health
-    "/api/enterprise/audit", "/api/enterprise/tenant", "/api/enterprise/status",
+    "/api/admin",                     # users, access, user activity, operational health
     "/api/process",                   # called by the TEFCA ARC review workspace
 )
 # Mounted Core prefixes the allowlist profile does not serve. The list changes
@@ -122,6 +121,7 @@ SCOPED_CORE_PREFIXES: Tuple[str, ...] = (
 SCOPED_REFUSED_CORE_PREFIXES: Tuple[str, ...] = (
     "/api/documents", "/api/outputs", "/api/process-file", "/api/intelligence",
     "/api/export", "/api/templates", "/api/plan", "/api/sla",
+    "/api/enterprise/audit", "/api/enterprise/tenant", "/api/enterprise/status",
     "/docs", "/redoc", "/openapi.json",
 )
 ALLOWLIST_PROFILES: Dict[str, Tuple[str, ...]] = {"TEFCA_ARC_BULLETIN": SCOPED_CORE_PREFIXES}

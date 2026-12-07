@@ -209,11 +209,12 @@ _REFUSED = (
     "/api/documents", "/api/documents/upload", "/api/outputs/1", "/api/process-file",
     "/api/intelligence/outputs", "/api/templates", "/api/plan/usage", "/api/sla/check",
     "/api/sla/notifications", "/api/enterprise", "/api/something-new",
+    "/api/enterprise/audit", "/api/enterprise/audit/entity/1", "/api/enterprise/tenant",
+    "/api/enterprise/tenant/setup", "/api/enterprise/status",
 )
 _SERVED = (
     "/health", "/api/config", "/api/auth/me", "/api/auth/login", "/api/auth/refresh",
-    "/api/admin/users", "/api/enterprise/audit", "/api/enterprise/audit/entity/1",
-    "/api/enterprise/tenant", "/api/enterprise/status", "/api/process",
+    "/api/admin/users", "/api/admin/users/1/activity", "/api/tefca/audit-trail", "/api/process",
     "/api/tefca/status", "/api/tefca/validation/queue", "/api/tefca/arc/cases",
     "/api/v1/tefca/reviews", "/api/v1/usps/metrics", "/api/reports/sow",
     "/api/learning/TEFCA_ARC", "/api/v1/bulletin/latest",
