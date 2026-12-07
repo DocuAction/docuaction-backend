@@ -810,6 +810,7 @@ def test_gate_refuses_extra_rights_before_anything_runs(fixture_db, old_tree):
 
 
 def test_the_chain_does_not_start_unless_migrating_is_recorded(fixture_db, old_tree):
+    from sqlalchemy import text
     su = _ready(fixture_db, old_tree)
     with su.begin() as c:           # every COMMENT now fails, so the ledger cannot be written
         c.execute(text("create schema test_only"))
@@ -824,6 +825,7 @@ def test_the_chain_does_not_start_unless_migrating_is_recorded(fixture_db, old_t
 
 
 def test_finalize_refuses_replica_only_guards_and_column_insert_grants(fixture_db, old_tree):
+    from sqlalchemy import text
     su = _ready(fixture_db, old_tree)
     _migrate(fixture_db)
     with su.begin() as c:

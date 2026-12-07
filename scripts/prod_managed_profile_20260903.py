@@ -618,14 +618,14 @@ def prepare(engine, restore_point, become_role=None):
         if active is not None:
             parse_restore_point(active["restore_point"])    # the recorded one is kept, so it must still be usable
         if active is None:
-            standing = [k for k in NEVER_BEFORE_PREPARE if _grant_held(conn, k)]
-            if standing:
-                _refuse(f"{OWNER_ROLE} already holds {standing}, which PREPARE adds and FINALIZE or ABORT remove. "
-                        "A DBA must account for it and revoke it first.")
             moved = sorted(set(CHAIN_ALTERS) - set(state["to_reown"]))
             if moved:
                 _refuse(f"{moved} already owned by {OWNER_ROLE} but there is no active PREPARE record. The record "
                         "is not recreated: recover it, return ownership by hand, or restore.")
+            standing = [k for k in NEVER_BEFORE_PREPARE if _grant_held(conn, k)]
+            if standing:
+                _refuse(f"{OWNER_ROLE} already holds {standing}, which PREPARE adds and FINALIZE or ABORT remove. "
+                        "A DBA must account for it and revoke it first.")
             asked = datetime.datetime.fromisoformat(restore_point.replace("Z", "+00:00"))
             if asked > conn.execute(_SERVER_NOW).scalar():
                 _refuse(f"restore point {restore_point} is later than the database's own clock.")
