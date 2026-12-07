@@ -143,8 +143,9 @@ def _extract_excel(file_path: str) -> dict:
 
         try:
             for sheet in wb.sheetnames:
-                if cells > EXCEL_MAX_CELLS_SCANNED:
-                    break                       # the limit is for the whole workbook
+                if cells >= EXCEL_MAX_CELLS_SCANNED:
+                    truncated = True            # the limit is for the whole workbook
+                    break
                 ws = wb[sheet]
                 text_parts.append(f"--- Sheet: {sheet} ---")
                 rows = 0
@@ -163,7 +164,7 @@ def _extract_excel(file_path: str) -> dict:
                         truncated = True
                         break
                     if len(row) > EXCEL_COMPACT_ROW_WIDTH:
-                        row = [f"{get_column_letter(n)}={cell}" for n, cell in enumerate(row, 1) if cell is not None]
+                        row = [f"{get_column_letter(n)}={cell}" for n, cell in enumerate(row, 1) if cell is not None and str(cell).strip()]
                     row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
                     if not any(cell is not None and str(cell).strip() for cell in row):
                         continue            # separators alone are not content

@@ -140,3 +140,26 @@ def test_the_cell_limit_covers_the_whole_workbook(tmp_path, monkeypatch):
     out = document_processor._extract_excel(str(path))
     assert out["truncated"] is True and "one 3" in out["text"]
     assert "one 4" not in out["text"] and "two" not in out["text"]
+
+
+def test_a_sheet_ending_exactly_at_the_limit_stops_the_workbook(tmp_path, monkeypatch):
+    from openpyxl import Workbook
+
+    monkeypatch.setattr(document_processor, "EXCEL_MAX_CELLS_SCANNED", 2)
+    wb = Workbook()
+    wb.active.title = "one"
+    wb.active.append(["a"])
+    wb.active.append(["b"])
+    wb.create_sheet("two").append(["c"])
+    path = tmp_path / "exact.xlsx"
+    wb.save(path)
+
+    out = document_processor._extract_excel(str(path))
+    assert out["truncated"] is True and "two" not in out["text"]
+
+
+def test_wide_rows_holding_only_spaces_are_blank(tmp_path):
+    cells = [(i, 600, "   ") for i in range(1, 11)] + [(11, 1, "real")]
+    out = document_processor._extract_excel(_workbook(tmp_path, cells))
+    assert out["text"].splitlines()[1:] == ["real"]
+
