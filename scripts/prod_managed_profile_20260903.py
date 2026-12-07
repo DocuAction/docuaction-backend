@@ -712,10 +712,11 @@ def verify_runtime_privileges(conn, removed=()):
             wanted = {"SELECT", "INSERT", "UPDATE", "DELETE"}
         problems += [f"{APP_ROLE} lacks {p} on {table}" for p in sorted(wanted - held)]
     for kind, statement in (
-            ("SELECT on view", text("select relname from pg_class where relkind='v' and relnamespace="
-                                    "'public'::regnamespace and not has_table_privilege(:a, oid, 'SELECT')")),
-            ("USAGE on sequence", text("select relname from pg_class where relkind='S' and relnamespace="
-                                       "'public'::regnamespace and not has_sequence_privilege(:a, oid, 'USAGE')")),
+            # CASE keeps the privilege function from being evaluated on other kinds of relation
+            ("SELECT on view", text("select relname from pg_class where relnamespace='public'::regnamespace and "
+                                    "case when relkind='v' then not has_table_privilege(:a, oid, 'SELECT') end")),
+            ("USAGE on sequence", text("select relname from pg_class where relnamespace='public'::regnamespace and "
+                                       "case when relkind='S' then not has_sequence_privilege(:a, oid, 'USAGE') end")),
             ("EXECUTE on function", text(
                 "select proname from pg_proc p where pronamespace='public'::regnamespace "
                 "and prorettype <> 'trigger'::regtype and not has_function_privilege(:a, p.oid, 'EXECUTE') "
