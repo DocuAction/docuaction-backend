@@ -32,6 +32,7 @@ Never raises to the caller. Every failure path returns a `USPSAddressResult` wit
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import email.utils
 import logging
 import math
@@ -380,6 +381,16 @@ class CircuitBreaker:
 
 # ── Retry-After (2026-12-05) ─────────────────────────────────────────────────
 
+#: Set by `standardize` for one check; a request actually sent appends to it.
+_SENT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("usps_sent", default=None)
+
+
+def _mark_sent() -> None:
+    sent = _SENT.get()
+    if sent is not None:
+        sent.append(True)
+
+
 def _retry_after_seconds(value: Optional[str], *, now: float) -> Optional[float]:
     """A `Retry-After` header as seconds from `now` (a wall-clock timestamp).
 
@@ -389,6 +400,8 @@ def _retry_after_seconds(value: Optional[str], *, now: float) -> Optional[float]
     if not value or not value.strip():
         return None
     text = value.strip()
+    if not text.isascii():              # float() would read full-width digits
+        return None
     try:
         seconds = float(text)
     except ValueError:
@@ -658,6 +671,7 @@ class USPSClient:
             started = time.perf_counter()
             request_id = uuid.uuid4().hex[:12]
             try:
+                _mark_sent()
                 resp = await self._http.post(
                     OAUTH_ENDPOINT,
                     json={"grant_type": "client_credentials",
@@ -872,6 +886,7 @@ class USPSClient:
                           retry_in_s=round(decision.retry_in_s))
                 return None, _refusal_kind(decision), decision
             try:
+                _mark_sent()
                 resp = await self._http.get(
                     ADDRESS_ENDPOINT, params=params,
                     headers={"Authorization": f"Bearer {token}"},
@@ -923,6 +938,10 @@ class USPSClient:
                               http_status=resp.status_code, retry_in_s=round(delay, 2),
                               from_retry_after=retry_after is not None,
                               attempt=attempt + 1)
+                    # Other workers share the quota and must hear of the wait too.
+                    publish = getattr(self.address_quota, "publish_block", None)
+                    if retry_after and publish is not None:
+                        await publish(retry_after)
                     await self._sleep(delay)
                     waited += delay
                     attempt += 1
@@ -980,6 +999,8 @@ class USPSClient:
             params["ZIPCode"] = zip5.strip()
 
         started = time.perf_counter()
+        sent: list = []
+        _SENT.set(sent)                 # wait_for's task copies this context
         try:
             resp, failure, refusal = await asyncio.wait_for(
                 self._request_with_retries(
@@ -1029,6 +1050,16 @@ class USPSClient:
                     available=False, method="usps_error", failure_kind=failure,
                     error=f"{error} This is not a finding about the address.",
                     latency_ms=round(latency_ms, 2))
+            if failure == FAILURE_DEADLINE_EXCEEDED and not sent:
+                # Time ran out before anything was sent: nothing was learned
+                # about USPS, so the breaker is not charged.
+                self.circuit.release_probe(probe)
+                self.metrics.record_fallback()
+                return USPSAddressResult(
+                    available=False, method="usps_error", failure_kind=failure,
+                    error="The time allowed for this address check ran out before USPS "
+                          "was called. This is not a finding about the address.",
+                    latency_ms=round(latency_ms, 2))
             if failure == FAILURE_DEADLINE_EXCEEDED:
                 return self._fail(
                     request_id, latency_ms, city, state,
@@ -1062,6 +1093,13 @@ class USPSClient:
         if not isinstance(payload, dict):
             return self._fail(request_id, latency_ms, city, state,
                               "USPS response was not a JSON object", resp.status_code)
+        address = payload.get("address")
+        if not isinstance(address, dict) or not any(
+                isinstance(address.get(key), str) and address[key].strip()
+                for key in ("streetAddress", "city", "state", "ZIPCode")):
+            # A 200 with no address in it is not an observation of this address.
+            return self._fail(request_id, latency_ms, city, state,
+                              "USPS response carried no address", resp.status_code)
 
         result = self._parse(payload, street=street, city=city, state=state,
                              zip5=zip5, latency_ms=latency_ms)

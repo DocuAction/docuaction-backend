@@ -150,20 +150,20 @@ def test_default_jitter_draws_inside_the_band():
 
 
 def test_retries_stop_at_the_total_wait_cap():
-    """A Retry-After within the per-wait cap three times over would exceed the
-    total; the client stops rather than sleeping past MAX_TOTAL_WAIT_S."""
+    """A Retry-After that fits the total twice but not three times: the client
+    stops rather than sleeping past MAX_TOTAL_WAIT_S."""
     calls = {"address": 0}
 
     def handler(request):
         if request.url.path == uc.OAUTH_ENDPOINT:
             return _token_ok()
         calls["address"] += 1
-        return httpx.Response(503, headers={"Retry-After": str(int(uc.RETRY_AFTER_MAX_S))})
+        return httpx.Response(503, headers={"Retry-After": "3"})
 
     client = _client(handler)
     result = _check(client)
     assert result.failure_kind == uc.FAILURE_UPSTREAM
-    assert sum(client.slept) <= uc.MAX_TOTAL_WAIT_S
+    assert client.slept == [3.0, 3.0] and sum(client.slept) <= uc.MAX_TOTAL_WAIT_S
     assert calls["address"] == 1 + len(client.slept) <= 1 + uc.MAX_RETRIES
 
 
