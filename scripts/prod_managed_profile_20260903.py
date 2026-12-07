@@ -368,7 +368,7 @@ def parse_restore_point(value):
         _refuse("--restore-point must be an ISO 8601 UTC time such as 2026-01-31T02:00:00Z.")
     age = datetime.datetime.now(datetime.timezone.utc) - moment
     if not datetime.timedelta(0) <= age <= datetime.timedelta(hours=24):
-        _refuse(f"restore point {value} is in the future or older than 24 hours.")
+        _refuse(f"--restore-point (given or recorded) {value} is in the future or older than 24 hours.")
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
