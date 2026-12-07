@@ -91,7 +91,7 @@ def seed_every_table(engine):
             allowed = {}
             for col in columns:
                 for _name, definition in checks:
-                    found = re.search(rf"{col[0]}[^']*?(?:= ANY \(\(?ARRAY\[|= |IN \()\(?'([^']*)'", definition)
+                    found = re.search(rf"\b{col[0]}\b[^']*?(?:= ANY \(\(?ARRAY\[|= |IN \()\(?'([^']*)'", definition)
                     if found:
                         allowed.setdefault(col[0], found.group(1))
                 if "sha256" in col[0]:
