@@ -27,6 +27,7 @@ import test_prod_managed_20260903_integration as base  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 SU = os.environ["CONV_SUPERUSER_URL"]
+os.environ.setdefault("DATABASE_URL", SU)   # current-code imports require one; each step passes its own
 OLD_PYTHON = os.environ["OLD_APP_PYTHON"]
 DB, DRILL = "rehearsal_20260903", "rehearsal_restore"
 URL = SU.rsplit("/", 1)[0] + "/" + DB
