@@ -119,7 +119,7 @@ jobs:
       # continue-on-error was a scanner/setup FAILURE, which now fails the job.
       - name: Run StackHawk scan
         if: steps.gate.outputs.run == 'true'
-        uses: stackhawk/hawkscan-action@c1e45bcbf45150d9bb7b3c173267fb92f0e651e5 # v2.1.3
+        uses: stackhawk/hawkscan-action@d4e7bbecb55bb61d3c0c07a715c67cf85b468a43 # v3.2.0
         with:
           apiKey: ${{ secrets.HAWK_API_KEY }}
           configurationFiles: stackhawk.yml
