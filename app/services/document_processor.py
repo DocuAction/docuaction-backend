@@ -22,6 +22,12 @@ logger = logging.getLogger("docuaction.document_processor")
 _TEXT_SUFFIXES = (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html")
 # Non-empty rows read from one sheet; the same bound as document_extractor.
 EXCEL_MAX_ROWS_PER_SHEET = 500
+# Blank rows are not counted above, so the walk itself needs its own bound.
+EXCEL_MAX_ROWS_SCANNED_PER_SHEET = 5000
+#: cells walked per workbook; only a pathologically wide file reaches it
+EXCEL_MAX_CELLS_SCANNED = 2_000_000
+#: rows wider than this are written as "column=value" pairs, so gaps keep their meaning without padding
+EXCEL_COMPACT_ROW_WIDTH = 512
 
 
 def _refused(error: DocumentExtractionError) -> dict:
@@ -129,19 +135,39 @@ def _extract_excel(file_path: str) -> dict:
         # The archive's expanded size is checked before anything opens it.
         check_office_archive(file_path)
         from openpyxl import load_workbook
+        from openpyxl.utils import get_column_letter
         wb = load_workbook(file_path, read_only=True, data_only=True)
         text_parts = []
         truncated = False
+        cells = 0
 
         try:
             for sheet in wb.sheetnames:
+                if cells >= EXCEL_MAX_CELLS_SCANNED:
+                    truncated = True            # the limit is for the whole workbook
+                    break
                 ws = wb[sheet]
                 text_parts.append(f"--- Sheet: {sheet} ---")
                 rows = 0
-                for row in ws.iter_rows(values_only=True):
+                # Without this, one cell in the last column pads EVERY row to 16,384 cells;
+                # with it, each row ends at its own last cell.
+                if hasattr(ws, "reset_dimensions"):
+                    ws.reset_dimensions()
+                for scanned, row in enumerate(ws.iter_rows(values_only=True)):
+                    cells += len(row)
+                    if cells > EXCEL_MAX_CELLS_SCANNED:
+                        text_parts.append("... (truncated)")
+                        truncated = True
+                        break
+                    if scanned >= EXCEL_MAX_ROWS_SCANNED_PER_SHEET:
+                        text_parts.append("... (truncated)")
+                        truncated = True
+                        break
+                    if len(row) > EXCEL_COMPACT_ROW_WIDTH:
+                        row = [f"{get_column_letter(n)}={cell}" for n, cell in enumerate(row, 1) if cell is not None and str(cell).strip()]
                     row_text = " | ".join(str(cell) if cell is not None else "" for cell in row)
-                    if not row_text.strip():
-                        continue
+                    if not any(cell is not None and str(cell).strip() for cell in row):
+                        continue            # separators alone are not content
                     if rows >= EXCEL_MAX_ROWS_PER_SHEET:
                         text_parts.append("... (truncated)")
                         truncated = True
