@@ -391,24 +391,42 @@ def find_nosec_markers(root: Path) -> Tuple[List[Tuple[str, int, str, str]], Lis
 
 def _normalised(source: str, first: int, last: int) -> str:
     """Lines first..last of `source` without comments, blank lines or trailing
-    whitespace. Text inside a string is otherwise kept as written (leading and
-    interior whitespace counts); a blank line or trailing spaces inside a
-    multi-line string are dropped like any other."""
+    whitespace. Text inside a string literal is kept as written, including blank
+    lines and trailing spaces inside a multi-line string."""
     comments = collections.defaultdict(list)
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT:
             comments[tok.start[0]].append(tok.start[1])
     out = []
+    inside = _string_interior_lines(source)
     # Numbered as `ast` and `tokenize` number them: a line ends at a newline and
     # nowhere else. (`str.splitlines` also breaks at form feed, U+2028 and
     # others, which would move the hashed window off the statement.)
     for number, line in enumerate(source.split("\n"), start=1):
         if first <= number <= last:
+            if number in inside:        # the line ends inside a string literal: its text counts
+                out.append(line)
+                continue
             if comments.get(number):
                 line = line[:min(comments[number])]
             if line.strip():
                 out.append(line.rstrip())
     return "\n".join(out)
+
+
+def _string_interior_lines(source: str) -> set:
+    """Numbers of the lines whose end lies inside a multi-line string literal."""
+    inside: set = set()
+    open_fstrings: List[int] = []       # Python 3.12 tokenises an f-string in parts
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        name = tokenize.tok_name.get(tok.type, "")
+        if name.endswith("STRING_START"):
+            open_fstrings.append(tok.start[0])
+        elif name.endswith("STRING_END") and open_fstrings:
+            inside.update(range(open_fstrings.pop(), tok.end[0]))
+        elif tok.type == tokenize.STRING:
+            inside.update(range(tok.start[0], tok.end[0]))
+    return inside
 
 
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -468,6 +486,11 @@ def _module_bindings(tree: ast.Module) -> Dict[str, List[Tuple[str, Any]]]:
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 out[alias.asname or alias.name].append((_OTHER, node))
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            # `case x`, `case [*x]` and `case {**x}` bind a name held as a plain string
+            captured = node.rest if isinstance(node, ast.MatchMapping) else node.name
+            if captured:
+                out[captured].append((_OTHER, node))
         elif isinstance(node, ast.Delete):
             for target in node.targets:
                 for name in _stored_names(target):
@@ -724,7 +747,9 @@ def find_composed_statements(roots=SEMGREP_ROOTS) -> Tuple[List[Dict[str, str]],
             except (OSError, UnicodeDecodeError):
                 problems.append(f"{rel}: unreadable; cannot check for composed SQL statements")
                 continue
-            if ".join(" not in source and ".replace(" not in source:
+            # The method name alone: comments, brackets and line breaks may stand
+            # between it and the call.
+            if not re.search(r"\b(join|replace)\b", source):
                 continue
             try:
                 sites, issues = composed_sites(source)
@@ -1017,7 +1042,8 @@ def unapproved(entries: List[Dict[str, Any]], today: dt.date, kind: str = "bandi
     out = []
     for e in entries:
         status = e.get("approval_status")
-        who = str(e.get("approved_by") or "").strip()
+        named = e.get("approved_by")
+        who = named.strip() if isinstance(named, str) else ""      # `true` is not a person
         if status != APPROVED:
             out.append(f"{kind} entry {e['id']}: NOT APPROVED (approval_status="
                        f"{status if isinstance(status, str) and status else 'not recorded'!r}; "
@@ -1037,7 +1063,7 @@ def unapproved(entries: List[Dict[str, Any]], today: dt.date, kind: str = "bandi
             continue
         if when > today:
             out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_on is in the future)")
-        elif when < dt.date.fromisoformat(str(e["recorded_on"])):
+        elif e.get("recorded_on") and when < dt.date.fromisoformat(str(e["recorded_on"])):
             out.append(f"{kind} entry {e['id']}: NOT APPROVED (approved_on is before recorded_on: the "
                        f"approval predates what it approves)")
     return out
@@ -1106,7 +1132,8 @@ def main(argv: List[str] | None = None) -> int:
         print(f"scanner exceptions: {len(composed)} composed SQL statement(s) recorded and unchanged "
               f"(not exceptions: built with str.join or str.replace from constants, which Bandit does not "
               f"report). This list is NOT exhaustive: other spellings and request-time composition are not detected.")
-        pending = unapproved(bandit, today) + unapproved(semgrep, today, "semgrep")
+        pending = (unapproved(bandit, today) + unapproved(semgrep, today, "semgrep")
+                   + unapproved(entries, today, "pip_audit"))
         if pending:
             # Fail closed: a recorded exception that nobody has approved is not an exception.
             print("::error::scanner exceptions are recorded but NOT APPROVED - the scan fails until "
