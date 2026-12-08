@@ -21,7 +21,7 @@ bandit>=1.7.5              # Apache-2.0, Python-specific
 # PATH or in security-platform/tools/. MIT licensed.
 
 # --- dependencies / SCA + SBOM (Phase 1D) ------------------------------------
-pip-audit>=2.7.0           # Apache-2.0, PyPI advisory database
+pip-audit>=2.10.1           # Apache-2.0, PyPI advisory database
 cyclonedx-bom>=4.0.0       # Apache-2.0, SBOM generation
 # npm audit ships with npm. trivy is a Go binary (Apache-2.0) - install separately.
 
