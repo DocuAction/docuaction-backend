@@ -370,7 +370,8 @@ def test_a_malformed_retry_after_blocks_nothing_and_falls_back_to_backoff(header
             return _token()
         calls["address"] += 1
         if calls["address"] == 1:
-            return httpx.Response(429, headers={"Retry-After": header})
+            # Bytes: a non-ASCII str is refused by httpx and never reaches the parser.
+            return httpx.Response(429, headers={"Retry-After": header.encode("utf-8")})
         return httpx.Response(200, json=ADDRESS_OK)
 
     client = _client(handler, clock=clock,

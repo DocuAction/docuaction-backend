@@ -385,6 +385,7 @@ class PostgresQuotaLimiter:
         self._counters = _Counters()
         self._last_used: Optional[int] = None
         self._last_retry_in_s = 0.0
+        self._last_answer_at = 0.0
         self._last_error: Optional[str] = None
         self._unavailable_reasons: Dict[str, int] = {"timeout": 0, "table_missing": 0,
                                                      "other": 0}
@@ -410,6 +411,7 @@ class PostgresQuotaLimiter:
     async def acquire(self) -> QuotaDecision:
         now = self._clock()
         if now < self._local_blocked_until:
+            self._last_answer_at = now
             self._last_retry_in_s = self._local_blocked_until - now
             return self._counters.note(QuotaDecision(False, STATE_RETRY_AFTER,
                                                      self._last_retry_in_s))
@@ -429,6 +431,7 @@ class PostgresQuotaLimiter:
             return self._unavailable(exc)
 
         self._last_error = None
+        self._last_answer_at = self._clock()      # the wait is as of the answer
         self._last_used = answer.get("used")
         if granted:
             self._last_retry_in_s = 0.0
@@ -444,6 +447,12 @@ class PostgresQuotaLimiter:
     async def block(self, seconds: float) -> None:
         seconds = min(max(0.0, seconds), RETRY_AFTER_BLOCK_MAX_S)
         self._local_blocked_until = max(self._local_blocked_until, self._clock() + seconds)
+        await self.publish_block(seconds)
+
+    async def publish_block(self, seconds: float) -> None:
+        """Tell the other workers only. A caller that is about to wait the time
+        out itself uses this, so it is not refused by its own copy on waking."""
+        seconds = min(max(0.0, seconds), RETRY_AFTER_BLOCK_MAX_S)
         try:
             await self._bounded(lambda: self._store.block(self.product, seconds))
         except asyncio.CancelledError:
@@ -463,11 +472,13 @@ class PostgresQuotaLimiter:
         liveness probe. The shared count moves with every other worker, so
         `used_in_window` is the figure at this worker's last attempt."""
         local_block = max(0.0, self._local_blocked_until - self._clock())
+        # The last answer's wait, less the time that has passed since.
+        remaining = max(0.0, self._last_retry_in_s - (self._clock() - self._last_answer_at))
         return {"mode": self.mode, "shared_across_workers": True,
                 "limit_per_hour": self.limit,
                 "used_in_window": self._last_used,
                 "used_in_window_is": "as of this worker's last attempt",
-                "retry_in_s": int(math.ceil(max(local_block, self._last_retry_in_s
+                "retry_in_s": int(math.ceil(max(local_block, remaining
                                                 if self._counters.last_state in
                                                 (STATE_BUDGET_USED, STATE_RETRY_AFTER) else 0.0))),
                 "retry_after_block": (local_block > 0
