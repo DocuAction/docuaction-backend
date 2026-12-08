@@ -788,10 +788,10 @@ async def test_a_release_cancelled_midway_discards_the_connection_and_re_raises(
     real = await live.store.store.acquire_run_lock(key)
     hanging = _HangingConnection(real)
     task = asyncio.ensure_future(live.store.store.release_run_lock(hanging, key))
-    await hanging.reached.wait()
+    await asyncio.wait_for(hanging.reached.wait(), 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 10)
     assert hanging.discarded, "a connection that may still hold the lock is not pooled"
     assert await _lock_is_free(live, key)
 
@@ -811,12 +811,15 @@ async def test_an_acquire_cancelled_midway_discards_the_connection_and_re_raises
 
     monkeypatch.setattr(database, "engine", _Engine())
     task = asyncio.ensure_future(live.store.store.acquire_run_lock(key))
-    while not made:
-        await asyncio.sleep(0)
-    await made[0].reached.wait()
+    for _ in range(1000):                       # bounded: fail, never hang
+        if made:
+            break
+        await asyncio.sleep(0.01)
+    assert made, "acquire_run_lock never asked for a connection"
+    await asyncio.wait_for(made[0].reached.wait(), 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 10)
     assert made[0].discarded
     monkeypatch.setattr(database, "engine", real_engine)
     assert await _lock_is_free(live, key)

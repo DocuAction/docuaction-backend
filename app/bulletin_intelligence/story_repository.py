@@ -150,6 +150,9 @@ def get_articles(agency_id: str, limit: int = 500,
             rows = [a for a in _db._mem_articles.values() if a.get("agency_id") == agency_id]
             if section:
                 rows = [a for a in rows if a.get("topic") == section]
+            if since_iso:
+                rows = [a for a in rows if (a.get("ingested_at") or "") >= since_iso]
+            rows.sort(key=lambda a: a.get("ingested_at") or "", reverse=True)
             return rows[:limit]
         try:
             q = "SELECT data FROM articles WHERE agency_id=?"

@@ -10,7 +10,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Query
 
-from .auth import guard
+from .auth import guard, guard_always
 from fastapi.responses import StreamingResponse
 
 try:
@@ -563,11 +563,12 @@ async def download_briefing_excel_public(briefing_id: str):
     """Client-facing Excel for a briefing — PUBLIC, same access model as the HTML
     preview. FCC contacts open both from an emailed link and have no accounts.
 
-    Columns are the reader's view (#, Topic, Source, Headline, Summary, URL) plus
-    a Summary sheet of counts by topic. Internal QA signals — relevance score,
-    story-group id, subscription flag — are deliberately absent: this endpoint is
-    unauthenticated, and those belong to the guarded QA sheet at
-    /briefings/{id}/excel-qa.
+    Columns are the contract deliverable set A-K (excel_export.HEADERS), which
+    includes Subscription Required and the High/Medium/Low Relevance band, plus a
+    Summary sheet. Internal QA columns (excel_export.QA_HEADERS) are never written
+    here: they belong to the QA workbook at /briefings/{id}/excel-qa, which always
+    requires a signed-in viewer. Rows are every story linked in the briefing,
+    RELATED coverage included, so the row count can exceed article_count.
     """
     briefing, _agency, arts = _briefing_articles(briefing_id)
 
@@ -616,7 +617,7 @@ async def download_briefing_excel_public(briefing_id: str):
     )
 
 
-@router.get("/briefings/{briefing_id}/excel-qa", dependencies=guard("viewer"))
+@router.get("/briefings/{briefing_id}/excel-qa", dependencies=guard_always("viewer"))
 async def download_briefing_excel(briefing_id: str):
     """Download a briefing as the internal QA workbook — LOGIN REQUIRED.
 

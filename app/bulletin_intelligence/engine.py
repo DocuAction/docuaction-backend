@@ -347,7 +347,11 @@ _agencies:  Dict[str, AgencyConfig] = {}
 # in-progress while a recent timestamp is present. Auto-expires after the TTL so
 # a crashed cycle can never permanently block future runs.
 _running_cycles: Dict[str, float] = {}
+# The scheduler waits this out (scheduler.MAX_GUARD_WAITS * RETRY_BACKOFF_S);
+# raise those with it.
 CYCLE_LOCK_TTL = 180  # seconds (covers a typical 1-2 min cycle)
+# Whether the cycle holding the guard was asked to e-mail its briefing.
+_delivering_cycles: Dict[str, bool] = {}
 
 
 def _hash(url: str, title: str) -> str:
@@ -2348,21 +2352,37 @@ async def build_briefing_outputs(agency: AgencyConfig, articles: List[Article], 
     .docx from them (so summaries aren't generated twice). Returns
     (html, docx_bytes, sections). `sections` is what actually rendered, so the caller
     can report a story count that matches the document instead of the pre-render
-    candidate count; it is [] when the AGT render failed and the simple fallback was
-    used. docx_bytes is b'' if the Word render fails — HTML is always returned. Never
+    candidate count; it is [] when no story rendered, and None when the AGT render
+    failed and the simple fallback was used. docx_bytes is b'' if the Word render fails — HTML is always returned. Never
     raises: any failure falls back to a simple HTML so the cycle can't crash."""
     try:
         sections = await _prepare_briefing_sections(agency, articles)
         html = _render_agt_html(agency, briefing_date, sections)
     except Exception as e:
         logger.error(f"AGT briefing build failed; using simple HTML: {e}")
-        return _simple_html(agency, articles, briefing_date), b"", []
+        return _simple_html(agency, articles, briefing_date), b"", None
     try:
         docx_bytes = _render_agt_docx(agency, briefing_date, sections)
     except Exception as e:
         logger.warning(f"DOCX render failed: {e}")
         docx_bytes = b""
     return html, docx_bytes, sections
+
+
+def _visible_counts(sections, candidates) -> tuple:
+    """(story count, count by topic) of what the reader sees.
+
+    Empty sections are not emitted, so a render with no story at all is [] and
+    counts 0. None means the render failed: _simple_html then lists every
+    candidate, so the candidates are the visible set."""
+    if sections is None:
+        topics = [art.topic for art in candidates]
+    else:
+        topics = [story.get("_topic") or "other" for _name, stories in sections for story in stories]
+    counts: dict = {}
+    for topic in topics:
+        counts[topic] = counts.get(topic, 0) + 1
+    return len(topics), counts
 
 
 # ── Boolean section matching (the client's Appendix A spec) ────────────────────
@@ -3815,9 +3835,11 @@ async def run_daily_cycle(
         return {
             "agency_id": agency_id,
             "status": "already_running",
+            "delivering": _delivering_cycles.get(agency_id, False),
             "message": "A collection cycle is already in progress for this agency. Please wait for it to finish.",
         }
     _running_cycles[agency_id] = now_ts
+    _delivering_cycles[agency_id] = auto_deliver
     # Released in `finally`. It used to be released only on the success path, so
     # a cycle that raised left the guard set for CYCLE_LOCK_TTL; the scheduler's
     # retry 90 s later was then answered "already_running", which it reads as
@@ -3826,7 +3848,11 @@ async def run_daily_cycle(
         return await _run_daily_cycle(agency, agency_id, auto_deliver, lookback_hours,
                                       now_ts, scheduled_slot, send_if_claim_unavailable)
     finally:
-        _running_cycles.pop(agency_id, None)
+        # Only the current holder releases: a cycle that outlived the TTL must
+        # not clear the guard of the one that started after it.
+        if _running_cycles.get(agency_id) == now_ts:
+            _running_cycles.pop(agency_id, None)
+            _delivering_cycles.pop(agency_id, None)
 
 
 async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_hours: int,
@@ -4211,24 +4237,7 @@ async def _run_daily_cycle(agency, agency_id: str, auto_deliver: bool, lookback_
     # document containing 41. Count the rendered stories instead. One rendered story =
     # one cluster primary; its RELATED links are additional coverage of that same
     # story, so they are deliberately not counted again here.
-    rendered = [s for _sec_name, _stories in sections for s in _stories]
-    # Test `sections`, not `rendered`: _collect_sections always returns all nine
-    # section tuples (empty headers included), so a truthy `sections` means the AGT
-    # render ran. Only the fallback returns []. A successful render with zero stories
-    # must therefore report 0, not fall back to the candidate count.
-    if sections:
-        article_count = len(rendered)
-        topic_counts = {}
-        for s in rendered:
-            _t = s.get("_topic") or "other"
-            topic_counts[_t] = topic_counts.get(_t, 0) + 1
-    else:
-        # AGT render failed -> _simple_html, which lists every briefing article, so
-        # briefing_arts IS the visible set on that path.
-        article_count = len(briefing_arts)
-        topic_counts = {}
-        for art in briefing_arts:
-            topic_counts[art.topic] = topic_counts.get(art.topic, 0) + 1
+    article_count, topic_counts = _visible_counts(sections, briefing_arts)
     logger.info(
         f"Briefing counts: {article_count} rendered stories "
         f"(from {len(briefing_arts)} briefing candidates)"
@@ -4568,16 +4577,39 @@ def get_latest_briefing(agency_id: str) -> Optional[Dict]:
     return d
 
 
+def _aware_instant(value) -> Optional[datetime]:
+    """An ISO timestamp as an aware datetime (naive values are UTC), or None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _eastern_date_of(value) -> Optional[Any]:
+    """Eastern calendar date of an ISO timestamp (naive values are UTC), or None."""
+    dt = _aware_instant(value)
+    return dt.astimezone(_ET).date() if dt else None
+
+
 def get_today_briefing(agency_id: str) -> Optional[Dict]:
-    """Newest briefing generated *today* (matches briefing_id date prefix, the
-    same clock the scheduler/watchdog use), or None if none exists yet."""
-    today = datetime.now().strftime("%Y%m%d")
-    prefix = f"{agency_id}_{today}"
+    """Newest briefing generated *today*, Eastern time, or None if none exists yet.
+
+    "Today" is the Eastern date of `generated_at`, the same rule the scheduler's
+    catch-up uses. It used to be the briefing-id prefix compared with the
+    container's local date, which on a UTC container is already "tomorrow" from
+    19:00/20:00 ET: GET /today then found nothing and started a new cycle every
+    evening."""
+    today = datetime.now(_ET).date()
     todays = [b for b in _briefings.values()
-              if b.agency_id == agency_id and b.briefing_id.startswith(prefix)]
+              if b.agency_id == agency_id
+              and _eastern_date_of(getattr(b, "generated_at", None)) == today]
     if not todays:
         return None
-    todays.sort(key=lambda b: (b.generated_at or "", b.briefing_id), reverse=True)
+    # Newest by the instant, not the string: offsets differ between writers.
+    todays.sort(key=lambda b: (_aware_instant(b.generated_at), b.briefing_id), reverse=True)
     d = _summarize_briefing(todays[0])
     return d
 

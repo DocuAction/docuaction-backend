@@ -59,6 +59,9 @@ RUN_MINUTE = 1                     # :01 → 12:01 AM ET daily delivery
 PREVIEW_HOUR = 20                  # Sunday 8 PM ET preview
 MAX_CYCLE_ATTEMPTS = 3             # retries per cycle before alerting
 RETRY_BACKOFF_S = 90               # wait between cycle retries
+# Waits of RETRY_BACKOFF_S for a non-e-mailing cycle that holds the engine's
+# guard. Together they must exceed engine.CYCLE_LOCK_TTL.
+MAX_GUARD_WAITS = 3
 MIN_VALID_ARTICLES = 1             # a real briefing must carry at least this many
 # A late job is still worth running any time before the team needs it. 5 hours
 # means a job scheduled for 1 AM still fires up to 6 AM if the scheduler was busy.
@@ -149,7 +152,8 @@ async def _scheduled_delivery_done(agency_id: str, day, *, include_briefings: bo
 
 
 async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
-                         lookback_hours: int, catch_up: bool = False) -> dict:
+                         lookback_hours: int, catch_up: bool = False,
+                         day=None) -> dict:
     """Run one scheduled cycle, at most once across every process.
 
     Two layers, both in the database:
@@ -167,7 +171,9 @@ async def _run_scheduled(agency_id: str, *, label: str, auto_deliver: bool,
         the database it cannot know whether one was missed.
     """
     kind = "delivery" if auto_deliver else "preview"
-    today = et_date(datetime.now(ET))
+    # `day` is the Eastern date the caller planned for (the catch-up passes the
+    # date its label and lookback were chosen for); otherwise it is read now.
+    today = day if day is not None else et_date(datetime.now(ET))
     key = single_run_key(kind, agency_id, today)
     conn = None
     try:
@@ -327,15 +333,19 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
     a persistent failure would email every hour. Pass a stable reason_key to
     collapse repeats; pass "" to always send.
     """
+    stamp = None
     if reason_key:
         stamp = (datetime.now(ET).strftime("%Y-%m-%d"), reason_key)
         if stamp in _alerted:
             logger.info(f"Alert suppressed (already sent today): {reason_key}")
             return
-        _alerted.add(stamp)
+        _alerted.add(stamp)       # reserved now; given back if the send fails
 
     key = os.getenv("SENDGRID_API_KEY", "")
     if not key:
+        # Nothing was sent, so nothing is de-duplicated: once a key is configured
+        # the next occurrence of this reason is e-mailed the same day.
+        _alerted.discard(stamp)
         logger.error(f"[ALERT — no SENDGRID_API_KEY, logging only] {subject}\n{body}")
         return
     try:
@@ -353,6 +363,7 @@ async def send_alert(subject: str, body: str, *, reason_key: str = "") -> None:
             resp.raise_for_status()
         logger.info(f"Alert emailed to {ALERT_EMAIL}: {subject}")
     except Exception as e:
+        _alerted.discard(stamp)   # not accepted: the next occurrence tries again
         logger.error(f"Failed to send alert email ({subject}): {e}")
 
 
@@ -364,8 +375,9 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
     """Run a daily cycle with retries; alert ALERT_EMAIL if it ultimately fails.
 
     A run counts as failed if it raises, returns an explicit error, or comes back
-    with no articles in the briefing. 'already_running' is treated as success —
-    another worker has it. Returns the last result dict (possibly an error dict).
+    with no articles in the briefing. 'already_running' is treated as success when
+    nothing is to be sent, or the running cycle sends. A delivery waits out a
+    running cycle that does not send. Returns the last result dict (possibly an error dict).
     """
     from app.bulletin_intelligence.engine import run_daily_cycle, get_agency
 
@@ -375,6 +387,7 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
         return {"error": f"agency {agency_id} not registered"}
 
     last_error = ""
+    guard_waits = 0  # counted apart from the attempts, which stay for real failures
     for attempt in range(1, MAX_CYCLE_ATTEMPTS + 1):
         try:
             logger.info(f"{label}: {agency.name} attempt {attempt}/{MAX_CYCLE_ATTEMPTS} "
@@ -386,9 +399,23 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
                               send_if_claim_unavailable=send_if_claim_unavailable)
             result = await run_daily_cycle(**kwargs)
 
+            # A manual run that e-mails nothing must not stand in for the
+            # delivery. The delivery claim still allows only one e-mail.
+            while (auto_deliver and result.get("status") == "already_running"
+                   and not result.get("delivering") and guard_waits < MAX_GUARD_WAITS):
+                guard_waits += 1
+                logger.info(f"{label}: a cycle that sends no e-mail is running for "
+                            f"{agency_id} — waiting ({guard_waits}/{MAX_GUARD_WAITS})")
+                await asyncio.sleep(RETRY_BACKOFF_S)
+                result = await run_daily_cycle(**kwargs)
+
             if result.get("status") == "already_running":
-                logger.info(f"{label}: cycle already running for {agency_id} — leaving it")
-                return result
+                if not auto_deliver or result.get("delivering"):
+                    logger.info(f"{label}: cycle already running for {agency_id} — leaving it")
+                    return result
+                last_error = "another cycle was still running; nothing was e-mailed"
+                logger.error(f"{label}: {last_error}")
+                break
 
             count = result.get("in_briefing", result.get("article_count", 0)) or 0
             if result.get("error"):
@@ -423,6 +450,11 @@ async def _run_cycle_with_retry(agency_id: str, *, label: str,
                     reason_key=f"send-failed:{agency_id}",
                 )
                 return result
+            elif auto_deliver and _delivery_status(result) == "skipped_empty":
+                # Nothing was sent and the day's claim is unused: try again, and
+                # tell a person if the attempts run out.
+                last_error = "the briefing rendered no stories; nothing was e-mailed"
+                logger.error(f"{label}: attempt {attempt} — {last_error}")
             elif auto_deliver and _delivery_status(result) == "skipped_claim_unavailable":
                 await _guard_alert(agency_id, label, et_date(datetime.now(ET)), catch_up=True,
                                    detail=f"delivery claim unavailable; briefing "
@@ -588,15 +620,18 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
         logger.warning(f"Catch-up ({source}) skipped — engine unavailable: {e}")
         return
 
-    now_et = datetime.now(ET)
-    plan = _todays_delivery_plan(now_et)
-    if plan is None:
-        return  # Sunday — nothing to deliver in the morning
-    if (now_et.hour, now_et.minute) < (RUN_HOUR, RUN_MINUTE):
-        return  # too early — the scheduled job hasn't been due yet
-
-    label, lookback = plan
     for agency in list_agencies():
+        # The plan is read per agency: an earlier agency's cycle can run past
+        # midnight, and the next agency must then be judged on the new Eastern
+        # date (too early, Sunday, or its own label and lookback), never run
+        # under the previous day's plan and claim the new day's slot.
+        now_et = datetime.now(ET)
+        plan = _todays_delivery_plan(now_et)
+        if plan is None:
+            return  # Sunday — nothing to deliver in the morning
+        if (now_et.hour, now_et.minute) < (RUN_HOUR, RUN_MINUTE):
+            return  # too early — the scheduled job hasn't been due yet
+        label, lookback = plan
         if _has_briefing_for_today(agency.agency_id):
             # Already generated today — nothing to heal. But "generated" is not
             # "e-mailed": say so, once, if the e-mail was never confirmed.
@@ -608,7 +643,7 @@ async def ensure_todays_briefing(*, source: str = "watchdog"):
         )
         await _run_scheduled(
             agency.agency_id, label=label, auto_deliver=True, lookback_hours=lookback,
-            catch_up=True,
+            catch_up=True, day=et_date(now_et),
         )
 
 
