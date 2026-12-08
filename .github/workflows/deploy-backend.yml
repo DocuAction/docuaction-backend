@@ -753,6 +753,62 @@ jobs:
           echo "PROD reports git_sha: ${LIVE:-<none>}"
           [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
 
+      # Fails the release (and so rolls the image back) unless Production serves the
+      # intended program profile. Before the release an operator sets, in ONE update,
+      # DOCUACTION_PROGRAM=TEFCA_ARC_BULLETIN and
+      # DOCUACTION_MODULES_ENABLED=bulletin_intelligence. The second setting keeps
+      # Bulletin served by an image that predates this profile (before the image
+      # change, and after a rollback). This workflow cannot read or write app settings.
+      - name: Verify the deployment program profile (else roll back)
+        env:
+          EXPECTED_PROGRAM: TEFCA_ARC_BULLETIN
+        run: |
+          set -euo pipefail
+          curl -fsS -m 20 "https://${PROD_HOSTNAME}/api/config" -o prod-config.json
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+          cfg = json.load(open("prod-config.json"))
+          expected = os.environ["EXPECTED_PROGRAM"]
+          enabled = sorted(cfg.get("enabled_modules") or [])
+          print("PROD program:", cfg.get("program"), "enabled:", enabled)
+          problems = []
+          if cfg.get("program") != expected:
+              problems.append("program is %s" % cfg.get("program"))
+          if enabled != ["bulletin_intelligence", "tefca_arc"]:
+              problems.append("enabled modules are %s" % enabled)
+
+          def status(path):
+              url = "https://" + os.environ["PROD_HOSTNAME"] + path
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as r:
+                      return r.status
+              except urllib.error.HTTPError as e:
+                  return e.code
+
+          not_served = """
+          /api/ats /export /intel /api/healthcare/metrics /api/v1/case-management/info
+          /api/migration/status /api/meetings /api/transcribe /api/automations
+          /api/validation/queue /api/enterprise/decisions /api/enterprise/actions
+          /api/enterprise/queue /api/enterprise/jobs /api/decisions
+          /api/documents /api/outputs /api/process-file /api/intelligence/outputs
+          /api/export/x/pdf /api/templates /api/plan/usage /api/sla/status
+          /api/enterprise/audit /api/enterprise/tenant /api/enterprise/status
+          """.split()
+          served = ["/api/auth/sso/status", "/api/tefca/audit-trail", "/api/admin/users"]
+          for path in not_served:
+              code = status(path)
+              if code != 404:
+                  problems.append("%s answered %s, expected 404" % (path, code))
+          for path in served:
+              code = status(path)
+              if code == 404 or code >= 500:
+                  problems.append("%s answered %s" % (path, code))
+          if problems:
+              sys.exit("::error::PROD does not serve the expected program profile " + expected + ": "
+                       + "; ".join(problems) + ". An image without this profile keeps Bulletin only "
+                       + "with DOCUACTION_MODULES_ENABLED=bulletin_intelligence.")
+          PY
+
       - name: Write the release manifest
         if: always() && steps.capture.outputs.previous_image != ''
         env:

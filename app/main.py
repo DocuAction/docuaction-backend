@@ -535,7 +535,7 @@ async def health():
     upstream sources answer is a connector fact and is reported on admin health.
     """
     from app.core import request_context
-    from app.core.modules import module_enabled
+    from app.core.modules import module_enabled, path_served
 
     def _profiled(module_id: str) -> str:
         return "active" if module_enabled(module_id) else "disabled"
@@ -552,7 +552,7 @@ async def health():
         "build_time": identity["build_time"],
         "environment": identity["environment"],
         "modules": {
-            "documents": "active",
+            "documents": "active" if path_served("/api/documents") else "disabled",
             "audio": _profiled("meeting_intelligence"),
             "healthcare": _profiled("healthcare_claims"),
             "data_systems": "active",
