@@ -393,6 +393,10 @@ async def resolve_target_manually(db, case_id, *, entity_id: uuid.UUID,
         raise PriorityRefused("target resolution must name who decided it")
 
     case = await _case_or_refuse(db, case_id)
+    # One resolver at a time per request, held to the end of the transaction:
+    # without it two could both find no review case and both create one.
+    await db.execute(text("select pg_advisory_xact_lock(hashtext(:k))"),
+                     {"k": f"priority-case:{case.case_id}"})
     if await _review_for(db, case.case_id) is not None:
         raise PriorityRefused(
             f"request {case.cor_reference} already has a review case; its "
@@ -436,13 +440,22 @@ async def resolve_target_manually(db, case_id, *, entity_id: uuid.UUID,
 
 async def _received_metadata(db, case_id) -> Dict[str, Any]:
     """What was recorded when the request arrived. The append-only original."""
+    return (await _audit_by_case(db, ACT_RECEIVED, [case_id])).get(str(case_id), {})
+
+
+async def _audit_by_case(db, action: str, case_ids) -> Dict[str, Dict[str, Any]]:
+    """The earliest `action` audit entry of each of these requests."""
+    log = reg.TefcaRegAuditLog
     rows = (await db.execute(
-        select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == ACT_RECEIVED))).scalars().all()
+        select(log)
+        .where(log.action == action,
+               log.metadata_["priority_case_id"].astext.in_([str(i) for i in case_ids]))
+        .order_by(log.created_at, log.id))).scalars().all()
+    out: Dict[str, Dict[str, Any]] = {}
     for row in rows:
-        if (row.metadata_ or {}).get("priority_case_id") == str(case_id):
-            return row.metadata_ or {}
-    return {}
+        metadata = row.metadata_ or {}
+        out.setdefault(metadata.get("priority_case_id"), metadata)
+    return out
 
 
 def _case_status_received():
@@ -595,13 +608,8 @@ async def withdraw_request(db, case_id, *, reason: str, actor: str,
 
 
 async def _withdrawn_at(db, case_id) -> Optional[str]:
-    rows = (await db.execute(
-        select(reg.TefcaRegAuditLog)
-        .where(reg.TefcaRegAuditLog.action == ACT_WITHDRAWN))).scalars().all()
-    for row in rows:
-        if (row.metadata_ or {}).get("priority_case_id") == str(case_id):
-            return (row.metadata_ or {}).get("withdrawn_at")
-    return None
+    found = await _audit_by_case(db, ACT_WITHDRAWN, [case_id])
+    return found.get(str(case_id), {}).get("withdrawn_at")
 
 
 # ── the analyst's finding ────────────────────────────────────────────────────
@@ -706,12 +714,40 @@ async def _case_or_refuse(db, case_id):
     return case
 
 
+#: A request is meant to have one review case, but nothing in the schema
+#: enforces it. If there are ever two, every reader takes the FIRST created:
+#: a request that has a case is refused another (`resolve_target_manually`),
+#: so a later one is the duplicate.
+def _first_case_order():
+    return (reg.ReviewRecord.created_at, reg.ReviewRecord.review_id)
+
+
 async def _review_for(db, case_id) -> Optional[reg.ReviewRecord]:
     """The review case for a request, or None while its target is unresolved."""
     return (await db.execute(
         select(reg.ReviewRecord)
         .where(reg.ReviewRecord.verification_results["priority_case_id"].astext
-               == str(case_id)).limit(1))).scalars().first()
+               == str(case_id))
+        .order_by(*_first_case_order()).limit(1))).scalars().first()
+
+
+async def _review_ids_by_case(db, case_ids) -> Dict[str, str]:
+    """`_review_for` for many requests, in ONE pass over the review cases.
+
+    The id lives inside the evidence snapshot, so each lookup reads and
+    decompresses every case. Doing that once per request is what made the
+    summaries slow. Only identifiers come back: the caller loads one case at a
+    time, so a long list never holds every snapshot in memory at once.
+    """
+    key = reg.ReviewRecord.verification_results["priority_case_id"].astext
+    rows = (await db.execute(
+        select(key, reg.ReviewRecord.review_id)
+        .where(key.in_([str(i) for i in case_ids]))
+        .order_by(*_first_case_order()))).all()
+    out: Dict[str, str] = {}
+    for case_id, review_id in rows:
+        out.setdefault(case_id, review_id)
+    return out
 
 
 async def _review_or_refuse(db, case_id) -> reg.ReviewRecord:
@@ -739,11 +775,18 @@ async def request_state(db, case_id) -> str:
 
 async def get_request(db, case_id) -> Dict[str, Any]:
     """One request, its case, its deadline standing and its workflow state."""
-    from app.tefca_registry.qa_gate import _events, is_reportable
-
     case = await _case_or_refuse(db, case_id)
     record = await _review_for(db, case.case_id)
     received = await _received_metadata(db, case.case_id)
+    return await _request_item(db, case, record, received,
+                               await _withdrawn_at(db, case.case_id))
+
+
+async def _request_item(db, case, record, received, withdrawn_at) -> Dict[str, Any]:
+    """`get_request` for rows already in hand."""
+    from app.tefca_registry import case_assignment as assignment
+    from app.tefca_registry.qa_gate import _events, is_reportable
+
     payload = (record.verification_results or {}) if record is not None else received
     events = await _events(db, record.review_id) if record is not None else []
 
@@ -769,8 +812,11 @@ async def get_request(db, case_id) -> Dict[str, Any]:
         "assigned_to_user_id": (str(record.assigned_to_user_id)
                                 if record is not None and record.assigned_to_user_id
                                 else None),
-        "state": await request_state(db, case.case_id),
-        "withdrawn_at": await _withdrawn_at(db, case.case_id),
+        # `request_state`, without finding the review case again.
+        "state": (WITHDRAWN if withdrawn_at is not None
+                  else NEEDS_TARGET_RESOLUTION if record is None
+                  else await assignment.case_state(db, record.review_id)),
+        "withdrawn_at": withdrawn_at,
         "deadline": (case.deadline_date.isoformat() if case.deadline_date else None),
         "deadline_at_receipt": payload.get("deadline_at_receipt"),
         "severity": case.severity.value if case.severity else None,
@@ -959,15 +1005,26 @@ async def open_requests(db, *, limit: int = 100,
         .order_by(_case_model().assigned_date.desc())
         .limit(limit))).scalars().all()
 
-    out = []
+    out: List[Dict[str, Any]] = []
+    if not cases:
+        return out
+    reviews = await _review_ids_by_case(db, [c.case_id for c in cases])
+    case_ids = [c.case_id for c in cases]
+    arrivals = await _audit_by_case(db, ACT_RECEIVED, case_ids)
+    withdrawals = await _audit_by_case(db, ACT_WITHDRAWN, case_ids)
     for case in cases:
-        if await _review_for(db, case.case_id) is None \
-                and not await _received_metadata(db, case.case_id):
+        review_id = reviews.get(str(case.case_id))
+        record = None if review_id is None else (await db.execute(
+            select(reg.ReviewRecord).where(reg.ReviewRecord.review_id == review_id))).scalars().first()
+        received = arrivals.get(str(case.case_id), {})
+        if record is None and not received:
             # Not created by this service (no receipt record, no case). Left
             # alone rather than reinterpreted through a workflow it never
             # entered.
             continue
-        item = await get_request(db, case.case_id)
+        item = await _request_item(
+            db, case, record, received,
+            withdrawals.get(str(case.case_id), {}).get("withdrawn_at"))
         if item["state"] == WITHDRAWN and not include_withdrawn:
             continue
         out.append(item)
