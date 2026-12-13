@@ -24,6 +24,10 @@ import uuid
 import pytest
 
 SU = os.getenv("CONV_SUPERUSER_URL")
+if SU:      # these tests drop databases and roles with it: loopback only (every module that uses SU imports it here)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import rehearsal_isolation
+    rehearsal_isolation.require_loopback_url(SU)
 pytestmark = pytest.mark.skipif(not SU, reason="CONV_SUPERUSER_URL not set (needs a superuser test DB)")
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

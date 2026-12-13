@@ -1,6 +1,7 @@
 import asyncio
+import json
 from logging.config import fileConfig
-from sqlalchemy import MetaData, pool
+from sqlalchemy import MetaData, pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 import os
@@ -216,7 +217,35 @@ def run_migrations_offline():
         context.run_migrations()
 
 
+def _hold_chain_lock(connection):
+    """Opt-in (managed migration): the lock lives on the connection that runs the chain, so it lasts as long
+    as the chain can write. Unset leaves behaviour exactly as before."""
+    key = os.getenv("DB_MIGRATION_ADVISORY_KEY", "").strip()
+    if not key:
+        return
+    if not connection.execute(text("select pg_try_advisory_lock(hashtext(:k))"), {"k": key}).scalar():
+        raise RuntimeError("another step is writing to this database; the chain was not started.")
+    operation = os.getenv("DB_MIGRATION_OPERATION_ID", "").strip()
+    raw = connection.execute(text(
+        "select obj_description(to_regclass('public.alembic_version'), 'pg_class')")).scalar()
+    record = json.loads(raw or "{}")
+    if record.get("operation_id") != operation or record.get("state") != "MIGRATING":
+        raise RuntimeError("the preparation changed before the chain could start; nothing was applied.")
+    expected = os.getenv("DB_MIGRATION_EXPECTED_CURRENT", "").strip()
+    # Alembic names its table and the revisions name theirs without a schema: both must resolve to public, or the
+    # revision read here and the one the chain writes could belong to different tables.
+    if not connection.execute(text(
+            "select current_schema() = 'public' and to_regclass('alembic_version') = "
+            "to_regclass('public.alembic_version')")).scalar():
+        raise RuntimeError("unqualified names do not resolve to schema public for this role; nothing was applied.")
+    found = connection.execute(text("select version_num from public.alembic_version")).scalars().all()
+    if found != [expected]:
+        raise RuntimeError(f"the database is at {found}, not the expected {expected!r}; nothing was applied.")
+    connection.commit()     # the session lock stays; the chain gets its own transactions
+
+
 def do_run_migrations(connection):
+    _hold_chain_lock(connection)
     context.configure(connection=connection, target_metadata=target_metadata,
                       include_object=include_object)
     with context.begin_transaction():
@@ -236,6 +265,10 @@ async def run_async_migrations():
     migration_role = os.getenv("DB_MIGRATION_ROLE", "").strip()
     if migration_role:
         connect_args["server_settings"] = {"role": migration_role}
+    # Opt-in bound on lock waits (e.g. "60s"); unset leaves the server default.
+    lock_timeout = os.getenv("DB_MIGRATION_LOCK_TIMEOUT", "").strip()
+    if lock_timeout:
+        connect_args.setdefault("server_settings", {})["lock_timeout"] = lock_timeout
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

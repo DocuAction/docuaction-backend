@@ -28,6 +28,10 @@
 --
 -- HOW TO USE (psql, as a role that is a member of BOTH the current table owner and
 -- docuaction_owner - e.g. the server admin; not docuaction_app and not the pipeline SP)
+--   0. If your login does not INHERIT its memberships (an Entra administrator may be NOINHERIT; check
+--      `SELECT rolinherit FROM pg_roles WHERE rolname = session_user`), run `SET ROLE <server admin role>;`
+--      first, in the same session. Without it section 1 stops at step 1.11 with
+--      "permission denied for table review_decision_events" and nothing is changed.
 --   1. Run section 1 (PRE-CHECKS). Read-only. Save the output.
 --   2. In a maintenance window (ALTER TABLE ... OWNER takes a short ACCESS EXCLUSIVE lock):
 --      run section 2 (APPLY) with `psql -v ON_ERROR_STOP=1`. It is ONE transaction that also

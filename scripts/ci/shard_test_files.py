@@ -54,6 +54,7 @@ COVERED_BY_OTHER_JOB = {
 OWN_PROCESS = {
     "tests/test_prod_convergence_integration.py",
     "tests/test_prod_managed_migration_integration.py",
+    "tests/test_prod_managed_20260903_integration.py",
     "tests/test_sod_ownership_convergence_2026_10_12.py",
 }
 
