@@ -140,14 +140,14 @@ def test_migrations_run_before_the_image_change():
     code starts against the old schema."""
     job = _job(DEPLOY, "deploy-dev")
     names = [s.get("name", "") for s in job["steps"]]
-    migrate = next(i for i, n in enumerate(names) if "migrations" in n.lower())
+    migrate = next(i for i, n in enumerate(names) if "run approved migrations" in n.lower())
     change = next(i for i, n in enumerate(names) if "candidate image by digest" in n)
     assert migrate < change
 
 
 def test_migrations_are_gated_and_not_automatic():
     step = next(s for s in _job(DEPLOY, "deploy-dev")["steps"]
-                if "migrations" in s.get("name", "").lower())
+                if "run approved migrations" in s.get("name", "").lower())
     assert "run_migrations" in (step.get("if") or ""), (
         "schema change must be a deliberate, separately requested act")
 

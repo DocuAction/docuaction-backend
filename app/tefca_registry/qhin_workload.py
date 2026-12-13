@@ -63,6 +63,7 @@ import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.tefca_registry import models as reg
 from app.tefca_registry.case_assignment import (APPROVED, AVAILABLE, CLAIMED,
@@ -102,9 +103,11 @@ def _reviews_for(intake_id, sample_id=None):
     here — it was not created against a delivery, so it is not this delivery's
     review population.
     """
-    stmt = select(reg.ReviewRecord).where(
-        reg.ReviewRecord.verification_results["source_intake_id"].astext
-        == str(intake_id))
+    # No caller reads the evidence snapshot, and a delivery has thousands.
+    stmt = (select(reg.ReviewRecord)
+            .options(defer(reg.ReviewRecord.verification_results, raiseload=True))
+            .where(reg.ReviewRecord.verification_results["source_intake_id"].astext
+                   == str(intake_id)))
     if sample_id is not None:
         stmt = stmt.where(reg.ReviewRecord.sample_id == sample_id)
     return stmt

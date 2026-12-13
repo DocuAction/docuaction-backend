@@ -379,6 +379,14 @@ jobs:
       previous_image: ${{ steps.capture.outputs.previous_image }}
       deployed_digest: ${{ steps.resolve.outputs.digest }}
     steps:
+      # prod-preflight runs beside this job, so its refusal arrives too late to
+      # stop a migration here. The same rule is applied before anything happens.
+      - name: Refuse a Production request that asks for migrations
+        if: inputs.environment == 'production' && inputs.run_migrations != 'false'
+        run: |
+          echo "::error::run_migrations must be 'false' for a Production release; nothing was changed in DEV"
+          exit 1
+
       # This job RUNS ALEMBIC. Without a checkout there is no alembic.ini and no
       # alembic/versions, and `alembic current` fails with "No config file
       # found" - which the capture step swallowed into an `|| echo`, so the
@@ -725,7 +733,23 @@ jobs:
           set -euo pipefail
           # Healthy is not enough: the process answering must report the candidate commit.
           # An image that does not expose git_sha fails closed (and is rolled back).
-          LIVE=$(curl -s -m 20 "https://${PROD_HOSTNAME}/health" | python3 -c "import sys,json;print(json.load(sys.stdin).get('git_sha') or '')")
+          #
+          # Polled, not read once: after a restart the outgoing container can still
+          # answer, and a single slow or non-JSON reply says nothing about which
+          # build is running. Reading once could roll back a good release.
+          # Bounded: 20 reads, 15 s apart. The exact-SHA requirement is unchanged, and
+          # the same reply must be HTTP 200: an error page can carry the SHA too.
+          LIVE=""; CODE=000
+          for i in $(seq 1 20); do
+            CODE=$(curl -s -m 20 -o health.json -w '%{http_code}' "https://${PROD_HOSTNAME}/health") || CODE=000
+            LIVE=""
+            if [ "$CODE" = "200" ]; then
+              LIVE=$(python3 -c "import json,re;v=str(json.load(open('health.json')).get('git_sha') or '');print(v if re.fullmatch('[0-9A-Za-z._-]{0,64}',v) else 'malformed')" 2>/dev/null) || LIVE=""
+            fi
+            [ "$LIVE" = "$RELEASE_SHA" ] && break
+            echo "read $i: HTTP $CODE, git_sha '${LIVE:-<none>}', waiting for ${RELEASE_SHA}"
+            if [ "$i" -lt 20 ]; then sleep 15; fi
+          done
           echo "PROD reports git_sha: ${LIVE:-<none>}"
           [ "$LIVE" = "$RELEASE_SHA" ] || { echo "::error::PROD reports '${LIVE}', not the candidate ${RELEASE_SHA}"; exit 1; }
 
