@@ -90,6 +90,8 @@ def _old_run(old_tree, url, args):
 
 def _build(url, old_tree):
     from sqlalchemy import text
+    import rehearsal_isolation
+    rehearsal_isolation.require_loopback_url(url)      # roles are dropped next: never on a shared server
     eng = _eng(url)
     dbname = url.rsplit("/", 1)[1]
     with eng.begin() as c:
@@ -1288,3 +1290,48 @@ def test_the_target_is_stated_and_held_for_the_whole_run(fixture_db, old_tree):
     assert _state_of_world(su) == before
     _forge(su, target=HEAD)
     _finalize(fixture_db)
+
+
+# ---- 2026-12-13: absent SoD function; non-inheriting migration membership ---------------------------------
+
+def test_absent_sod_function_is_not_a_dead_end(fixture_db, old_tree):
+    """The runbook tolerates a missing review_event_enforce_sod(); the gate must too, because revision
+    20261012 creates it as the owner role. Before this the runbook passed and PREPARE then refused for ever."""
+    su = _build(fixture_db, old_tree)
+    _sql(su, "drop trigger if exists trg_review_event_sod on review_decision_events")
+    _sql(su, "drop function public.review_event_enforce_sod()")
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _map_migration_identity(su)
+    assert "NOTE: function review_event_enforce_sod does not exist" in _prepare(fixture_db)
+    assert "MANAGED MIGRATE COMPLETE" in _migrate(fixture_db)
+    assert "FINALIZE COMPLETE" in _finalize(fixture_db)
+    assert _sql(su, "select proowner::regrole::text from pg_proc where proname = 'review_event_enforce_sod'") \
+        == [("docuaction_owner",)]
+    assert _sql(su, "select count(*) from pg_trigger where tgname = 'trg_review_event_sod' "
+                    "and tgenabled in ('O', 'A')") == [(1,)]
+
+
+def test_sod_function_owned_by_another_role_is_still_refused(fixture_db, old_tree):
+    su = _build(fixture_db, old_tree)
+    _apply_sod_runbook_as_simulated_dba(fixture_db)
+    _sql(su, "alter function public.review_event_enforce_sod() owner to docuaction_app")
+    refused = _run(_url_as(fixture_db, ENTRA_ADMIN), "--managed-prepare", "--i-understand-prepare-writes",
+                   "--restore-point", _now(), "--bootstrap-as-role", LEGACY_OWNER, ok=False)
+    assert "function review_event_enforce_sod owner(s) ['docuaction_app']" in refused
+
+
+def test_non_inheriting_migration_membership_is_refused_in_words(fixture_db, old_tree):
+    su = _ready(fixture_db, old_tree)
+    with su.connect() as c:
+        c.execution_options(isolation_level="AUTOCOMMIT").exec_driver_sql(
+            f"GRANT docuaction_owner TO {MIGRATION_ID} WITH INHERIT FALSE, SET TRUE")
+    try:
+        refused = _migrate(fixture_db, ok=False)
+        assert "the membership does not inherit" in refused and "Traceback" not in refused, refused
+        with su.connect() as c:
+            assert _version(c) == [START]
+    finally:
+        with su.connect() as c:
+            c.execution_options(isolation_level="AUTOCOMMIT").exec_driver_sql(
+                f"GRANT docuaction_owner TO {MIGRATION_ID} WITH INHERIT TRUE, SET TRUE")
+    assert "MANAGED MIGRATE COMPLETE" in _migrate(fixture_db)

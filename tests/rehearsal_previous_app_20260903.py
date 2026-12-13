@@ -30,6 +30,7 @@ import test_prod_managed_20260903_integration as base  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 SU = os.environ["CONV_SUPERUSER_URL"]
+isolation.require_loopback_url(SU)          # before anything is dropped or created with it
 os.environ.setdefault("DATABASE_URL", SU)   # current-code imports require one; each step passes its own
 OLD_PYTHON = os.environ["OLD_APP_PYTHON"]
 IN_SERVER = ["docker", "exec", os.environ["PG_CONTAINER"]]
@@ -43,6 +44,7 @@ MUST_SEED = ["users", "audit_logs", "review_records", "tefca_reg_audit_log", "te
              "report_export_jobs"] + base.BULLETIN
 findings = []
 lazy_creators = {}      # {request path: tables the previous application created while serving it}
+declared_skips = {}     # {run label: requests that run left out because their route group creates tables}
 GUARD_DIR = os.path.join(tempfile.gettempdir(), "rehearsal-guard")
 
 
@@ -261,8 +263,10 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None
             isolation.require_write(results["POST bulletin recipient"], rows, label)
             skip = {"/".join(p.split("/")[:3]) for p in lazy_creators}
             existing = tables_of(superuser)
+            declared_skips[label] = []
             for path in only or json.loads(paths):
                 if not only and "/".join(path.split("/")[:3]) in skip:
+                    declared_skips[label].append(f"GET {path}")
                     continue
                 results[f"GET {path}"] = request("GET", path, token=token)[0]
                 now = tables_of(superuser)
@@ -281,11 +285,16 @@ def run_old_app(label, database_url, superuser, app_dir, signup=False, only=None
     print(f"  sign-in={results['POST login']} me={results['GET me']} recipient write="
           f"{results['POST bulletin recipient']}; schema/permission diagnostics={dict(errors)}")
     print(f"  outbound destinations refused by the guard: {blocked}")
+    if declared_skips.get(label):
+        print(f"  NOT requested in this run (route groups that create tables): {declared_skips[label]}")
     return results, errors
 
 
-def compare_runs(reference, run, label):
+def compare_runs(reference, run, label, run_label):
     (ref, ref_errors), (got, got_errors) = reference, run
+    missing = isolation.missing_requests(ref, got, declared_skips.get(run_label, ()))
+    if missing:
+        findings.append(f"{label}: baseline requests this run did not make and did not declare: {missing}")
     differences = {k: (ref.get(k), got.get(k)) for k in set(ref) | set(got)
                    if k in got and ref.get(k) != got.get(k) and k != "POST signup"}
     print(f"  against baseline [{label}]: {len(differences)} status difference(s) {differences}")
@@ -342,7 +351,7 @@ def main():
 
     step("PREPARE; previous application restarted inside the window")
     base._prepare(URL)
-    compare_runs(baseline, run_old_app("window", URL, su, str(app_dir)), "inside the window")
+    compare_runs(baseline, run_old_app("window", URL, su, str(app_dir)), "inside the window", "window")
     columns["review_records"] = [c for c in columns["review_records"]
                                  if c not in ("classification_rule", "classification_rule_version")]
     data_before = row_hashes(su, columns)
@@ -427,7 +436,7 @@ def main():
         c.execute(text("insert into bulletin_recipients (id,agency_id,email,active) values "
                        "('after-restore-point','a','later@synthetic.invalid',true)"))
     step("previous application on the migrated schema")
-    compare_runs(baseline, run_old_app("head", URL, su, str(app_dir)), "migrated schema")
+    compare_runs(baseline, run_old_app("head", URL, su, str(app_dir)), "migrated schema", "head")
 
     step("current application on the migrated schema")
     before_current = tables_of(su)
@@ -464,7 +473,7 @@ def main():
         written_later = c.execute(text("select count(*) from bulletin_recipients where id = 'after-restore-point'")).scalar()
     assert written_later == 0, "a write made after the restore point cannot be in the restored copy"
     print("writes made after the restore point are absent from the restored database (expected data loss)")
-    compare_runs(baseline, run_old_app("restored", DRILL_URL, drill, str(app_dir)), "restored database")
+    compare_runs(baseline, run_old_app("restored", DRILL_URL, drill, str(app_dir)), "restored database", "restored")
 
     step("result")
     if findings:

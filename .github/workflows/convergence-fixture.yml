@@ -15,6 +15,12 @@ on:
     paths:
       - 'scripts/prod_legacy_convergence.py'
       - 'scripts/prod_managed_profile_20260903.py'
+      - 'scripts/ci/**'
+      - 'docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql'
+      - 'tests/test_prod_managed_20260903_profile.py'
+      - 'tests/test_sod_ownership_convergence_2026_10_12.py'
+      - 'requirements.txt'
+      - 'alembic.ini'
       - 'tests/test_prod_managed_20260903_integration.py'
       - 'tests/rehearsal_previous_app_20260903.py'
       - 'tests/rehearsal_isolation.py'

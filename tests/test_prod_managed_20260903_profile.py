@@ -257,3 +257,48 @@ def test_rehearsal_write_probe_must_succeed():
     for status, rows in ((500, 0), (200, 0), (403, 0), ("timeout", 0), (None, 1)):
         with pytest.raises(SystemExit, match="write probe failed"):
             iso.require_write(status, rows, "x")
+
+
+# ---- 2026-12-13: superuser URL must be loopback; a request may not silently disappear; path filter --------
+
+@pytest.mark.parametrize("url", [
+    "postgresql://postgres:x@127.0.0.1:5432/postgres", "postgresql://postgres:x@localhost:5433/postgres",
+    "postgresql://postgres:x@127.0.0.9/postgres", "postgresql://postgres:x@[::1]:5432/postgres"])
+def test_rehearsal_superuser_url_may_be_loopback(url):
+    _isolation().require_loopback_url(url)
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql://a:b@docuaction-db-geo.postgres.database.azure.com/postgres", "postgresql://a:b@10.0.0.5/postgres",
+    "postgresql://a:b@db.internal:5432/postgres", "postgresql://a:b@127.example.org/postgres", "", None,
+    "postgresql://a:b@localhost/postgres?host=db.internal", "postgresql://a:b@127.0.0.1/p?sslmode=x&hostaddr=10.0.0.5",
+    "postgresql://a:b@localhost/postgres?service=shared"])
+def test_rehearsal_superuser_url_off_this_machine_is_refused_before_any_drop(url):
+    with pytest.raises(SystemExit, match="must name a loopback address"):
+        _isolation().require_loopback_url(url)
+    source = _read("tests", "rehearsal_previous_app_20260903.py")
+    assert source.index("isolation.require_loopback_url(SU)") < source.index("drop database")
+    build = _read("tests", "test_prod_managed_20260903_integration.py")
+    assert build.index("rehearsal_isolation.require_loopback_url(url)") < build.index("DROP ROLE IF EXISTS")
+    shared = _read("tests", "test_prod_convergence_integration.py")
+    assert shared.index("rehearsal_isolation.require_loopback_url(SU)") < shared.index("def ")
+
+
+def test_rehearsal_request_missing_from_a_later_run_is_a_finding_unless_declared():
+    iso = _isolation()
+    baseline = {"POST signup": 200, "POST login": 200, "GET /api/a": 200, "GET /api/tefca/x": 200}
+    assert iso.missing_requests(baseline, dict(baseline)) == []
+    assert iso.missing_requests(baseline, {"POST login": 200, "GET /api/a": 200, "GET /api/tefca/x": 500}) == []
+    later = {"POST login": 200, "GET /api/a": 200}
+    assert iso.missing_requests(baseline, later) == ["GET /api/tefca/x"]
+    assert iso.missing_requests(baseline, later, ["GET /api/tefca/x"]) == []
+    source = _read("tests", "rehearsal_previous_app_20260903.py")
+    assert source.count("isolation.missing_requests(ref, got, declared_skips.get(run_label, ()))") == 1
+
+
+def test_rehearsal_reruns_when_the_runbook_or_its_checks_change():
+    workflow = _read(".github", "workflows", "convergence-fixture.yml")
+    for path in ("docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql", "tests/test_prod_managed_20260903_profile.py",
+                 "tests/test_sod_ownership_convergence_2026_10_12.py", "requirements.txt", "alembic.ini",
+                 "scripts/ci/**", "scripts/prod_managed_profile_20260903.py"):
+        assert f"      - '{path}'" in workflow, path

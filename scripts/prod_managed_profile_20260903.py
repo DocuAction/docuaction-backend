@@ -186,6 +186,8 @@ _EVIDENCE_COLUMNS = ("raw_line", "parsed", "record_sha256", "line_number", "fiel
                      "source_rce_id")
 AREA1_CONDITION = "or".join(f"old.{c}isdistinctfromnew.{c}" for c in _EVIDENCE_COLUMNS)
 SOD_FUNCTION = "review_event_enforce_sod"
+GUARD_FUNCTION = "review_event_append_only_guard"
+SOD_REVISION = "20261012_sod_db_enforcement"
 #: Bounds every lock wait of the chain, so it fails instead of queueing behind the application. This also
 #: bounds the waits of a concurrent index build for older transactions; such a failure is resumable.
 DEFAULT_LOCK_TIMEOUT = "60s"
@@ -444,15 +446,41 @@ def _check_ownership_round_trip(conn, tables):
                     "it back. This case needs a reviewed change.")
 
 
+def _function_owners(conn, name):
+    return conn.execute(text(
+        "select proowner::regrole::text from pg_proc where pronamespace='public'::regnamespace "
+        "and proname = :n"), {"n": name}).scalars().all()
+
+
+def _pending_from_current(conn):
+    """Revisions between the database's current revision and the pinned target, by the checkout's own history."""
+    script = _script_directory()
+    current = _versions(conn)
+    lineage = [r.revision for r in script.iterate_revisions(_pinned_target(script), None)]
+    return lineage[:lineage.index(current[0])] if len(current) == 1 and current[0] in lineage else lineage
+
+
 def _check_sod_prerequisite(conn, owners):
     runbook = "apply docs/SOD_DB_OWNERSHIP_PREREQUISITE.sql (DBA step) first"
     if owners.get(SOD_TABLE) != OWNER_ROLE:
         _refuse(f"{SOD_TABLE} is owned by {owners.get(SOD_TABLE)}, not {OWNER_ROLE} - {runbook}.")
-    function_owners = conn.execute(text(
-        "select proowner::regrole::text from pg_proc where pronamespace='public'::regnamespace "
-        "and proname = :n"), {"n": SOD_FUNCTION}).scalars().all()
-    if function_owners != [OWNER_ROLE]:
+    function_owners = _function_owners(conn, SOD_FUNCTION)
+    # Before 20261012_sod_db_enforcement an absent function is not a refusal: the runbook moves the function only
+    # when it exists, and that revision creates it (CREATE OR REPLACE) while running as the owner role, so it is
+    # then owner-owned. Once that revision is applied (a resume) the function must exist. Any other owner, or
+    # more than one function of that name, is always refused.
+    sod_revision_applied = SOD_REVISION not in _pending_from_current(conn)
+    if not function_owners and not sod_revision_applied:
+        print(f"NOTE: function {SOD_FUNCTION} does not exist; revision 20261012_sod_db_enforcement creates it "
+              f"as {OWNER_ROLE}. A database built by the chain has it since 20260825_qa_events - confirm why "
+              f"this one does not before continuing.")
+    elif function_owners != [OWNER_ROLE]:
         _refuse(f"function {SOD_FUNCTION} owner(s) {function_owners}, expected [{OWNER_ROLE}] - {runbook}.")
+    # the append-only guard is created by the same revision; one left behind under another owner would stop the
+    # chain part-way (CREATE OR REPLACE needs ownership), so it is refused here instead
+    guard_owners = _function_owners(conn, GUARD_FUNCTION)
+    if guard_owners not in ([], [OWNER_ROLE]):
+        _refuse(f"function {GUARD_FUNCTION} owner(s) {guard_owners}, expected [{OWNER_ROLE}] or absent - {runbook}.")
     held = [p for p in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
             if _has_privilege(conn, APP_ROLE, SOD_TABLE, p)]
     if held != ["SELECT", "INSERT"]:
@@ -887,8 +915,27 @@ def verify_chain_result(conn):
         "and tgrelid = to_regclass('public.rce_source_records')")).scalar()
     if _condition_of(definition) != AREA1_CONDITION:
         problems.append("trg_area1_record_mutation does not have its expected WHEN condition")
+    for function in (SOD_FUNCTION, GUARD_FUNCTION):     # one function each, owned by the owner role
+        found = _function_owners(conn, function)
+        if found != [OWNER_ROLE]:
+            problems.append(f"function {function} owner(s) {found}, expected [{OWNER_ROLE}]")
     if problems:
         raise SystemExit("FAILED (post-chain verification): " + "; ".join(problems))
+
+
+def _require_inherited_owner_membership(conn):
+    """The gate reads owner-owned tables as the login itself, before any SET ROLE. A membership granted WITH
+    INHERIT FALSE (or to a NOINHERIT login) would end in `permission denied for table alembic_version`; say so."""
+    row = conn.execute(text(
+        "select session_user, pg_has_role(session_user, :o, 'MEMBER'), pg_has_role(session_user, :o, 'USAGE')"),
+        {"o": OWNER_ROLE}).one()
+    if not row[1]:
+        _refuse(f"{row[0]} is not a member of {OWNER_ROLE}; the mapping step (GRANT {OWNER_ROLE} TO the migration "
+                f"identity) has not been done for this login. Nothing was changed.")
+    if not row[2]:
+        _refuse(f"{row[0]} is a member of {OWNER_ROLE} but the membership does not inherit, so the checks cannot "
+                f"read the owner's tables. An administrator re-grants it: GRANT {OWNER_ROLE} TO \"{row[0]}\" "
+                f"WITH INHERIT TRUE. Nothing was changed.")
 
 
 def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=None):
@@ -896,6 +943,7 @@ def managed_migrate(sync_url, admin_role, resume_from=None, new_restore_point=No
     from alembic.config import Config
     engine = sa.create_engine(sync_url)
     with engine.begin() as conn:
+        _require_inherited_owner_membership(conn)
         state = resume_gate(conn, resume_from) if resume_from else gate(conn, after_prepare=True)
         record = read_record(conn)
         # every run that can commit needs a usable restore point. A stale preparation is aborted and repeated; a

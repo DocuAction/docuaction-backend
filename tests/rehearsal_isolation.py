@@ -1,5 +1,6 @@
 """Isolation and pass/fail rules of the migration rehearsal. No database, no environment needed to import."""
 import collections
+import ipaddress
 import os
 import re
 
@@ -130,6 +131,27 @@ def current_failures(baseline, current):
     if current.get("GET me") != 200:
         failures["GET me"] = (baseline.get("GET me"), current.get("GET me"))
     return failures
+
+
+def require_loopback_url(url, name="CONV_SUPERUSER_URL"):
+    """The superuser connection drops databases and roles: it may only ever name this machine."""
+    host = host_of(url)
+    try:
+        local = host == "localhost" or ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        local = False
+    # libpq also takes the destination from the query string; none of that is accepted here
+    redirected = re.search(r"[?&](host|hostaddr|service|servicefile)=", url or "", re.I)
+    if not local or redirected or FORBIDDEN_HOST.search(url or ""):
+        raise SystemExit(f"REFUSED (rehearsal isolation): {name} must name a loopback address; got host {host!r}. "
+                         f"Nothing was dropped or created.")
+
+
+def missing_requests(baseline, run, declared_skips=()):
+    """Baseline requests a later run did not make, other than the ones it declared it would skip. A request that
+    silently disappears would otherwise never be compared."""
+    declared = set(declared_skips) | {"POST signup"}
+    return sorted(k for k in baseline if k not in run and k not in declared)
 
 
 def require_write(status, rows, label):
